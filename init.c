@@ -843,6 +843,35 @@ struct container {
  * Android init, the parent the kernel requires of lhd. Retried each loop
  * until the node exists (10 s at most); no authorisation = hub stays closed.
  */
+/*
+ * Sensor hub S2 (Sol R3 #1): ROM-RAM runs SELinux permissive, so without
+ * Yama a same-uid process (gpsd, gllogd) could ptrace lhd or write its
+ * memory (/proc/<pid>/mem, process_vm_writev(): all PTRACE_MODE_ATTACH).
+ * Before the container that becomes Android exists (no Android process has
+ * run yet), raise kernel.yama.ptrace_scope to 2: attach only with
+ * CAP_SYS_PTRACE. Yama applies it inside ptrace admission for every later
+ * process, every lhd start and re-exec included. The hub driver refuses the
+ * setup authorisation (and every hub open and I/O) while the scope is < 2,
+ * so a failure here fails closed. Read back and logged.
+ */
+#define SHUB_PTRACE_SCOPE "/proc/sys/kernel/yama/ptrace_scope"
+static void shub_lock_ptrace(void)
+{
+        char v[8] = { 0 };
+        int fd, error;
+        if (access("/crownlte/shub-pins", F_OK))
+                return;
+        error = put(SHUB_PTRACE_SCOPE, "2\n");
+        fd = open(SHUB_PTRACE_SCOPE, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+                if (read(fd, v, sizeof(v) - 1) < 0)
+                        v[0] = 0;
+                close(fd);
+        }
+        announce("shub ptrace lock: kernel.yama.ptrace_scope := 2 errno=%d, reads %c (needs >= 2 before Android starts)",
+                 -error, v[0] ? v[0] : '?');
+}
+
 #define SHUB_SETUP_TASK "/sys/bus/spi/devices/spi20.0/setup_task"
 static void shub_authorize(struct container *c, const struct timespec *start)
 {
@@ -887,6 +916,7 @@ static void container_spawn(struct container *c, struct ufs_handshake *ufs,
                          (unsigned long long)deadline_seconds * 1000ULL - now, START_LATEST_MARGIN);
                 return;
         }
+        shub_lock_ptrace();     /* before any Android process exists (Sol R3 #1) */
         c->pid = clone(romram_child, stack_area + sizeof(stack_area),
                        CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | SIGCHLD, NULL);
         if (c->pid < 0) {
