@@ -1041,3 +1041,25 @@ Limits:
 - The root adb shell (ADB_ROOT=1) can remount the tmpfs rw. It is RAM only and is gone at the
   next boot. The UFS SCSI write guard stays the backstop.
 - The MAC values are in the ramdisk (and thus the RECOVERY image). Do not publish those images.
+
+## AUDIO_A5: audio stage A5 ramdisk (build-only, 2026-11-14)
+
+Branch `romram-adb-audio` (from `romram-adb-shub`, so SHUB_S2 stays), kernel
+`crownlte-audio-a5` (Documentation/crownlte/audio-a5.md). The vendor audio HAL
+needs nothing new in the container: the HAL (audio.primary.universal9810.so,
+libaudioproxy.so), mixer_paths.xml and the calliope firmware are on the read-only
+VENDOR image, ueventd serves /vendor/firmware, and /dev/vts_fio_dev stays absent
+(no VTS driver; the HAL does not open it). AUDIO_A5=1 (gen_payload.py) only:
+- requires EFS_RO_DIR to carry the Maxim DSM speaker calibration as the phone
+  has it: `D maxim audioserver audio 0770` + `F maxim/rdc_cal`, `rdc_cal_r`,
+  `temp_cal` audioserver:audio 0660 (12 bytes each, copied read-only from
+  EFS.img 20261105-215828 add9ce72..., mounted ro from a copy that was deleted);
+- logs size + sha256 of the vendor audio files the build saw.
+Nothing reads the calibration in A5 (amps unbound until A6); the vendor init
+`mkdir /efs/maxim` / chown / chmod lines fail harmlessly on the read-only RAM
+copy. EFS input on gekko: /mnt/ssd/a5/efs-ro-a5 (0700; S2 set + 3 maxim files).
+
+Build: `ADB=1 ADB_ROOT=1 ADB_PUBKEY=rom-ram/adb-host-key/adbkey.pub
+EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`.
+With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
+(Yama absent: the hub stays closed; no efs_cal import node).
