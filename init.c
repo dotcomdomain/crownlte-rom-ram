@@ -830,9 +830,44 @@ static int mount_virtual(const char *type, const char *path,
 
 struct container {
         pid_t pid;
-        int started, reaped, killed, wait_error;
+        int started, reaped, killed, wait_error, shub_done;
         unsigned long long start_ms;
 };
+
+/*
+ * Sensor hub S2 (Sol R2 #2): the ROM stage runs in the CLONE_NEWPID child,
+ * which is pid 1 of its own namespace only. This process is the global pid
+ * 1, and only it may authorise that exact child (by its global pid) as the
+ * setup task in the hub driver. After that the child, and nothing else, may
+ * hand over the pinned lhd identity and the calibration; it later execs
+ * Android init, the parent the kernel requires of lhd. Retried each loop
+ * until the node exists (10 s at most); no authorisation = hub stays closed.
+ */
+#define SHUB_SETUP_TASK "/sys/bus/spi/devices/spi20.0/setup_task"
+static void shub_authorize(struct container *c, const struct timespec *start)
+{
+        char line[32];
+        int error;
+        if (!c->started || c->pid <= 0 || c->reaped || c->shub_done)
+                return;
+        if (access("/crownlte/shub-pins", F_OK)) {
+                c->shub_done = 1;
+                return;
+        }
+        if (access(SHUB_SETUP_TASK, W_OK)) {
+                if (elapsed_ms(start) - c->start_ms > 10000) {
+                        c->shub_done = 1;
+                        announce("shub setup authorisation: %s absent after 10 s; the hub stays closed",
+                                 SHUB_SETUP_TASK);
+                }
+                return;
+        }
+        snprintf(line, sizeof(line), "%ld\n", (long)c->pid);
+        error = put(SHUB_SETUP_TASK, line);
+        c->shub_done = 1;
+        announce("shub setup task authorised by global pid 1: outer_pid=%ld errno=%d",
+                 (long)c->pid, -error);
+}
 
 static void container_spawn(struct container *c, struct ufs_handshake *ufs,
                             const struct timespec *start)
@@ -861,6 +896,7 @@ static void container_spawn(struct container *c, struct ufs_handshake *ufs,
         c->start_ms = now;
         announce("ROMRAM container outer_pid=%ld started at %llu ms; SIGKILL at %u s; restart at %u s",
                  (long)c->pid, now, deadline_seconds - CONTAINER_MARGIN, deadline_seconds);
+        shub_authorize(c, start);
 }
 
 static void container_poll(struct container *c, const struct timespec *start)
@@ -1157,6 +1193,7 @@ int main(void)
                 ufs_reap_probe(&ufs);
                 container_spawn(&box, &ufs, &start);
                 container_poll(&box, &start);
+                shub_authorize(&box, &start);
                 if (now - last_devkmsg >= 5000) {
                         last_devkmsg = now;
                         char value[16] = {0};

@@ -624,6 +624,8 @@ static int rr_write(const char *path, const char *data, size_t len, mode_t mode)
  * without it the hub runs uncalibrated, as 4.9 does with a missing file.
  * Only slot names, sizes and errno are logged.
  */
+static int rr_shub_setup_ok(void);
+
 static void rr_efs_kcal(const char *list, const char *dst)
 {
         static const char *slots[] = { "gyro_cal_data", "calibration_data", "baro_delta", "hw_offset" };
@@ -644,6 +646,10 @@ static void rr_efs_kcal(const char *list, const char *dst)
         }
         if (!want)
                 return;
+        if (!rr_shub_setup_ok()) {
+                rr_log("efs-ro: kernel cal: %u files not fed (setup task not authorised), uncalibrated", want);
+                return;
+        }
         /* the hub driver probes at boot; give a deferred probe a few seconds */
         for (tries = 0; access(RR_SHUB_CAL "/seal", W_OK) && tries < 50; tries++)
                 usleep(100000);
@@ -705,12 +711,41 @@ static void rr_efs_kcal(const char *list, const char *dst)
  * lhd (fail closed) and the sensors stay off.
  */
 #define RR_SHUB_TRUST RR_ROOT "/sys/bus/spi/devices/spi20.0/trusted_lhd"
+#define RR_SHUB_SETUP RR_ROOT "/sys/bus/spi/devices/spi20.0/setup_task"
+/*
+ * Sol R2 #2: this task is pid 1 of its own pid namespace only. The real
+ * init (global pid 1, init.c shub_authorize()) authorises it in the hub
+ * driver right after clone(); the node reads "1" only for the authorised
+ * task. Wait up to 10 s for that before any write the kernel restricts.
+ */
+static int rr_shub_setup_ok(void)
+{
+        static int state;       /* 0 unknown, 1 ok, -1 gave up */
+        char v[8];
+        int tries;
+        if (state)
+                return state > 0;
+        for (tries = 0; tries < 100; tries++) {
+                if (rr_text(RR_SHUB_SETUP, v, sizeof(v)) > 0 && v[0] == '1') {
+                        state = 1;
+                        rr_log("shub setup: this task is authorised by global pid 1");
+                        return 1;
+                }
+                usleep(100000);
+        }
+        state = -1;
+        rr_log("shub setup: not authorised by global pid 1 after 10 s; lhd identity and calibration not handed over (hub stays closed)");
+        return 0;
+}
+
 static void rr_shub_trust(void)
 {
         struct stat st;
         char line[64];
         int tries, n, error;
         if (access(RR_PAYLOAD "/shub-pins", F_OK))
+                return;
+        if (!rr_shub_setup_ok())
                 return;
         if (stat(RR_ROOT "/vendor/bin/hw/lhd", &st) || !S_ISREG(st.st_mode)) {
                 rr_log("shub trust: lhd stat errno=%d; kernel will refuse lhd", errno);
