@@ -696,6 +696,36 @@ static void rr_efs_kcal(const char *list, const char *dst)
 }
 
 /*
+ * Sensor hub S2 (Sol R1 #3a): hand the kernel the identity of the lhd that
+ * rr_shub_pins() just hashed: "<major>:<minor> <inode>" of
+ * /vendor/bin/hw/lhd (ext4, MS_RDONLY), written once to the hub driver's
+ * write-once node, which accepts writes from global pid 1 only. The kernel
+ * then opens /dev/ttyBCM and /dev/bbd_* only for a process running exactly
+ * that inode as uid gps. Never fatal here: without it the kernel refuses
+ * lhd (fail closed) and the sensors stay off.
+ */
+#define RR_SHUB_TRUST RR_ROOT "/sys/bus/spi/devices/spi20.0/trusted_lhd"
+static void rr_shub_trust(void)
+{
+        struct stat st;
+        char line[64];
+        int tries, n, error;
+        if (access(RR_PAYLOAD "/shub-pins", F_OK))
+                return;
+        if (stat(RR_ROOT "/vendor/bin/hw/lhd", &st) || !S_ISREG(st.st_mode)) {
+                rr_log("shub trust: lhd stat errno=%d; kernel will refuse lhd", errno);
+                return;
+        }
+        for (tries = 0; access(RR_SHUB_TRUST, W_OK) && tries < 50; tries++)
+                usleep(100000);
+        n = snprintf(line, sizeof(line), "%u:%u %llu\n", major(st.st_dev), minor(st.st_dev),
+                     (unsigned long long)st.st_ino);
+        error = rr_write(RR_SHUB_TRUST, line, (size_t)n, 0);
+        rr_log("shub trust: pinned lhd dev %u:%u inode %llu handed to the kernel (errno=%d)",
+               major(st.st_dev), minor(st.st_dev), (unsigned long long)st.st_ino, -error);
+}
+
+/*
  * Sensor hub S2 hard guard G6: /crownlte/shub-pins lists the vendor lhd and
  * lhd.conf with their pinned size and sha256 (gen_payload.py SHUB_PINS).
  * Any mismatch stops the ROM stage, so lhd never runs with other bytes.
@@ -1413,6 +1443,7 @@ static int romram_child(void *unused)
 
         /* 5c. sysfs + selinuxfs; hide storage control and suspend entry points. */
         RR_DO("sysfs", rr_mount("sysfs", RR_ROOT "/sys", "sysfs", 0, NULL));
+        rr_shub_trust();
         RR_DO("selinuxfs", rr_mount("selinuxfs", RR_ROOT "/sys/fs/selinux", "selinuxfs", 0, NULL));
         stage = "realpath-ufs";
         if (!realpath(RR_UFS, real)) { error = -errno; goto out; }
