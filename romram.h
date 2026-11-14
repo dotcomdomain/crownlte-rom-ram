@@ -355,8 +355,12 @@ static int rr_verify(struct rr_manifest *m, const char *root, const char *repl_d
  * the payload before and of the copy after writing. check=1: re-verify type,
  * owner, group, mode, size and sha256 in dst (src unused). File bytes and
  * hashes are never logged.
+ *   K <relpath of an F entry> <slot>   (sensor hub S2, skipped here; see
+ *   rr_efs_kcal(): the verified read-only copy goes once into the kernel's
+ *   write-once calibration import, never back to any file)
  */
-#define RR_EFS_MAX 16
+#define RR_EFS_MAX 48
+#define RR_EFS_KCAL_MAX 4
 #define RR_EFS_FILE_MAX 4096
 
 static int rr_efs_name_ok(const char *p, int allow_slash)
@@ -512,6 +516,7 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
         size_t used = 0;
         ssize_t n;
         int fd = open(list, O_RDONLY | O_NOFOLLOW | O_CLOEXEC), entries = 0, root_seen = 0, no = 0, error = 0;
+        int kentries = 0;
         *nfiles = 0;
         if (fd < 0)
                 return -errno;
@@ -530,6 +535,13 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
                 no++;
                 if (!*line || *line == '#')
                         continue;
+                if (*line == 'K') {     /* kernel cal feed, rr_efs_kcal() */
+                        if (++kentries > RR_EFS_KCAL_MAX) {
+                                error = -E2BIG;
+                                break;
+                        }
+                        continue;
+                }
                 if (++entries > RR_EFS_MAX) {
                         error = -E2BIG;
                         break;
@@ -557,6 +569,8 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
 #define RR_ROOT "/rom"
 #define RR_PAYLOAD "/crownlte"
 #define RR_UFS "/sys/bus/platform/devices/11120000.ufs"
+/* crownlte sensor hub S2: the kernel's write-once calibration import */
+#define RR_SHUB_CAL RR_ROOT "/sys/bus/spi/devices/spi20.0/efs_cal"
 #define RR_GUARD RR_UFS "/of_node/crownlte,read-only-diagnostic"
 #define AID_READPROC 3009
 #define AID_SYSTEM 1000
@@ -599,6 +613,126 @@ static int rr_write(const char *path, const char *data, size_t len, mode_t mode)
         n = write(fd, data, len);
         close(fd);
         return n == (ssize_t)len ? 0 : -EIO;
+}
+
+/*
+ * Sensor hub S2 (owner decision 2026-11-14: calibrated from a read-only RAM
+ * copy of /efs). For each "K <rel> <slot>" line of the efs-ro list, after the
+ * read-only recheck: read the verified copy <dst>/<rel> and write it in one
+ * write() to RR_SHUB_CAL/<slot>, then write "1" to RR_SHUB_CAL/seal. The
+ * kernel accepts each slot once and nothing after the seal. Never fatal:
+ * without it the hub runs uncalibrated, as 4.9 does with a missing file.
+ * Only slot names, sizes and errno are logged.
+ */
+static void rr_efs_kcal(const char *list, const char *dst)
+{
+        static const char *slots[] = { "gyro_cal_data", "calibration_data", "baro_delta", "hw_offset" };
+        static char text[8192];
+        char *line, *next, buf[RR_EFS_FILE_MAX];
+        unsigned want = 0, fed = 0;
+        int n = rr_text(list, text, sizeof(text)), tries, error;
+        if (n < 0) {
+                rr_log("efs-ro: kernel cal: list read errno=%d", -n);
+                return;
+        }
+        for (line = text; line && *line; line = next) {
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (*line == 'K')
+                        want++;
+        }
+        if (!want)
+                return;
+        /* the hub driver probes at boot; give a deferred probe a few seconds */
+        for (tries = 0; access(RR_SHUB_CAL "/seal", W_OK) && tries < 50; tries++)
+                usleep(100000);
+        if (access(RR_SHUB_CAL "/seal", W_OK)) {
+                rr_log("efs-ro: kernel cal: %s missing (hub driver absent) errno=%d; %u files not fed, uncalibrated",
+                       RR_SHUB_CAL, errno, want);
+                return;
+        }
+        rr_text(list, text, sizeof(text));
+        for (line = text; line && *line; line = next) {
+                char rel[256], slot[32], from[RR_PATH * 2], to[RR_PATH];
+                int end = -1, ok = 0, fd;
+                ssize_t got, put;
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (*line != 'K')
+                        continue;
+                if (sscanf(line, "K %255s %31s%n", rel, slot, &end) != 2 || line[end] || !rr_efs_name_ok(rel, 1)) {
+                        rr_log("efs-ro: kernel cal: bad K line");
+                        continue;
+                }
+                for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
+                        ok |= !strcmp(slot, slots[i]);
+                if (!ok) {
+                        rr_log("efs-ro: kernel cal: unknown slot");
+                        continue;
+                }
+                snprintf(from, sizeof(from), "%s/%s", dst, rel);
+                snprintf(to, sizeof(to), RR_SHUB_CAL "/%s", slot);
+                fd = open(from, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                got = fd < 0 ? -1 : read(fd, buf, sizeof(buf));
+                error = fd < 0 || got <= 0 ? -errno : 0;
+                if (fd >= 0)
+                        close(fd);
+                if (!error) {
+                        fd = open(to, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+                        put = fd < 0 ? -1 : write(fd, buf, (size_t)got);
+                        error = put == got ? 0 : put < 0 ? -errno : -EIO;
+                        if (fd >= 0)
+                                close(fd);
+                }
+                memset(buf, 0, sizeof(buf));
+                if (!error)
+                        fed++;
+                rr_log("efs-ro: kernel cal %s: %zd bytes %s errno=%d", slot, got, error ? "REFUSED" : "ok", -error);
+        }
+        error = rr_write(RR_SHUB_CAL "/seal", "1\n", 2, 0);
+        rr_log("efs-ro: kernel cal fed %u of %u, import sealed (errno=%d)", fed, want, -error);
+}
+
+/*
+ * Sensor hub S2 hard guard G6: /crownlte/shub-pins lists the vendor lhd and
+ * lhd.conf with their pinned size and sha256 (gen_payload.py SHUB_PINS).
+ * Any mismatch stops the ROM stage, so lhd never runs with other bytes.
+ */
+static int rr_shub_pins(void)
+{
+        static char text[1024];
+        char *line, *next;
+        int n = rr_text(RR_PAYLOAD "/shub-pins", text, sizeof(text)), count = 0;
+        if (n == -ENOENT)
+                return 0;
+        if (n < 0)
+                return n;
+        for (line = text; line && *line; line = next) {
+                char path[RR_PATH], sha[65], full[RR_PATH * 2];
+                unsigned long long size;
+                int end = -1, fd, error;
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (!*line || *line == '#')
+                        continue;
+                if (sscanf(line, "%255s %llu %64s%n", path, &size, sha, &end) != 3 || line[end] ||
+                    path[0] != '/' || !rr_efs_hex_ok(sha))
+                        return -EINVAL;
+                snprintf(full, sizeof(full), RR_ROOT "%s", path);
+                fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0)
+                        return -errno;
+                error = rr_efs_match(fd, size, sha);
+                close(fd);
+                rr_log("shub pin %s %llu bytes sha256 %.8s...: %s", path, size, sha, error ? "MISMATCH" : "ok");
+                if (error)
+                        return error;
+                count++;
+        }
+        return count == 2 ? 0 : -EINVAL;
 }
 
 static int rr_copy(const char *src, const char *dst, mode_t mode)
@@ -1185,6 +1319,7 @@ static int romram_child(void *unused)
         /* 4. rc verification + sanitized overlays (bind, read-only). */
         RR_DO("verify-manifest", rr_verify(&rr_m, RR_ROOT, RR_PAYLOAD "/sanitized"));
         rr_log("manifest verified: %u files hashed, every walked rc entry known", rr_m.files_hashed);
+        RR_DO("shub-pins", rr_shub_pins());
         for (int i = 0; i < rr_m.n; i++) {
                 struct rr_entry *e = &rr_m.e[i];
                 char src[RR_PATH];
@@ -1327,7 +1462,7 @@ static int romram_child(void *unused)
 #endif
                 RR_DO("efs-ro-mkdir", mkdir(RR_EFS_DST, 0700) ? -errno : 0);
                 RR_DO("efs-ro-tmpfs", rr_mount("tmpfs", RR_EFS_DST, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                                               "mode=0700,size=64k,nr_inodes=64"));
+                                               "mode=0700,size=256k,nr_inodes=96"));
                 RR_DO("efs-ro-populate", rr_efs_apply(RR_EFS_LIST, RR_PAYLOAD "/efs-ro", RR_EFS_DST, 0, &efs_n));
                 RR_DO("efs-ro-remount-ro", rr_mount(NULL, RR_EFS_DST, NULL,
                                                     MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL));
@@ -1335,6 +1470,7 @@ static int romram_child(void *unused)
                 RR_DO("efs-ro-recheck", rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, 1, &efs_n));
                 RR_DO("efs-ro-script", rr_copy(RR_PAYLOAD "/efs-ro.sh", RR_ROOT "/dev/crownlte/efs-ro.sh", 0755));
                 rr_log("efs-ro: %u files, sha ok", efs_n);
+                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
         }
 
 #ifdef RR_TEE_T2
