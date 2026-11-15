@@ -35,7 +35,9 @@ Windows copy: `C:\Users\Patrick\tools\trial-romram-20261104\recovery.img`.
      `CROWNLTE-UFS-DISABLED-1 reason=<reason> errno=<n>`, written at a line boundary. It is the answer to a
      READY sent while the stage is disabled (the cached log follows, so the capture holds the cause; before
      build-39 such a READY got no answer and no log), and it is also sent when the stage fails after READY,
-     and again after the port is reopened. On that line stop the frame sequence: PROBE and START are
+     and again after PID1 reopens its end of the port (build-40: then after a newline, since the capture
+     may still hold a partial line; a restarted log likewise starts on a new line). On that line stop the
+     frame sequence: PROBE and START are
      ignored. DONE still restarts early. The stage stays disabled for the boot.
 4. Keep reading until the phone resets. Afterwards PID1 ignores all input.
 

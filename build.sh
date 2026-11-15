@@ -25,7 +25,7 @@ exec > >(tee build.log) 2>&1
   echo '#endif'
 } > romram-sha256.h
 cp "$SRC"/init.c "$SRC"/romram.h "$SRC"/romram-host-test.c "$SRC"/gen_payload.py .
-cp "$SRC"/romram-handshake.h "$SRC"/romram-handshake-test.c "$SRC"/romram-handshake-mutants.sh .
+cp "$SRC"/romram-handshake.h "$SRC"/romram-cache.h "$SRC"/romram-handshake-test.c "$SRC"/romram-handshake-mutants.sh .
 cp -r "$SRC"/templates .
 if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture.c .; fi
 
@@ -54,8 +54,8 @@ fi
 for s in templates/*.sh; do sh -n "$s"; done
 DEADLINE=${DEADLINE:-600} python3 gen_payload.py "$TR" payload
 
-# 3a. Host test of the PID1 handshake, kernel log drain and forwarding writer
-# (romram-handshake.h), then its mutation check.
+# 3a. Host test of the PID1 handshake, kernel log drain, forwarding writer and
+# log cache (romram-handshake.h, romram-cache.h), then its mutation check.
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all -fno-omit-frame-pointer romram-handshake-test.c -o romram-handshake-test
 if ! ./romram-handshake-test > handshake-test.log 2>&1; then cat handshake-test.log; exit 1; fi
@@ -124,7 +124,7 @@ find rootfs -exec touch -h -d @0 {} +
 (cd rootfs; find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' | (echo .; cat) |
    cpio -o -H newc --reproducible --owner=0:0 2>/dev/null) | gzip -n -9 > diagnostic-initramfs.cpio.gz
 (cd rootfs; find . -type f | LC_ALL=C sort | xargs sha256sum) > rootfs-SHA256SUMS
-sha256sum init.c romram.h romram-sha256.h romram-handshake.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
+sha256sum init.c romram.h romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
   payload/crownlte/manifest.txt $(ls payload/crownlte/efs-ro/list 2>/dev/null) > SHA256SUMS
 cat SHA256SUMS
 echo BUILD-OK

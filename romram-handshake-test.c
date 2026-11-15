@@ -26,6 +26,7 @@ static int announce(const char *fmt, ...)
         nalog++;
         return announce_rc;
 }
+#include "romram-cache.h"
 #include "romram-handshake.h"
 
 static int checks, fails;
@@ -41,7 +42,7 @@ static int logged(const char *needle)
 }
 
 /* ------------------------------------------------ fake serial writer -- */
-static char out[1 << 17];
+static char out[8 << 20];
 static size_t outlen;
 static size_t wmax = (size_t)-1;   /* bytes per write() */
 static long wbudget = -1;          /* bytes until EAGAIN, -1 unlimited */
@@ -70,6 +71,8 @@ static ssize_t fake_write(int fd, const void *b, size_t n)
                 n = (size_t)wbudget;
         if (wbudget > 0)
                 wbudget -= (long)n;
+        if (outlen + n > sizeof(out))
+                abort();
         memcpy(out + outlen, b, n);
         outlen += n;
         return (ssize_t)n;
@@ -150,6 +153,39 @@ static void reset(struct ufs_handshake *s)
         ccap = sizeof(cache);
         endless = 0;
         out_reset();
+        history_len = history_sent = 0;
+        history_dropped = 0;
+}
+
+/* Production cache (romram-cache.h): forward one container line and keep the
+ * bytes it should add to the host stream in stream[]. */
+static char stream[8 << 20];
+static size_t slen;
+static void container_line(struct forward *f, unsigned int seq)
+{
+        static char payload[2000];
+        memset(payload, 'q', sizeof(payload));
+        snprintf(payload, sizeof(payload), "seq=%07u ", seq);
+        payload[strlen(payload)] = 'q';
+        forward_line(f, payload, sizeof(payload));
+        stream[slen++] = f->prefix;
+        stream[slen++] = ';';
+        memcpy(stream + slen, payload, sizeof(payload));
+        slen += sizeof(payload);
+        stream[slen++] = '\n';
+}
+
+static int pump_history(struct ufs_handshake *s, int *tail)
+{
+        int error = 0;
+        for (int i = 0; i < 4096; i++) {
+                size_t written;
+                error = ufs_forward(s, 5, fake_write, history, history_len, &history_sent, tail,
+                                    &written);
+                if (error || !written)
+                        break;
+        }
+        return error;
 }
 
 static void feed(struct ufs_handshake *s, const char *t)
@@ -436,40 +472,79 @@ int main(void)
         CHECK(out_is("CROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\n"
                      "6,1,0,-;a\n6,3,0,-;b\n"));
 
-        /* 15. Reopen mid-line: the new stream starts with the whole line. */
+        /* 15. Sol R1-S1: a reply cut by a write error after "CROWN" reached
+         * the host, then a reopen. The captured output is kept, as the host
+         * keeps it: the restarted reply must start on a new line. */
         reset(&s);
         ufs_fail(&s, "kernel-log-loss", EPIPE);
         feed(&s, UFS_READY);
         set_cache("a\n");
-        sent = 0; tail_nl = 1;
+        ufs_serial_reopened(&s, &sent, &tail_nl, 0);    /* first endpoint */
+        CHECK(sent == 0 && tail_nl == 1);
         wbudget = 5;
         pump(&s);
         CHECK(out_is("CROWN") && s.dis_off == 5 && s.dis_owed == 1);
-        out_reset();
-        sent = 0; tail_nl = 1;
-        ufs_serial_reopened(&s);
-        CHECK(s.dis_owed == 1 && !s.dis_len);
+        werr = EIO;
+        {
+                size_t written;
+                CHECK(ufs_forward(&s, 5, fake_write, cache, clen, &sent, &tail_nl, &written) == EIO);
+        }
+        werr = 0;
+        wbudget = -1;
+        ufs_serial_reopened(&s, &sent, &tail_nl, 1);
+        CHECK(s.dis_owed == 1 && !s.dis_len && !tail_nl && sent == 0);
         pump(&s);
-        CHECK(out_is("CROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\na\n"));
+        CHECK(out_is("CROWN\nCROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\na\n"));
+        /* 15b. The same with nothing cached: the line carries the newline. */
+        reset(&s);
+        ufs_fail(&s, "kernel-log-loss", EPIPE);
+        feed(&s, UFS_READY);
+        ufs_serial_reopened(&s, &sent, &tail_nl, 0);
+        wbudget = 5;
+        pump(&s);
+        wbudget = -1;
+        ufs_serial_reopened(&s, &sent, &tail_nl, 1);
+        pump(&s);
+        CHECK(out_is("CROWN\nCROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\n"));
 
-        /* 16. Reopen after the line was sent: told again first. Not failed:
-         * nothing owed. */
-        out_reset();
-        sent = 0; tail_nl = 1;
-        ufs_serial_reopened(&s);
+        /* 16. Reopen after the whole line and the log went out: told again
+         * (after a newline, the tail being unknown), then the log from 0. */
+        reset(&s);
+        ufs_fail(&s, "kernel-log-loss", EPIPE);
+        feed(&s, UFS_READY);
+        set_cache("a\n");
+        ufs_serial_reopened(&s, &sent, &tail_nl, 0);
         pump(&s);
         CHECK(out_is("CROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\na\n"));
+        ufs_serial_reopened(&s, &sent, &tail_nl, 1);
+        pump(&s);
+        CHECK(out_is("CROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\na\n"
+                     "\nCROWNLTE-UFS-DISABLED-1 reason=kernel-log-loss errno=32\na\n"));
+        /* 16b. Stage fine, the log cut mid-record by a write error: the log
+         * restarts at 0 (as before) on a new line. */
+        reset(&s);
+        feed(&s, UFS_READY);
+        set_cache("abc\ndef\n");
+        ufs_serial_reopened(&s, &sent, &tail_nl, 0);
+        wbudget = 5;
+        pump(&s);
+        CHECK(out_is("abc\nd"));
+        wbudget = -1;
+        ufs_serial_reopened(&s, &sent, &tail_nl, 1);
+        CHECK(!s.dis_owed);
+        pump(&s);
+        CHECK(out_is("abc\nd\nabc\ndef\n"));
+        /* 16c. First endpoint, stage fine: the stream is unchanged. */
         reset(&s);
         feed(&s, UFS_READY);
         set_cache("a\n");
-        ufs_serial_reopened(&s);
-        sent = 0; tail_nl = 1;
+        ufs_serial_reopened(&s, &sent, &tail_nl, 0);
         pump(&s);
         CHECK(!s.dis_owed && out_is("a\n"));
         /* Failed before READY and never asked: a reopen owes nothing. */
         reset(&s);
         ufs_fail(&s, "kernel-log-loss", EPIPE);
-        ufs_serial_reopened(&s);
+        ufs_serial_reopened(&s, &sent, &tail_nl, 1);
         CHECK(!s.dis_owed);
 
         /* 17. A hard write error is returned; nothing counted as written. */
@@ -535,6 +610,76 @@ int main(void)
         ufs_fail(&s, "kernel-log-loss", EPIPE);
         ufs_fail(&s, "history-drop", ENOBUFS);
         CHECK(!strcmp(s.fail_reason, "kernel-log-loss") && s.fail_errno == EPIPE && nalog == 1);
+
+        /* 22. Sol R1-S2: the production cache (romram-cache.h, fix 35619be).
+         * Container L;/P; lines overflow the 4 MiB cache.
+         * pass 0: the dropped bytes were all sent: history_sent moves back by
+         *         the drop, the host gets the rest with no gap and no repeat.
+         * pass 1: the drop includes unsent bytes: history_sent clamps to 0,
+         *         the host gets a newline (its line was cut) and then exactly
+         *         what the cache still holds; the gap is the counted drop. */
+        for (int pass = 0; pass < 2; pass++) {
+                struct forward fl = { .name = "logcat.txt", .prefix = 'L' };
+                struct forward fp = { .name = "probe.txt", .prefix = 'P' };
+                const size_t host_has = pass ? 1000 : 1000000;
+                unsigned int seq = 0;
+                size_t before, dropped;
+                int tail;
+                reset(&s);
+                slen = 0;
+                feed(&s, UFS_READY);
+                ufs_serial_reopened(&s, &history_sent, &tail, 0);
+                while (history_len + 2003 <= sizeof(history))
+                        container_line(&fl, seq++);
+                CHECK(history_dropped == 0 && history_len == slen);
+                wbudget = (long)host_has;
+                pump_history(&s, &tail);
+                CHECK(outlen == host_has && history_sent == host_has);
+                before = history_len;
+                for (int i = 0; i < 10; i++)
+                        container_line(i & 1 ? &fp : &fl, seq++);
+                dropped = before + 10 * 2003 - sizeof(history);
+                CHECK(history_len == sizeof(history));
+                CHECK(history_dropped == dropped);
+                CHECK(history_sent == (host_has > dropped ? host_has - dropped : 0));
+                CHECK(!memcmp(history, stream + dropped, history_len));
+                wbudget = -1;
+                CHECK(pump_history(&s, &tail) == 0);
+                CHECK(history_sent == history_len);
+                if (!pass) {
+                        CHECK(outlen == slen && !memcmp(out, stream, slen));
+                } else {
+                        CHECK(outlen == host_has + 1 + slen - dropped);
+                        CHECK(!memcmp(out, stream, host_has) && out[host_has] == '\n' &&
+                              !memcmp(out + host_has + 1, stream + dropped, slen - dropped));
+                }
+        }
+
+        /* 23. Kernel records through kmsg_drain() into the production cache:
+         * a drop before the probe disables the stage and is counted, and
+         * history_sent moves back with it. */
+        reset(&s);
+        history_len = history_sent = sizeof(history) - 4;
+        {
+                static const struct step st[] = { { 0, "6,1,0,-;k\n" }, { EAGAIN, NULL } };
+                RUN(st);
+        }
+        d = drain_new();
+        d.keep = remember;
+        d.cache_len = history_length;
+        CHECK(kmsg_drain(&d, &s, 4096, 0) == KMSG_EMPTY);
+        CHECK(s.failed && !strcmp(s.fail_reason, "history-drop"));
+        CHECK(history_dropped == 6 && history_sent == sizeof(history) - 10);
+        CHECK(history_len == sizeof(history) &&
+              !memcmp(history + sizeof(history) - 10, "6,1,0,-;k\n", 10));
+
+        /* 24. One input larger than the cache: its cut head counts as dropped
+         * too (never sent), with the whole old cache. */
+        reset(&s);
+        history_len = 100;
+        memset(stream, 'b', sizeof(history) + 7);
+        CHECK(remember(stream, sizeof(history) + 7) == 107);
+        CHECK(history_dropped == 107 && history_len == sizeof(history) && history_sent == 0);
 
         printf("romram-handshake-test: %d checks, %d failures\n", checks, fails);
         printf("result: %s\n", fails ? "FAIL" : "PASS");

@@ -16,8 +16,9 @@
  * written at a line boundary of the serial stream, followed by the cached log
  * (read-only forwarding, so the capture holds the cause). The same line is
  * sent when the stage fails after READY was accepted, and again after the
- * serial endpoint is reopened. PROBE and START stay ignored; DONE still asks
- * for the early default restart.
+ * serial endpoint is reopened, then after a newline because the host may
+ * still hold a partial line from the earlier endpoint. PROBE and START stay
+ * ignored; DONE still asks for the early default restart.
  */
 #ifndef ROMRAM_HANDSHAKE_H
 #define ROMRAM_HANDSHAKE_H
@@ -183,10 +184,20 @@ static void ufs_input_poll(struct ufs_handshake *state, int serial)
                 ufs_fail(state, "serial-eof-after-ready", EPIPE);
 }
 
-/* A new serial endpoint is a new stream: a half-written line restarts, and a
- * host that was told about the disabled stage is told again first. */
-static void ufs_serial_reopened(struct ufs_handshake *state)
+/*
+ * A serial endpoint was (re)opened. For PID1 it is a new stream: the cached
+ * log restarts at 0 and a half-written DISABLED line restarts whole. For the
+ * host it is not (Sol R1-S1): after an earlier endpoint it may still hold a
+ * partial line, e.g. "CROWN" of a reply cut by a write error. So the tail
+ * counts as mid-line, and whatever comes first (the restarted reply, or the
+ * restarted log) is preceded by a newline. A host that was told about the
+ * disabled stage is told again first.
+ */
+static void ufs_serial_reopened(struct ufs_handshake *state, size_t *sent, int *tail_nl,
+                                int earlier_endpoint)
 {
+        *sent = 0;
+        *tail_nl = !earlier_endpoint;
         state->dis_off = state->dis_len = 0;
         if (state->failed && (state->ready || state->forward) && !state->dis_owed)
                 state->dis_owed = 1;
@@ -198,7 +209,9 @@ static void ufs_serial_reopened(struct ufs_handshake *state)
  * '\n' (1 after open). A DISABLED line starts only at a line boundary; while
  * one is owed, log writes stop at the end of the current record, and when the
  * stream ends mid-line with nothing left to send, the line gets a leading
- * '\n'. *written: bytes written by this call. Returns 0, or the errno of a
+ * '\n'. The log restarting at offset 0 (a reopen, or a cache drop that
+ * discarded unsent bytes) while the tail is mid-line gets a '\n' first.
+ * *written: bytes written by this call. Returns 0, or the errno of a
  * failed write (the caller closes the endpoint).
  */
 static int ufs_forward(struct ufs_handshake *state, int fd,
@@ -212,7 +225,7 @@ static int ufs_forward(struct ufs_handshake *state, int fd,
         for (int i = 0; i < 64; i++) {
                 const char *buf;
                 size_t len;
-                int line = 0;
+                enum { W_LOG, W_LINE, W_NEWLINE } kind = W_LOG;
                 ssize_t n;
                 if (state->dis_owed && (state->dis_len || *tail_nl || *sent >= cache_len)) {
                         if (!state->dis_len) {
@@ -230,7 +243,11 @@ static int ufs_forward(struct ufs_handshake *state, int fd,
                         }
                         buf = state->dis_line + state->dis_off;
                         len = state->dis_len - state->dis_off;
-                        line = 1;
+                        kind = W_LINE;
+                } else if (*sent < cache_len && !*tail_nl && *sent == 0) {
+                        buf = "\n";
+                        len = 1;
+                        kind = W_NEWLINE;
                 } else if (*sent < cache_len) {
                         buf = cache + *sent;
                         len = cache_len - *sent;
@@ -246,13 +263,13 @@ static int ufs_forward(struct ufs_handshake *state, int fd,
                 if (n > 0) {
                         *written += (size_t)n;
                         *tail_nl = buf[n - 1] == '\n';
-                        if (line) {
+                        if (kind == W_LINE) {
                                 state->dis_off += (size_t)n;
                                 if (state->dis_off >= state->dis_len) {
                                         state->dis_off = state->dis_len = 0;
                                         state->dis_owed--;
                                 }
-                        } else {
+                        } else if (kind == W_LOG) {
                                 *sent += (size_t)n;
                                 if (state->snapshot_seen && *sent >= state->snapshot_end)
                                         state->snapshot_sent = 1;

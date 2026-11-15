@@ -52,14 +52,7 @@
 #include <unistd.h>
 
 static int kmsg = -1;
-static char history[4 * 1024 * 1024];
-static size_t history_len;
-/* history_sent: bytes of history[] already written to the serial endpoint.
- * history_dropped: bytes remember() discarded to make room (the heartbeat's
- * cache_dropped). remember() keeps both right for every caller: kernel
- * records and the container's forwarded L;/P; lines alike. */
-static size_t history_sent;
-static unsigned long long history_dropped;
+#include "romram-cache.h"   /* history[], remember(), forward_line() */
 static unsigned long long deadline_sample_elapsed_ms;
 static int deadline_sample_valid;
 static int timer_wait_previous_error;
@@ -412,31 +405,6 @@ static void report(const char *path)
                 buf[n] = 0;
                 announce("%s:\n%s", path, buf);
         }
-}
-
-static size_t remember(const char *s, size_t n)
-{
-        size_t discarded = 0;
-        if (n > sizeof(history)) {
-                s += n - sizeof(history);
-                n = sizeof(history);
-        }
-        if (history_len + n > sizeof(history)) {
-                size_t discard = history_len + n - sizeof(history);
-                memmove(history, history + discard, history_len - discard);
-                history_len -= discard;
-                discarded = discard;
-                history_sent = history_sent > discard ? history_sent - discard : 0;
-                history_dropped += discard;
-        }
-        memcpy(history + history_len, s, n);
-        history_len += n;
-        return discarded;
-}
-
-static size_t history_length(void)
-{
-        return history_len;
 }
 
 static int serial_open(int trace)
@@ -898,28 +866,6 @@ static void container_poll(struct container *c, const struct timespec *start)
         }
 }
 
-/* Forward text files the container writes into its RAM /dev/crownlte. */
-struct forward {
-        const char *name;
-        char prefix;
-        off_t offset;
-        size_t partial_len;
-        char partial[2048];
-        int last_error;
-};
-
-static void forward_line(struct forward *f, const char *s, size_t n)
-{
-        char line[2200];
-        if (n > sizeof(line) - 4)
-                n = sizeof(line) - 4;
-        line[0] = f->prefix;
-        line[1] = ';';
-        memcpy(line + 2, s, n);
-        line[2 + n] = '\n';
-        remember(line, n + 3);
-}
-
 static void forward_poll(struct forward *f, pid_t pid)
 {
         char path[128], buf[65536];
@@ -974,7 +920,7 @@ int main(void)
         int clock_failed;
         unsigned long long last_gadget = 0, last_alive = 0, last_devkmsg = 0, last_forward = 0;
         int first = 1;
-        int serial_tail_nl = 1;
+        int serial_tail_nl = 1, serial_endpoints = 0;
         char record[8192], stage_text[64];
         struct kmsg_drain drain = {
                 .fd = -1, .record = record, .record_size = sizeof(record),
@@ -1087,9 +1033,12 @@ int main(void)
                                 announce("serial open errno=%d (%s)", error,
                                          error ? strerror(error) : "success");
                         serial_previous_error = error;
-                        history_sent = 0;
-                        serial_tail_nl = 1;
-                        ufs_serial_reopened(&ufs);
+                        /* After an earlier endpoint the host may hold a
+                         * partial line: the restart begins with a newline. */
+                        ufs_serial_reopened(&ufs, &history_sent, &serial_tail_nl,
+                                            serial_endpoints > 0);
+                        if (serial >= 0)
+                                serial_endpoints++;
                 }
                 ufs_input_poll(&ufs, serial);
                 if (ufs.done_requested == 1) {
