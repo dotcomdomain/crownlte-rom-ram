@@ -46,8 +46,18 @@ mut reopen-not-told $H 's/state->dis_owed = 1;/(void)0;/'
 mut snapshot-sent-never $H 's/state->snapshot_sent = 1;/(void)0;/'
 # Sol R1-S1: a reopen must not assume the host is at a line start.
 mut reopen-tail-assumed-clean $H 's/\*tail_nl = !earlier_endpoint;/*tail_nl = 1;/'
-mut no-newline-before-restart $H 's/!\*tail_nl && \*sent == 0/0/'
+mut no-newline-before-restart $H 's/\*sent < cache_len && \*gap && !\*tail_nl/0/'
 mut reopen-keeps-sent $H '/^static void ufs_serial_reopened/,/^}/s/\*sent = 0;/(void)0;/'
+# Sol R2-S3: only an explicit gap (reopen after an earlier endpoint, loss of
+# unsent bytes) gets the newline; compaction continues byte-exact.
+mut sent-zero-heuristic $H 's/\*sent < cache_len && \*gap && !\*tail_nl/*sent < cache_len \&\& *sent == 0 \&\& !*tail_nl/'
+mut gap-never-cleared $H '/at a line start: the gap is marked/s/\*gap = 0;/(void)0;/'
+mut reopen-no-gap $H 's/\*gap = earlier_endpoint;/*gap = 0;/'
+mut unsent-loss-no-gap $C '/lost unsent: cache full/s/history_gap = 1;/(void)0;/'
+mut oversize-loss-no-gap $C '/lost unsent: oversize head/s/history_gap = 1;/(void)0;/'
+mut sent-loss-is-gap $C 's/if (discard > history_sent)/if (discard)/'
+mut compaction-marks-gap $C '/^static void history_compact/,/^}/s/history_sent = 0;/history_sent = 0; history_gap = 1;/'
+mut compaction-ignores-threshold $C 's/if (history_sent < min || !history_sent)/if (!history_sent)/'
 # Sol R1-S2: revert 35619be (remember() adjusts history_sent and
 # history_dropped for every caller), whole and in parts.
 mut revert-35619be $C '/history_sent = history_sent > discard ? history_sent - discard : 0;/d; /history_dropped += discard;/d'

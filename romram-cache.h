@@ -18,6 +18,11 @@ static size_t history_len;
  * records and the container's forwarded L;/P; lines alike. */
 static size_t history_sent;
 static unsigned long long history_dropped;
+/* history_gap: the stream to the host has a discontinuity that has not been
+ * marked yet. Set only by a loss of unsent bytes (here) and by reopening the
+ * serial endpoint after an earlier one (ufs_serial_reopened()); cleared by
+ * ufs_forward() once the host stream is at a line start (Sol R2-S3). */
+static int history_gap;
 
 /* Append; returns the bytes discarded (oldest first) to make room. */
 static size_t remember(const char *s, size_t n)
@@ -26,6 +31,7 @@ static size_t remember(const char *s, size_t n)
         if (n > sizeof(history)) {
                 discarded = n - sizeof(history);        /* never sent */
                 history_dropped += discarded;
+                history_gap = 1;                        /* lost unsent: oversize head */
                 s += discarded;
                 n = sizeof(history);
         }
@@ -34,6 +40,8 @@ static size_t remember(const char *s, size_t n)
                 memmove(history, history + discard, history_len - discard);
                 history_len -= discard;
                 discarded += discard;
+                if (discard > history_sent)
+                        history_gap = 1;                /* lost unsent: cache full */
                 history_sent = history_sent > discard ? history_sent - discard : 0;
                 history_dropped += discard;
         }
@@ -45,6 +53,19 @@ static size_t remember(const char *s, size_t n)
 static size_t history_length(void)
 {
         return history_len;
+}
+
+/* Drop bytes the host already received once there are at least min of them,
+ * so the cache only ever discards unsent data and rarely memmoves. Nothing
+ * unsent is lost: the stream continues exactly where it was, even in the
+ * middle of a record, so this never marks a gap. */
+static void history_compact(size_t min)
+{
+        if (history_sent < min || !history_sent)
+                return;
+        memmove(history, history + history_sent, history_len - history_sent);
+        history_len -= history_sent;
+        history_sent = 0;
 }
 
 /* Forward text files the container writes into its RAM /dev/crownlte. */

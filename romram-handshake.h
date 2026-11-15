@@ -189,15 +189,16 @@ static void ufs_input_poll(struct ufs_handshake *state, int serial)
  * log restarts at 0 and a half-written DISABLED line restarts whole. For the
  * host it is not (Sol R1-S1): after an earlier endpoint it may still hold a
  * partial line, e.g. "CROWN" of a reply cut by a write error. So the tail
- * counts as mid-line, and whatever comes first (the restarted reply, or the
- * restarted log) is preceded by a newline. A host that was told about the
- * disabled stage is told again first.
+ * counts as mid-line and a gap is pending: whatever comes first (the
+ * restarted reply, or the restarted log) is preceded by a newline. A host
+ * that was told about the disabled stage is told again first.
  */
 static void ufs_serial_reopened(struct ufs_handshake *state, size_t *sent, int *tail_nl,
-                                int earlier_endpoint)
+                                int *gap, int earlier_endpoint)
 {
         *sent = 0;
         *tail_nl = !earlier_endpoint;
+        *gap = earlier_endpoint;
         state->dis_off = state->dis_len = 0;
         if (state->failed && (state->ready || state->forward) && !state->dis_owed)
                 state->dis_owed = 1;
@@ -209,15 +210,18 @@ static void ufs_serial_reopened(struct ufs_handshake *state, size_t *sent, int *
  * '\n' (1 after open). A DISABLED line starts only at a line boundary; while
  * one is owed, log writes stop at the end of the current record, and when the
  * stream ends mid-line with nothing left to send, the line gets a leading
- * '\n'. The log restarting at offset 0 (a reopen, or a cache drop that
- * discarded unsent bytes) while the tail is mid-line gets a '\n' first.
+ * '\n'. *gap: a discontinuity is pending (a reopen after an earlier
+ * endpoint, or unsent bytes lost to a cache drop; see history_gap): if the
+ * tail is mid-line, the next log bytes get a '\n' first. Only the flag
+ * decides this, never the offset: compaction also brings *sent back to 0,
+ * mid-record, and that stream must continue byte-exact (Sol R2-S3).
  * *written: bytes written by this call. Returns 0, or the errno of a
  * failed write (the caller closes the endpoint).
  */
 static int ufs_forward(struct ufs_handshake *state, int fd,
                        ssize_t (*wr)(int, const void *, size_t),
                        const char *cache, size_t cache_len, size_t *sent, int *tail_nl,
-                       size_t *written)
+                       int *gap, size_t *written)
 {
         *written = 0;
         if (fd < 0 || (!state->ready && !state->forward))
@@ -227,6 +231,8 @@ static int ufs_forward(struct ufs_handshake *state, int fd,
                 size_t len;
                 enum { W_LOG, W_LINE, W_NEWLINE } kind = W_LOG;
                 ssize_t n;
+                if (*gap && *tail_nl)
+                        *gap = 0;       /* at a line start: the gap is marked */
                 if (state->dis_owed && (state->dis_len || *tail_nl || *sent >= cache_len)) {
                         if (!state->dis_len) {
                                 int k = snprintf(state->dis_line, sizeof(state->dis_line),
@@ -244,7 +250,7 @@ static int ufs_forward(struct ufs_handshake *state, int fd,
                         buf = state->dis_line + state->dis_off;
                         len = state->dis_len - state->dis_off;
                         kind = W_LINE;
-                } else if (*sent < cache_len && !*tail_nl && *sent == 0) {
+                } else if (*sent < cache_len && *gap && !*tail_nl) {
                         buf = "\n";
                         len = 1;
                         kind = W_NEWLINE;

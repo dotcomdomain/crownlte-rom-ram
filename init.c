@@ -1034,9 +1034,10 @@ int main(void)
                                          error ? strerror(error) : "success");
                         serial_previous_error = error;
                         /* After an earlier endpoint the host may hold a
-                         * partial line: the restart begins with a newline. */
+                         * partial line: a gap is pending, the restart
+                         * begins with a newline. */
                         ufs_serial_reopened(&ufs, &history_sent, &serial_tail_nl,
-                                            serial_endpoints > 0);
+                                            &history_gap, serial_endpoints > 0);
                         if (serial >= 0)
                                 serial_endpoints++;
                 }
@@ -1064,7 +1065,8 @@ int main(void)
                 if (serial >= 0) {
                         size_t written;
                         int error = ufs_forward(&ufs, serial, write, history, history_len,
-                                                &history_sent, &serial_tail_nl, &written);
+                                                &history_sent, &serial_tail_nl, &history_gap,
+                                                &written);
                         if (written)
                                 serial_write_previous_error = 0;
                         if (error) {
@@ -1079,12 +1081,10 @@ int main(void)
                 }
                 /* After the probe stage the snapshot offsets are no longer
                  * used: drop bytes the host already received so the cache
-                 * only ever discards unsent data, and rarely memmoves. */
-                if (ufs.attempted && history_sent >= 1024 * 1024) {
-                        memmove(history, history + history_sent, history_len - history_sent);
-                        history_len -= history_sent;
-                        history_sent = 0;
-                }
+                 * only ever discards unsent data, and rarely memmoves
+                 * (romram-cache.h; the stream continues byte-exact). */
+                if (ufs.attempted)
+                        history_compact(1024 * 1024);
                 ufs_start_probe(&ufs, serial, reader, timer_reader);
                 ufs_reap_probe(&ufs);
                 container_spawn(&box, &ufs, &start);
