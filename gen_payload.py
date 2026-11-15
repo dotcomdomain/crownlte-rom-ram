@@ -171,6 +171,18 @@ PROP_FILES = ['/system/build.prop', '/system/system_ext/etc/build.prop',
 # v6: init.rc execs that would block boot on a TEE-backed HAL run in the background.
 BACKGROUND_EXECS = {('/system/bin/vdc', 'keymaster', 'earlyBootEnded')}
 DISARM_CMDS = {'mount_all', 'swapon_all', 'umount_all', 'remount_userdata'}
+# int14 (kernel Documentation/crownlte/int13-fix.md section 4): PID1 owns the
+# USB gadget (crownlte_diag bound to 10c00000.dwc3). The vendor usb.rc binds
+# Android's configfs gadget g1 to the UDC: while PID1's gadget is bound that
+# write fails (EBUSY, about once a second from the adb ffs-ready action), and
+# if the UDC is ever re-created (a dwc3 role change or error recovery) g1
+# could win the race and take adb's link. Disarmed: every write to g1/UDC in
+# that file, and the android_usb writes of the adb ffs-ready action (no
+# android_usb on 6.12: EACCES each time). Section headers stay, so no command
+# moves to another trigger; setprop sys.usb.state and the g1 ID writes stay.
+USB_RC = '/vendor/etc/init/init.samsungexynos9810.usb.rc'
+USB_UDC = '/sys/kernel/config/usb_gadget/g1/UDC'
+USB_ADB_ACTION = 'on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb'
 DANGER_BINS = re.compile(r'(install-recovery|flash_recovery|misctrl|e2fsck|fsck|mke2fs|make_f2fs|mkfs|'
                          r'resize2fs|tune2fs|sgdisk|blkdiscard|sload_f2fs|e2fsdroid|uncrypt|^dd$)')
 INIT_USER0 = '    exec u:r:su:s0 root root -- /system/bin/sh /dev/crownlte/init_user0.sh'
@@ -380,6 +392,7 @@ def host(cpath):
 def sanitize(cpath, text):
     """Return (new_text or None, decisions). Raises on unhandled danger."""
     out, changed, decisions = [], False, []
+    section = ''
     for no, line in enumerate(text.splitlines(keepends=True), 1):
         s = line.strip()
         if not s or s.startswith('#'):
@@ -390,9 +403,16 @@ def sanitize(cpath, text):
         except ValueError:
             tok = s.split()
         cmd = tok[0] if tok else ''
+        if cmd in ('on', 'service', 'import'):
+            section = s
         why = None
         if cmd in DISARM_CMDS:
             why = 'disarm ' + cmd
+        elif cpath == USB_RC and cmd == 'write' and len(tok) > 1 and tok[1] == USB_UDC:
+            why = 'disarm g1 UDC write (PID1 owns the USB gadget)'
+        elif (cpath == USB_RC and section == USB_ADB_ACTION and cmd == 'write' and len(tok) > 1
+              and tok[1].startswith('/sys/class/android_usb/')):
+            why = 'disarm android_usb write of the adb ffs-ready action (no android_usb on 6.12)'
         elif cmd == 'mount' and any(t.startswith('/dev/block') for t in tok[1:]):
             why = 'disarm block-device mount'
         elif cmd == 'write' and len(tok) > 1 and tok[1].startswith('/dev/block'):
@@ -424,6 +444,8 @@ def sanitize(cpath, text):
             changed = True
         else:
             out.append(line)
+    if cpath == USB_RC and not any('disarm g1 UDC write' in d for d in decisions):
+        raise SystemExit(f'{USB_RC}: no g1 UDC write found to disarm (vendor file changed?)')
     return (''.join(out) if changed else None), decisions
 
 
