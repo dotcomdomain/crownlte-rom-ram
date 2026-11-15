@@ -31,6 +31,12 @@ Windows copy: `C:\Users\Patrick\tools\trial-romram-20261104\recovery.img`.
      restart still happens at 300 s.
    - The ROM stage refuses to start later than 240 s after PID1 start.
    - Do not close the port between the frames. EOF or a read error after READY also disables the stage.
+   - Build-39 and later: when the stage is disabled, PID1 says so on the port with one line
+     `CROWNLTE-UFS-DISABLED-1 reason=<reason> errno=<n>`, written at a line boundary. It is the answer to a
+     READY sent while the stage is disabled (the cached log follows, so the capture holds the cause; before
+     build-39 such a READY got no answer and no log), and it is also sent when the stage fails after READY,
+     and again after the port is reopened. On that line stop the frame sequence: PROBE and START are
+     ignored. DONE still restarts early. The stage stays disabled for the boot.
 4. Keep reading until the phone resets. Afterwards PID1 ignores all input.
 
 ## Timeline (PID1 clock, from /init start)
@@ -56,8 +62,12 @@ Windows copy: `C:\Users\Patrick\tools\trial-romram-20261104\recovery.img`.
 - `P;CROWNLTE-BYPASS ...` means a diagnostic bypass fired (see below). The thing it bypassed is a blocker in its own
   right and should be reported as one.
 - 275 s: `ROMRAM deadline teardown ... SIGKILL`. 300 s: timer restart, normal boot to Lineage.
-- Every 15 s: an `alive` line with `cache_dropped` / `kmsg_lost` counters. The printk ring is only 128 KiB, so
-  non-zero `kmsg_lost` means kernel lines were lost during floods. logcat still has them.
+- Every 15 s: an `alive` line with `cache_dropped` / `kmsg_lost` counters. The printk ring was only 128 KiB
+  until int14 r1 (512 KiB from int14 r2), so non-zero `kmsg_lost` means kernel lines were lost during floods.
+  logcat still has them. Before the probe, any loss disables the stage (`kernel-log-loss`).
+  Build-39 adds `ufs_stage=ok` or `ufs_stage=disabled:<reason>` and `ufs_errno=<n>` at the end of the line,
+  and drains /dev/kmsg until it is empty right after opening it and before every gadget bind and serial open.
+  That reduces the exposure to ring overflow during those steps; it does not remove it.
 
 ## Reading the container exit
 `ROMRAM container reaped ... exited/signaled`:

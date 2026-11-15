@@ -17,7 +17,13 @@
  *   - container is SIGKILLed CONTAINER_MARGIN seconds before the restart;
  *   - logcat/probe text files written by the container to its RAM /dev are
  *     forwarded over the same serial stream ("L;" and "P;" line prefixes);
- *   - larger log cache, faster drain (printk ring is only 128 KiB).
+ *   - larger log cache, faster drain (printk ring 128 KiB until int14 r1,
+ *     512 KiB from int14 r2).
+ * Build-39 (romram-handshake.h): /dev/kmsg is drained until EAGAIN right
+ * after it is opened and before every gadget bind and serial open; the
+ * heartbeat names the stage state (ufs_stage=ok|disabled:<reason>); a READY
+ * while the stage is disabled is answered with one CROWNLTE-UFS-DISABLED-1
+ * line and the cached log. The gates themselves are unchanged.
  *
  * This process never opens a block device and never writes to storage.
  * The ROM stage child opens UFS block devices read-only (BLKROSET) and mounts
@@ -428,6 +434,11 @@ static size_t remember(const char *s, size_t n)
         return discarded;
 }
 
+static size_t history_length(void)
+{
+        return history_len;
+}
+
 static int serial_open(int trace)
 {
         struct termios tio;
@@ -644,104 +655,25 @@ static void timer_start_failed(int error)
 }
 
 /* --------------------------------------------------------- handshake ----- */
-/* Only these exact frames are accepted, in this order. Input is never a
- * command language. Any other byte disables UFS and ROM stages for the boot. */
-#define UFS_READY "CROWNLTE-UFS-READY-1\n"
-#define UFS_PROBE "CROWNLTE-UFS-PROBE-1\n"
-#define ROM_START "CROWNLTE-ROMRAM-START-1\n"
-/* After START (or after the stage was disabled): exactly this frame asks for
- * an early default restart, the same reboot(RB_AUTOBOOT) the deadline uses.
- * Any other byte only resets the match; the deadline stays the safety net. */
-#define ROM_DONE "CROWNLTE-ROMRAM-DONE-1\n"
-#define UFS_SNAPSHOT "UFS readiness snapshot complete; probe remains held"
-struct ufs_handshake {
-        int ready, failed, requested, attempted, start_requested, input_done;
-        int snapshot_announced, snapshot_seen, snapshot_sent;
-        size_t snapshot_end, line_len;
-        char line[64];
-        pid_t child;
-        int reaped, wait_error, probe_status_ok;
-        int done_requested;
-        size_t done_len;
-};
+/* Frames, the disabled-stage reply, the kernel log drain and the forwarding
+ * writer live in romram-handshake.h (host-tested: romram-handshake-test.c). */
+#include "romram-handshake.h"
 
-static void ufs_fail(struct ufs_handshake *state, const char *reason, int error)
+/* Drain /dev/kmsg until EAGAIN before a step that can block for a while (the
+ * gadget bind, the serial open), so the printk ring holds as little unread
+ * log as possible while it runs. This reduces the exposure; it does not
+ * remove it: a step that blocks long enough can still overflow the ring, and
+ * that EPIPE still disables the stage. The bound only stops a livelock (the
+ * 512 KiB ring holds at most 16384 records). */
+#define KMSG_PREDRAIN_MAX 65536u
+static void kmsg_predrain(struct kmsg_drain *d, struct ufs_handshake *ufs, const char *before)
 {
-        if (!state->failed) {
-                state->failed = 1;
-                announce("UFS/ROM stage disabled reason=%s errno=%d; no retry", reason, error);
+        static int limit_reported;
+        if (kmsg_drain(d, ufs, KMSG_PREDRAIN_MAX, 0) == KMSG_LIMIT && !limit_reported) {
+                limit_reported = 1;
+                announce("kernel log drain before %s stopped after %u records without EAGAIN; the main loop keeps draining",
+                         before, KMSG_PREDRAIN_MAX);
         }
-}
-
-static void done_input(struct ufs_handshake *state, const char *input, size_t n)
-{
-        for (size_t i = 0; i < n && !state->done_requested; i++) {
-                if (input[i] != ROM_DONE[state->done_len]) {
-                        state->done_len = input[i] == ROM_DONE[0] ? 1 : 0;
-                        continue;
-                }
-                if (++state->done_len == strlen(ROM_DONE))
-                        state->done_requested = 1;
-        }
-}
-
-static void ufs_input(struct ufs_handshake *state, const char *input, size_t n)
-{
-        if (state->failed || state->input_done) {
-                done_input(state, input, n);
-                return;
-        }
-        for (size_t i = 0; i < n; i++) {
-                const char *expected = !state->ready ? UFS_READY :
-                                       !state->requested ? UFS_PROBE : ROM_START;
-                if (state->line_len >= sizeof(state->line) - 1 ||
-                    state->line_len >= strlen(expected) ||
-                    input[i] != expected[state->line_len]) {
-                        ufs_fail(state, "invalid-frame", EPROTO);
-                        return;
-                }
-                state->line[state->line_len++] = input[i];
-                if (input[i] != '\n')
-                        continue;
-                state->line_len = 0;
-                if (!state->ready) {
-                        state->ready = 1;
-                        announce("UFS host ready; cached log forwarding enabled");
-                } else if (!state->requested) {
-                        if (!state->snapshot_sent) {
-                                ufs_fail(state, "probe-before-snapshot-sent", EPROTO);
-                                return;
-                        }
-                        state->requested = 1;
-                        announce("UFS probe frame accepted; read-only guarded probe will start");
-                } else {
-                        state->start_requested = 1;
-                        state->input_done = 1;
-                        announce("ROMRAM start frame accepted; ROM stage starts after UFS probe child exits 0");
-                        return; /* further input is ignored */
-                }
-        }
-}
-
-static void ufs_input_poll(struct ufs_handshake *state, int serial)
-{
-        char input[64];
-        ssize_t n;
-        if (serial < 0 || state->done_requested)
-                return;
-        n = read(serial, input, sizeof(input));
-        if ((state->failed || state->input_done) && n > 0) {
-                done_input(state, input, n);	/* only the DONE frame counts now */
-                return;
-        }
-        if (state->failed || state->input_done)
-                return;	/* read errors after START are not stage failures */
-        if (n > 0)
-                ufs_input(state, input, n);
-        else if (n < 0 && errno != EAGAIN && errno != EINTR)
-                ufs_fail(state, "serial-read", errno);
-        else if (!n && state->ready)
-                ufs_fail(state, "serial-eof-after-ready", EPIPE);
 }
 
 static void ufs_close_inherited(int serial, int reader, int timer_reader)
@@ -1042,8 +974,12 @@ int main(void)
         int clock_failed;
         unsigned long long last_gadget = 0, last_alive = 0, last_devkmsg = 0, last_forward = 0;
         int first = 1;
-        unsigned long long kmsg_lost = 0;
-        char record[8192];
+        int serial_tail_nl = 1;
+        char record[8192], stage_text[64];
+        struct kmsg_drain drain = {
+                .fd = -1, .record = record, .record_size = sizeof(record),
+                .rd = read, .keep = remember, .cache_len = history_length,
+        };
         struct utsname uts;
         struct container box = {0};
         struct forward fwd[2] = {
@@ -1109,6 +1045,8 @@ int main(void)
                  deadline_seconds, deadline_source, deadline_seconds - CONTAINER_MARGIN);
         announce("frames: %s then (after snapshot) %s then %s",
                  "CROWNLTE-UFS-READY-1", "CROWNLTE-UFS-PROBE-1", "CROWNLTE-ROMRAM-START-1");
+        announce("while the stage is disabled, READY is answered with one line %s reason=<r> errno=<e> plus the cached log; PROBE and START stay ignored",
+                 UFS_DISABLED);
         uname_valid = uname(&uts) == 0;
         if (uname_valid)
                 announce("kernel %s %s %s", uts.release, uts.version, uts.machine);
@@ -1124,21 +1062,24 @@ int main(void)
         reader = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (reader < 0)
                 announce("kernel log reader: %s", strerror(errno));
+        drain.fd = reader;
+        kmsg_predrain(&drain, &ufs, "the main loop (reader just opened)");
         if (reader < 0 || kmsg < 0 || devkmsg.write_error || devkmsg.read_error ||
             strcmp(devkmsg.value, "on"))
                 ufs_fail(&ufs, "logging-unavailable", ENODEV);
         for (;;) {
-                ssize_t n;
                 unsigned long long now = elapsed_ms(&start);
                 if (!clock_failed)
                         (void)deadline_reached(&start);
                 timer_report(timer_reader, timer_pid, &timer_reaped);
                 if (!bound && (first || now - last_gadget >= 1000)) {
+                        kmsg_predrain(&drain, &ufs, "gadget bind");
                         last_gadget = now;
                         bound = gadget(&usb_state, config_error, first) == 0;
                         usb_report(&usb_state, &usb_previous, &usb_previous_valid);
                 }
                 if (serial < 0 && bound && (first || now - last_gadget >= 1000)) {
+                        kmsg_predrain(&drain, &ufs, "serial open");
                         last_gadget = now;
                         serial = serial_open(first);
                         int error = serial < 0 ? errno : 0;
@@ -1147,6 +1088,8 @@ int main(void)
                                          error ? strerror(error) : "success");
                         serial_previous_error = error;
                         history_sent = 0;
+                        serial_tail_nl = 1;
+                        ufs_serial_reopened(&ufs);
                 }
                 ufs_input_poll(&ufs, serial);
                 if (ufs.done_requested == 1) {
@@ -1158,62 +1101,31 @@ int main(void)
                         error = result ? errno : 0;
                         announce("early restart returned result=%d errno=%d; deadline restart still armed", result, error);
                 }
-                /* Drain the 128 KiB printk ring fast; Lineage init is chatty. */
-                for (int i = 0; i < 4096 && reader >= 0; i++) {
-                        n = read(reader, record, sizeof(record));
-                        if (n > 0) {
-                                size_t dropped = remember(record, n);
-                                if (dropped && !ufs.attempted)
-                                        ufs_fail(&ufs, "history-drop", ENOBUFS);
-                                if (ufs.snapshot_announced && !ufs.snapshot_seen &&
-                                    memmem(record, n, UFS_SNAPSHOT, strlen(UFS_SNAPSHOT))) {
-                                        ufs.snapshot_seen = 1;
-                                        ufs.snapshot_end = history_len;
-                                }
-                        } else if (n < 0 && errno == EPIPE) {
-                                kmsg_lost++;
-                                if (!ufs.attempted)
-                                        ufs_fail(&ufs, "kernel-log-loss", EPIPE);
-                                continue;
-                        } else if (n < 0 && errno == EAGAIN) {
-                                if (!ufs.snapshot_announced) {
-                                        ufs.snapshot_announced = 1;
-                                        if (announce(UFS_SNAPSHOT))
-                                                ufs_fail(&ufs, "snapshot-log-write", EIO);
-                                }
-                                break;
-                        } else if ((n >= 0 || errno != EINTR) && !ufs.attempted) {
-                                ufs_fail(&ufs, "kernel-log-read", n < 0 ? errno : EIO);
-                                break;
-                        } else
-                                break;
-                }
+                /* Drain the printk ring fast (romram-handshake.h; 512 KiB
+                 * since int14 r2); Lineage init is chatty. The first EAGAIN
+                 * here announces the readiness snapshot. */
+                (void)kmsg_drain(&drain, &ufs, 4096, 1);
                 if (box.started && box.pid > 0 && !box.reaped && now - last_forward >= 200) {
                         last_forward = now;
                         for (int i = 0; i < 2; i++)
                                 forward_poll(&fwd[i], box.pid);
                 }
-                if (serial >= 0 && ufs.ready) {
-                        for (int i = 0; i < 64 && history_sent < history_len; i++) {
-                                n = write(serial, history + history_sent, history_len - history_sent);
-                                if (n > 0) {
-                                        history_sent += n;
-                                        serial_write_previous_error = 0;
-                                        if (ufs.snapshot_seen && history_sent >= ufs.snapshot_end)
-                                                ufs.snapshot_sent = 1;
-                                        continue;
-                                }
-                                if (n < 0 && errno != EAGAIN && errno != EINTR) {
-                                        int error = errno;
-                                        if (error != serial_write_previous_error)
-                                                announce("serial write errno=%d (%s); closing serial endpoint",
-                                                         error, strerror(error));
-                                        serial_write_previous_error = error;
-                                        if (!ufs.attempted)
-                                                ufs_fail(&ufs, "serial-write", error);
-                                        close(serial); serial = -1;
-                                }
-                                break;
+                /* After READY (or READY while the stage is disabled): owed
+                 * DISABLED lines first, at a line boundary, then the log. */
+                if (serial >= 0) {
+                        size_t written;
+                        int error = ufs_forward(&ufs, serial, write, history, history_len,
+                                                &history_sent, &serial_tail_nl, &written);
+                        if (written)
+                                serial_write_previous_error = 0;
+                        if (error) {
+                                if (error != serial_write_previous_error)
+                                        announce("serial write errno=%d (%s); closing serial endpoint",
+                                                 error, strerror(error));
+                                serial_write_previous_error = error;
+                                if (!ufs.attempted)
+                                        ufs_fail(&ufs, "serial-write", error);
+                                close(serial); serial = -1;
                         }
                 }
                 /* After the probe stage the snapshot offsets are no longer
@@ -1245,18 +1157,21 @@ int main(void)
                 }
                 if (first || now - last_alive >= 15000) {
                         last_alive = now;
-                        announce("alive elapsed_ms=%llu deadline_s=%u USB stage=%s errno=%d udc=%s ready=%d probe_req=%d probe_ok=%d start_req=%d container=%ld reaped=%d killed=%d cache=%zu sent=%zu cache_dropped=%llu kmsg_lost=%llu kernel=%s",
+                        announce("alive elapsed_ms=%llu deadline_s=%u USB stage=%s errno=%d udc=%s ready=%d probe_req=%d probe_ok=%d start_req=%d container=%ld reaped=%d killed=%d cache=%zu sent=%zu cache_dropped=%llu kmsg_lost=%llu kernel=%s ufs_stage=%s ufs_errno=%d",
                                  now, deadline_seconds, usb_state.stage, -usb_state.error,
                                  usb_state.udc[0] ? usb_state.udc : "none", ufs.ready,
                                  ufs.requested, ufs.probe_status_ok, ufs.start_requested,
                                  (long)box.pid, box.reaped, box.killed, history_len, history_sent,
-                                 history_dropped, kmsg_lost,
-                                 uname_valid ? uts.release : "unavailable");
+                                 history_dropped, drain.lost,
+                                 uname_valid ? uts.release : "unavailable",
+                                 ufs_stage_text(&ufs, stage_text, sizeof(stage_text)),
+                                 ufs.failed ? ufs.fail_errno : 0);
                 }
                 first = 0;
                 {
                         /* Short sleep while a backlog exists, else 50 ms. */
-                        int backlog = serial >= 0 && ufs.ready && history_sent < history_len;
+                        int backlog = serial >= 0 && (ufs.ready || ufs.forward) &&
+                                      (history_sent < history_len || ufs.dis_owed);
                         const struct timespec delay = { .tv_sec = 0,
                                 .tv_nsec = backlog ? 2000000 : 50000000 };
                         nanosleep(&delay, NULL);
