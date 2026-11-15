@@ -48,6 +48,12 @@
 static int kmsg = -1;
 static char history[4 * 1024 * 1024];
 static size_t history_len;
+/* history_sent: bytes of history[] already written to the serial endpoint.
+ * history_dropped: bytes remember() discarded to make room (the heartbeat's
+ * cache_dropped). remember() keeps both right for every caller: kernel
+ * records and the container's forwarded L;/P; lines alike. */
+static size_t history_sent;
+static unsigned long long history_dropped;
 static unsigned long long deadline_sample_elapsed_ms;
 static int deadline_sample_valid;
 static int timer_wait_previous_error;
@@ -414,6 +420,8 @@ static size_t remember(const char *s, size_t n)
                 memmove(history, history + discard, history_len - discard);
                 history_len -= discard;
                 discarded = discard;
+                history_sent = history_sent > discard ? history_sent - discard : 0;
+                history_dropped += discard;
         }
         memcpy(history + history_len, s, n);
         history_len += n;
@@ -1034,8 +1042,7 @@ int main(void)
         int clock_failed;
         unsigned long long last_gadget = 0, last_alive = 0, last_devkmsg = 0, last_forward = 0;
         int first = 1;
-        size_t sent = 0;
-        unsigned long long dropped_total = 0, kmsg_lost = 0;
+        unsigned long long kmsg_lost = 0;
         char record[8192];
         struct utsname uts;
         struct container box = {0};
@@ -1139,7 +1146,7 @@ int main(void)
                                 announce("serial open errno=%d (%s)", error,
                                          error ? strerror(error) : "success");
                         serial_previous_error = error;
-                        sent = 0;
+                        history_sent = 0;
                 }
                 ufs_input_poll(&ufs, serial);
                 if (ufs.done_requested == 1) {
@@ -1156,8 +1163,6 @@ int main(void)
                         n = read(reader, record, sizeof(record));
                         if (n > 0) {
                                 size_t dropped = remember(record, n);
-                                dropped_total += dropped;
-                                sent = sent > dropped ? sent - dropped : 0;
                                 if (dropped && !ufs.attempted)
                                         ufs_fail(&ufs, "history-drop", ENOBUFS);
                                 if (ufs.snapshot_announced && !ufs.snapshot_seen &&
@@ -1189,12 +1194,12 @@ int main(void)
                                 forward_poll(&fwd[i], box.pid);
                 }
                 if (serial >= 0 && ufs.ready) {
-                        for (int i = 0; i < 64 && sent < history_len; i++) {
-                                n = write(serial, history + sent, history_len - sent);
+                        for (int i = 0; i < 64 && history_sent < history_len; i++) {
+                                n = write(serial, history + history_sent, history_len - history_sent);
                                 if (n > 0) {
-                                        sent += n;
+                                        history_sent += n;
                                         serial_write_previous_error = 0;
-                                        if (ufs.snapshot_seen && sent >= ufs.snapshot_end)
+                                        if (ufs.snapshot_seen && history_sent >= ufs.snapshot_end)
                                                 ufs.snapshot_sent = 1;
                                         continue;
                                 }
@@ -1214,10 +1219,10 @@ int main(void)
                 /* After the probe stage the snapshot offsets are no longer
                  * used: drop bytes the host already received so the cache
                  * only ever discards unsent data, and rarely memmoves. */
-                if (ufs.attempted && sent >= 1024 * 1024) {
-                        memmove(history, history + sent, history_len - sent);
-                        history_len -= sent;
-                        sent = 0;
+                if (ufs.attempted && history_sent >= 1024 * 1024) {
+                        memmove(history, history + history_sent, history_len - history_sent);
+                        history_len -= history_sent;
+                        history_sent = 0;
                 }
                 ufs_start_probe(&ufs, serial, reader, timer_reader);
                 ufs_reap_probe(&ufs);
@@ -1244,14 +1249,14 @@ int main(void)
                                  now, deadline_seconds, usb_state.stage, -usb_state.error,
                                  usb_state.udc[0] ? usb_state.udc : "none", ufs.ready,
                                  ufs.requested, ufs.probe_status_ok, ufs.start_requested,
-                                 (long)box.pid, box.reaped, box.killed, history_len, sent,
-                                 dropped_total, kmsg_lost,
+                                 (long)box.pid, box.reaped, box.killed, history_len, history_sent,
+                                 history_dropped, kmsg_lost,
                                  uname_valid ? uts.release : "unavailable");
                 }
                 first = 0;
                 {
                         /* Short sleep while a backlog exists, else 50 ms. */
-                        int backlog = serial >= 0 && ufs.ready && sent < history_len;
+                        int backlog = serial >= 0 && ufs.ready && history_sent < history_len;
                         const struct timespec delay = { .tv_sec = 0,
                                 .tv_nsec = backlog ? 2000000 : 50000000 };
                         nanosleep(&delay, NULL);
