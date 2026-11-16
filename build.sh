@@ -73,7 +73,7 @@ if ! ./romram-handshake-test > handshake-test.log 2>&1; then cat handshake-test.
 tail -n 2 handshake-test.log
 bash romram-handshake-mutants.sh > handshake-mutants.log 2>&1 || { cat handshake-mutants.log; exit 1; }
 tail -n 1 handshake-mutants.log
-# build-44: the SLEEP_OK deadline evidence line (romram-sleep-evidence.h)
+# build-44/45: the SLEEP_OK deadline evidence lines and verdict (romram-sleep-evidence.h)
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all -fno-omit-frame-pointer romram-sleep-evidence-test.c -o romram-sleep-evidence-test
 if ! ./romram-sleep-evidence-test > sleep-evidence-test.log 2>&1; then cat sleep-evidence-test.log; exit 1; fi

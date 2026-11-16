@@ -1078,12 +1078,14 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s; build-44: evidence line)
+## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s; build-44/45: evidence lines)
 
-Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-44**
-(current) = build-43 plus the deadline evidence line (below); build-43 = build-42 with the deadline
-420 s (7 min): build.sh makes a SLEEP_OK ramdisk exactly 420 s and every other ramdisk exactly 600 s.
-Non-SLEEP_OK builds are unchanged (their PID1 is byte-identical). Packs (build-44, int14 r6): `int14-sleep-r6` (s2idle default
+Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-45**
+(current) = build-44 with per-cycle deadline evidence and a verdict (below; Sol R3 on build-44);
+build-44 = build-43 plus the first evidence line; build-43 = build-42 with the deadline 420 s (7 min):
+build.sh makes a SLEEP_OK ramdisk exactly 420 s and every other ramdisk exactly 600 s. Non-SLEEP_OK
+builds are unchanged (their PID1 is byte-identical). The build-44 packs are kept as `-r6-b44`, the
+build-43 ones as `-r6-b43`. Packs (build-45, int14 r6): `int14-sleep-r6` (s2idle default
 DTB) and `int14-sleep-rtc-deep-r6` (S-RTC + deep default; OWNER GATE S-RTC: attended T3 only). There
 is no `-sleep-deep-r6`: the deep and RTC tests run in one boot of the rtc-deep pack (below). The
 build-42 packs (`int14-sleep-r5`, `-sleep-deep-r5`, `-sleep-rtc-deep-r5`, 600 s) are superseded.
@@ -1109,17 +1111,41 @@ What changes:
   alarm armed (...) errno=0; RTC wake alarms available|not available: ...` (the timer start), and
   `crownlte-romram: sleep_ok=1: /sys/power/state, wakeup_count, mem_sleep left visible ...`.
   `/crownlte/payload-id` ends with `; sleep_ok 1`.
-- **Deadline evidence line (build-44).** Right before the deadline restart the timer child writes one
-  line, `crownlte-diag: sleep_ok evidence: reason=... elapsed_ms=... suspended_ms=... timer_sleeps=...
-  last_sleep_ms=... last_wake_elapsed_ms=... last_sleep_start_elapsed_ms=... suspend_success=...
-  suspend_fail=... last_failed_dev/errno/step=... pm_wakeup_irq=... irq_name=... rtc0_wakeups=...
-  last_resume_reason=... kmsg_last_suspend_entry_s=... kmsg_last_suspend_exit_s=... pmsg=...`, to
-  /dev/kmsg (and /dev/pmsg0 if present; `pmsg=-2`: the trial DT has no pmsg zone). The timer tracks
-  every suspend it sees (CLOCK_BOOTTIME minus CLOCK_MONOTONIC grows only in suspend): `last_*` is the
-  last sleep, in PID1 time. **Where to read it with the cable out:** the trial DT's ramoops console
-  zone is what the returned 4.9 Lineage exposes as `/sys/fs/pstore/pmsg-ramoops-0`, which run-trial.sh
-  saves as `first-return-pmsg.bin` (it holds the trial boot's last ~16 KB of console: every earlier
-  trial dir shows PID1's deadline lines there). `grep -a 'sleep_ok evidence' first-return-pmsg.bin`.
+- **Deadline evidence lines (build-45).** The timer child samples at each of its 100 ms ticks the
+  kernel's own per-cycle counters: `/sys/power/suspend_stats/{success,fail}` (one per pm_suspend()),
+  the sleep platform's outcome counters (`exynos9810-sleep/status`: every cycle, s2idle or deep, counts
+  as exactly one of `slept` / `s2idle` / `early` / `aborted` / `refused`; `deep_requests` and `demoted`
+  count the arbiter), the RTC cell's `wakeup_count` (one per RTC alarm event) and CLOCK_BOOTTIME minus
+  CLOCK_MONOTONIC (grows while timekeeping is suspended: deep sleep **and** s2idle, so the clock gap
+  alone cannot tell them apart). A window between two samples with exactly one pm_suspend() and exactly
+  one outcome is one cycle (`single/<mode>`: `deep-slept` only when the platform counted `slept`); two
+  cycles in one window (`merged`), a gap with no outcome counted or a gap that grows again after it
+  (`unexplained`), or counters out of step (`inconsistent`) are `ambiguous`. A cycle's start is at
+  most `start_max_ms` = the sample after it minus its suspended time; sub-20 ms sleeps are separate
+  cycles and never add up into a longer one. At the deadline the timer waits up to 1 s for a cycle
+  still returning, reads the kernel log (`PM: suspend entry (<mode>)`, printed after the arbiter so a
+  demoted request reads `s2idle`; `Resume caused by IRQ <n>, <name>`; `PM: suspend exit`) as a
+  cross-check of the last cycle, and writes two lines (each < 1024 bytes) to /dev/kmsg (and /dev/pmsg0
+  if present; `pmsg=-2`: the trial DT has no pmsg zone):
+  - `crownlte-diag: sleep_ok evidence: verdict=PASS|INCONCLUSIVE:<reason> reason=<restart reason>
+    elapsed_ms=... deadline_s=420 kill_ms=395000 cycles=<windows closed> last=[single|ambiguous/<mode>
+    t_prev=... t_next=... suspended_ms=... start_max_ms=... calls=<success>+<fail> deep_req=...
+    demoted=... slept=... s2idle=... early=... aborted=... refused=... rtc=... pm_wakeup_irq=...
+    irq_name=... last_resume_reason=...] kmsg=[entries=... last_mode=... last_entry_s=... exit=0|1
+    s2mps18_resume=0|1 orphan_exit=0|1 lost=0|1]` (`last`: the newest cycle; its counts are the
+    deltas over its window; times are PID1 time in ms);
+  - `crownlte-diag: sleep_ok evidence 2: boottime_ms=... monotonic_ms=... suspended_ms=...
+    cycles_suspended_ms=... pending=... suspend_success=... suspend_fail=... last_failed_dev=...
+    last_failed_errno=... last_failed_step=... pmsg=... older=[<kind>/<mode> t_prev..t_next Nms],...`
+    (up to three older cycles, newest first).
+  The kernel logs no per-cycle line of its own: `deep cycle: slept ...` is rate-limited and
+  `deep request: ...` is logged only when the veto set changes, so neither is used; the per-cycle
+  result comes from the counters above and the wake from `/sys/power/pm_wakeup_irq`,
+  `/sys/kernel/wakeup_reasons/last_resume_reason` (cleared at each suspend) and `/proc/interrupts`.
+  **Where to read them with the cable out:** the trial DT's ramoops console zone is what the returned
+  4.9 Lineage exposes as `/sys/fs/pstore/pmsg-ramoops-0`, which run-trial.sh saves as
+  `first-return-pmsg.bin` (it holds the trial boot's last ~16 KB of console: every earlier trial dir
+  shows PID1's deadline lines there). `grep -a 'sleep_ok evidence' first-return-pmsg.bin`.
 
 PID1 while unplugged:
 - **Unplug only after START** (Android running). Before START an EOF after READY disables the ROM stage
@@ -1172,22 +1198,30 @@ Times are PID1 time (`elapsed_ms`, CLOCK_BOOTTIME, from /init start); the restar
    again). At 420 s the deadline alarm (CLOCK_BOOTTIME_ALARM on the S-RTC) should wake it and PID1's
    timer restarts the phone into Lineage. If it has not restarted by ~480 s, press Power (the restart
    follows the wake; the run is then inconclusive for the RTC wake).
-6. After the return to Lineage, run-trial.sh saves `first-return-pmsg.bin`; read the evidence line.
+6. After the return to Lineage, run-trial.sh saves `first-return-pmsg.bin`; read both evidence
+   lines.
 
 **A keyless restart at ~420 s alone proves nothing**: the same restart happens with the phone awake
-(a late replug, a phone that never slept again). The RTC wake **passes** only if the evidence line
-shows all of:
-- `reason=deadline`;
-- `last_wake_elapsed_ms` between 420000 and 422000 (the timer woke within 2 s of the alarm);
-- `last_sleep_start_elapsed_ms` <= 395000 and `last_sleep_ms` >= 20000 (the second sleep began before
-  the container kill and lasted until the wake), and `timer_sleeps` >= 2;
-- the wake IRQ is the S2MPS18 PMIC interrupt (the RTC alarm's chain): `irq_name=s2mps18-irq`, or
-  `last_resume_reason` naming `s2mps18-irq`; and `rtc0_wakeups` >= 1 (the RTC cell's alarm event);
-- `suspended_ms` covers both sleeps: within 2 s of the first sleep (step 3's `deep cycle: slept ...
-  N ms`) plus `last_sleep_ms`.
+(a late replug, a phone that never slept again), and an s2idle sleep grows the clock gap like a deep
+one. The RTC wake **passes** only if line 1 shows `verdict=PASS`. PID1 computes it (tested on the
+host) from the newest cycle, and it means all of:
+- `reason=deadline`; no cycle still open (`pending=0` on line 2);
+- `last=[single/deep-slept ...]`: exactly one pm_suspend() (`calls=1+0`) and one platform outcome in
+  the window, and that outcome is `slept=1` (the platform completed deep sleep; a deep request demoted
+  to s2idle reads `single/s2idle`, a refused or early-woken one `deep-refused` / `deep-early`);
+- `t_next` between 420000 and 422000 (the sample after the wake, within 2 s of the alarm);
+- `start_max_ms` <= 395000 (the cycle began before the container kill) and `suspended_ms` >= 20000;
+- `rtc` >= 1 (the RTC cell's alarm event in that window) and the wake IRQ is the S2MPS18 PMIC
+  interrupt, the RTC alarm's chain (`irq_name=s2mps18-irq`, or `last_resume_reason` naming it);
+- the kernel log agrees on the same cycle: `kmsg=[... last_mode=deep ... exit=1 s2mps18_resume=1
+  orphan_exit=0 lost=0]` (its last entry is deep, it has its exit and an S2MPS18 resume line, and no
+  record was lost).
+Also check by hand: line 2's `older=` shows step 3's sleep as `single/deep-slept` with about the
+`deep cycle: slept ... N ms` time captured at step 4 (a mismatch: report).
 
-**Inconclusive** (report, no verdict on the RTC wake): the evidence line is missing; any criterion
-above fails; a replug or capture after 360 s; the second deep entry at or after 395 s, or not seen
-(`last_sleep_start_elapsed_ms` before step 4's replug means the last recorded sleep is the first
-one); a wake IRQ other than `s2mps18-irq` (for example the power key); `reason` other than
-`deadline`; a Power press needed after 420 s.
+**Inconclusive** (report, no verdict on the RTC wake): any `verdict=INCONCLUSIVE:<reason>`, for example
+`last-window-ambiguous` (merged sleeps, a gap without its outcome), `last-cycle-not-deep-slept` (s2idle
+demotion), `cycle-still-open`, `kmsg-exit-missing`, `kmsg-entry-missing`, `kmsg-lost`,
+`entered-after-the-container-kill`, `wake-not-at-the-deadline`, `no-rtc-alarm-event`,
+`wake-irq-not-s2mps18`; line 1 missing from `first-return-pmsg.bin`; a replug or capture after 360 s;
+a Power press needed after 420 s.

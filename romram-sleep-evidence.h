@@ -1,16 +1,32 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * crownlte ROM-RAM PID1, SLEEP_OK only (build-44): the deadline restart's
- * evidence line. The independent timer child tracks suspends (CLOCK_BOOTTIME
- * minus CLOCK_MONOTONIC grows only while the system is suspended) and, right
- * before its deadline reboot, writes one line saying why the system was
- * awake: the suspend statistics, the wake IRQ and its name, the last resume
- * reason, the RTC's wakeup count, the last suspend entry/exit in the kernel
- * log, and its own record of the last sleep. The line goes to /dev/kmsg; the
- * trial DT has no pmsg zone (pmsg-size 0), but its console zone is what the
- * returned 4.9 Lineage reads as pmsg-ramoops-0 (run-trial.sh
- * first-return-pmsg.bin), so the line survives with the cable out.
- * Included by init.c (with RR_SLEEP_OK) and romram-sleep-evidence-test.c.
+ * crownlte ROM-RAM PID1, SLEEP_OK only: the deadline restart's evidence
+ * (build-44; per-cycle from build-45, Sol R3 on build-44).
+ *
+ * The independent timer child samples, at each of its 100 ms ticks, the
+ * kernel's own per-cycle counters: /sys/power/suspend_stats/{success,fail}
+ * (one pm_suspend() = exactly one of them), the sleep platform's outcome
+ * counters (/sys/devices/platform/exynos9810-sleep/status: e9s_end() counts
+ * every cycle, s2idle or deep, as exactly one of slept/s2idle/early/
+ * aborted/refused; deep_requests/demoted count the arbiter), the RTC cell's
+ * wakeup_count (one per RTC alarm event) and CLOCK_BOOTTIME minus
+ * CLOCK_MONOTONIC (grows only while timekeeping is suspended: deep sleep AND
+ * s2idle, whose tick_freeze() suspends it too). A window between two ticks
+ * that holds exactly one pm_suspend() and exactly one platform outcome is
+ * one complete cycle: its suspended time is the exact gap growth, its start
+ * is at most (tick after) - (suspended time). Anything else (two cycles in
+ * one window, a gap without a counted cycle, counters out of step) is
+ * recorded as ambiguous. The kernel log gives a cross-check of the last
+ * cycle: "PM: suspend entry (<mode>)" (printed after the arbiter, so a
+ * demoted request reads s2idle), "Resume caused by IRQ <n>, <name>" and
+ * "PM: suspend exit"; an exit without its entry, an entry without its exit
+ * or a lost record make it incomplete. rr_ev_verdict() turns the last cycle
+ * into PASS or INCONCLUSIVE:<reason> for the RTC-wake run (RUN-SHEET).
+ *
+ * The lines go to /dev/kmsg (the trial DT has no pmsg zone; its console zone
+ * is what the returned 4.9 Lineage reads as pmsg-ramoops-0, run-trial.sh
+ * first-return-pmsg.bin). Included by init.c (with RR_SLEEP_OK) and
+ * romram-sleep-evidence-test.c.
  */
 #ifndef ROMRAM_SLEEP_EVIDENCE_H
 #define ROMRAM_SLEEP_EVIDENCE_H
@@ -21,45 +37,210 @@
 #include <string.h>
 #include <unistd.h>
 
-/* a suspend shorter than this is not counted (two clock reads jitter < 1 ms) */
-#define RR_SLEEP_MIN_MS		20ULL
+/* a gap growth below this is clock-read jitter, not a suspend (us) */
+#define RR_GAP_MIN_US		2000ULL
+#define RR_RING			4
+#define RR_RTC_IRQ_NAME		"s2mps18-irq"
+/* a line's buffer: with "<6>" and "\n" it stays under /dev/kmsg's 1024-byte record limit */
+#define RR_LINE_MAX		1016
 
-struct rr_sleep_track {
-	int valid;
-	unsigned int sleeps;			/* suspends seen by the timer */
-	unsigned long long gap_ms;		/* BOOTTIME - MONOTONIC at the last count */
-	unsigned long long last_sleep_ms;	/* length of the last suspend */
-	unsigned long long last_wake_ms;	/* PID1 time (elapsed) of the tick after it */
+/* ---------------------------------------------------- the counters ---- */
+struct rr_counters {
+	int ok;				/* every source read */
+	unsigned long long success, fail;
+	unsigned long long deep_req, demoted, s2idle, slept, early, aborted, refused;
+	unsigned long long rtc;
 };
 
-/* One timer tick: @gap_ms = BOOTTIME - MONOTONIC now, @elapsed_ms = PID1 time. */
-static void rr_sleep_tick(struct rr_sleep_track *t, unsigned long long gap_ms,
-			  unsigned long long elapsed_ms)
+/* The platform status' first line: "deep_requests %u demoted %u s2idle %u slept %u early %u aborted %u refused %u ..." */
+static int rr_parse_status(const char *text, struct rr_counters *c)
 {
-	if (!t->valid) {
-		t->valid = 1;
-		t->gap_ms = gap_ms;
-		return;
-	}
-	if (gap_ms >= t->gap_ms + RR_SLEEP_MIN_MS) {
-		t->sleeps++;
-		t->last_sleep_ms = gap_ms - t->gap_ms;
-		t->last_wake_ms = elapsed_ms;
-		t->gap_ms = gap_ms;
-	}
+	unsigned long long v[7];
+
+	if (sscanf(text, "deep_requests %llu demoted %llu s2idle %llu slept %llu early %llu aborted %llu refused %llu",
+		   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) != 7)
+		return -EINVAL;
+	c->deep_req = v[0];
+	c->demoted = v[1];
+	c->s2idle = v[2];
+	c->slept = v[3];
+	c->early = v[4];
+	c->aborted = v[5];
+	c->refused = v[6];
+	return 0;
 }
 
-struct rr_sleep_evidence {
-	const char *reason;
-	unsigned int deadline_s;
-	unsigned long long elapsed_ms, boot_ms, mono_ms;
-	struct rr_sleep_track track;
-	char success[16], fail[16], failed_dev[48], failed_errno[16], failed_step[24];
-	char wake_irq[16], wake_irq_name[48], rtc_wakeups[16], resume_reason[96];
-	char kmsg_entry[24], kmsg_exit[24];
-	int pmsg;				/* 0 written, else -errno */
+static int rr_read_text(const char *root, const char *path, char *buf, size_t n)
+{
+	char p[256];
+	int fd;
+	ssize_t r;
+
+	snprintf(p, sizeof(p), "%s%s", root, path);
+	fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return -errno;
+	r = read(fd, buf, n - 1);
+	close(fd);
+	if (r < 0)
+		return -errno;
+	buf[r] = 0;
+	return 0;
+}
+
+static int rr_read_ull(const char *root, const char *path, unsigned long long *v)
+{
+	char buf[64], *end;
+
+	if (rr_read_text(root, path, buf, sizeof(buf)))
+		return -EIO;
+	*v = strtoull(buf, &end, 10);
+	return end == buf ? -EINVAL : 0;
+}
+
+static void rr_read_counters(const char *root, struct rr_counters *c)
+{
+	char st[512];
+
+	memset(c, 0, sizeof(*c));
+	c->ok = !rr_read_ull(root, "/sys/power/suspend_stats/success", &c->success) &&
+		!rr_read_ull(root, "/sys/power/suspend_stats/fail", &c->fail) &&
+		!rr_read_text(root, "/sys/devices/platform/exynos9810-sleep/status", st, sizeof(st)) &&
+		!rr_parse_status(st, c);
+	if (rr_read_ull(root, "/sys/class/rtc/rtc0/device/power/wakeup_count", &c->rtc))
+		c->rtc = 0;	/* no wake alarm RTC: d_rtc stays 0 */
+}
+
+/* ------------------------------------------------------- the cycles ---- */
+enum rr_kind { RR_SINGLE = 1, RR_AMBIGUOUS };
+
+struct rr_cycle {
+	int kind;
+	const char *mode;	/* deep-slept, s2idle, deep-early, deep-aborted, deep-refused, failed; merged, unexplained, inconsistent */
+	unsigned long long t_prev, t_next;	/* PID1 time (ms) of the ticks around it */
+	unsigned long long gap_us;		/* timekeeping suspended in the window */
+	unsigned long long d_success, d_fail, d_deep_req, d_demoted;
+	unsigned long long d_s2idle, d_slept, d_early, d_aborted, d_refused, d_rtc;
+	char wake_irq[16], wake_irq_name[48], resume_reason[96];
 };
 
+struct rr_cycles {
+	int valid, pending;
+	struct rr_counters base;
+	unsigned long long base_gap_us, base_t;
+	/* when the window went pending: the gap, and the platform outcomes already counted */
+	unsigned long long pend_gap_us, pend_outs;
+	unsigned int n;				/* windows closed */
+	unsigned long long sum_gap_us;		/* over the closed windows */
+	struct rr_cycle ring[RR_RING];		/* ring[(n - 1) % RR_RING] = the newest */
+};
+
+static const struct rr_cycle *rr_newest(const struct rr_cycles *s)
+{
+	return s->n ? &s->ring[(s->n - 1) % RR_RING] : NULL;
+}
+
+static void rr_classify(struct rr_cycle *y)
+{
+	unsigned long long outs = y->d_s2idle + y->d_slept + y->d_early + y->d_aborted + y->d_refused;
+	unsigned long long calls = y->d_success + y->d_fail;
+
+	y->kind = RR_AMBIGUOUS;
+	if (calls == 0) {
+		y->mode = "unexplained";	/* timekeeping suspended without a counted pm_suspend() */
+		return;
+	}
+	if (calls > 1) {
+		y->mode = "merged";		/* several cycles between two samples */
+		return;
+	}
+	if (outs > 1 || (y->d_success && outs != 1)) {
+		y->mode = "inconsistent";
+		return;
+	}
+	y->kind = RR_SINGLE;
+	y->mode = y->d_slept ? "deep-slept" : y->d_s2idle ? "s2idle" : y->d_early ? "deep-early" :
+		  y->d_aborted ? "deep-aborted" : y->d_refused ? "deep-refused" : "failed";
+}
+
+/*
+ * One sample. @c: the counters now (c->ok false: unreadable, the window is
+ * then ambiguous when it closes), @gap_us: CLOCK_BOOTTIME - CLOCK_MONOTONIC,
+ * @t: PID1 time (ms). Returns the cycle closed by this sample, or NULL.
+ */
+static struct rr_cycle *rr_cycles_tick(struct rr_cycles *s, const struct rr_counters *c,
+				       unsigned long long gap_us, unsigned long long t)
+{
+	struct rr_cycle *y;
+	unsigned long long calls;
+
+	if (!s->valid || !c->ok || !s->base.ok) {
+		if (s->valid && s->base.ok && !c->ok)
+			return NULL;		/* keep the window; read again next tick */
+		s->valid = 1;
+		s->base = *c;
+		s->base_gap_us = gap_us;
+		s->base_t = t;
+		s->pending = 0;
+		return NULL;
+	}
+	calls = (c->success + c->fail) - (s->base.success + s->base.fail);
+	if (!calls) {
+		if (gap_us >= s->base_gap_us + RR_GAP_MIN_US) {
+			/*
+			 * Suspended; pm_suspend() not returned yet. User space
+			 * runs again only after the thaw, and e9s_end() has
+			 * counted the cycle's outcome before it: a gap seen
+			 * with no outcome counted is not a platform cycle.
+			 */
+			if (!s->pending) {
+				s->pend_gap_us = gap_us;
+				s->pend_outs = (c->s2idle + c->slept + c->early + c->aborted + c->refused) -
+					       (s->base.s2idle + s->base.slept + s->base.early +
+						s->base.aborted + s->base.refused);
+			}
+			s->pending = 1;
+		} else if (!s->pending) {
+			s->base_gap_us = gap_us;
+			s->base_t = t;
+			s->base.rtc = c->rtc;
+		}
+		return NULL;
+	}
+	y = &s->ring[s->n % RR_RING];
+	memset(y, 0, sizeof(*y));
+	y->t_prev = s->base_t;
+	y->t_next = t;
+	y->gap_us = gap_us > s->base_gap_us ? gap_us - s->base_gap_us : 0;
+	y->d_success = c->success - s->base.success;
+	y->d_fail = c->fail - s->base.fail;
+	y->d_deep_req = c->deep_req - s->base.deep_req;
+	y->d_demoted = c->demoted - s->base.demoted;
+	y->d_s2idle = c->s2idle - s->base.s2idle;
+	y->d_slept = c->slept - s->base.slept;
+	y->d_early = c->early - s->base.early;
+	y->d_aborted = c->aborted - s->base.aborted;
+	y->d_refused = c->refused - s->base.refused;
+	y->d_rtc = c->rtc >= s->base.rtc ? c->rtc - s->base.rtc : 0;
+	snprintf(y->wake_irq, sizeof(y->wake_irq), "-");
+	snprintf(y->wake_irq_name, sizeof(y->wake_irq_name), "-");
+	snprintf(y->resume_reason, sizeof(y->resume_reason), "-");
+	rr_classify(y);
+	/* the gap grew before its outcome was counted, or again after: not one cycle */
+	if (s->pending && (!s->pend_outs || gap_us >= s->pend_gap_us + RR_GAP_MIN_US)) {
+		y->kind = RR_AMBIGUOUS;
+		y->mode = "unexplained";
+	}
+	s->n++;
+	s->sum_gap_us += y->gap_us;
+	s->base = *c;
+	s->base_gap_us = gap_us;
+	s->base_t = t;
+	s->pending = 0;
+	return y;
+}
+
+/* ------------------------------------------------- text helpers ----- */
 /* First line of @src, every byte outside 0x21..0x7e as '_', "-" if empty. */
 static void rr_ev_clean(char *dst, size_t n, const char *src, size_t len)
 {
@@ -67,7 +248,7 @@ static void rr_ev_clean(char *dst, size_t n, const char *src, size_t len)
 
 	for (size_t i = 0; i < len && src[i] != '\n' && src[i] && j + 1 < n; i++)
 		dst[j++] = (src[i] > 0x20 && src[i] < 0x7f) ? src[i] : '_';
-	while (j && dst[j - 1] == '_')		/* trailing blanks */
+	while (j && dst[j - 1] == '_')
 		j--;
 	if (!j && n > 1)
 		dst[j++] = '-';
@@ -77,28 +258,16 @@ static void rr_ev_clean(char *dst, size_t n, const char *src, size_t len)
 /* @root + @path, its first line cleaned; "?<errno>" when unreadable. */
 static void rr_ev_read(const char *root, const char *path, char *dst, size_t n)
 {
-	char p[256], buf[256];
-	int fd;
-	ssize_t r;
+	char buf[256];
+	int e = rr_read_text(root, path, buf, sizeof(buf));
 
-	snprintf(p, sizeof(p), "%s%s", root, path);
-	fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-	if (fd < 0) {
-		snprintf(dst, n, "?%d", errno);
-		return;
-	}
-	r = read(fd, buf, sizeof(buf) - 1);
-	if (r < 0)
-		snprintf(dst, n, "?%d", errno);
+	if (e)
+		snprintf(dst, n, "?%d", -e);
 	else
-		rr_ev_clean(dst, n, buf, (size_t)r);
-	close(fd);
+		rr_ev_clean(dst, n, buf, strlen(buf));
 }
 
-/*
- * /proc/interrupts text: the name of IRQ @irq, the last field of its line
- * (" 123:  0  0 ... chip hwirq type  name"); "-" when absent.
- */
+/* /proc/interrupts text: the name of IRQ @irq (the last field of its line); "-" if absent. */
 static void rr_ev_irq_name(const char *text, const char *irq, char *dst, size_t n)
 {
 	size_t il = strlen(irq);
@@ -114,9 +283,9 @@ static void rr_ev_irq_name(const char *text, const char *irq, char *dst, size_t 
 		while (s < l + len && *s == ' ')
 			s++;
 		if ((size_t)(l + len - s) > il && !strncmp(s, irq, il) && s[il] == ':') {
-			for (const char *c = s; c < l + len; c++)
-				if (*c != ' ' && (c == s || c[-1] == ' '))
-					last = c;
+			for (const char *p = s; p < l + len; p++)
+				if (*p != ' ' && (p == s || p[-1] == ' '))
+					last = p;
 			if (last)
 				rr_ev_clean(dst, n, last, (size_t)(l + len - last));
 			return;
@@ -125,12 +294,51 @@ static void rr_ev_irq_name(const char *text, const char *irq, char *dst, size_t 
 	}
 }
 
-/* One /dev/kmsg record "pri,seq,ts_us,flags;message": the last suspend entry/exit. */
-static void rr_ev_kmsg_record(struct rr_sleep_evidence *ev, const char *rec, size_t n)
+/* The wake facts of the newest cycle (read right after it closed). */
+static void rr_cycle_wake(struct rr_cycle *y, const char *root, char *irqbuf, size_t irqbuf_size)
 {
-	const char *semi = memchr(rec, ';', n), *c1, *c2;
-	unsigned long long us;
-	char *dst = NULL;
+	char p[256];
+	int fd;
+	ssize_t r, total = 0;
+
+	rr_ev_read(root, "/sys/power/pm_wakeup_irq", y->wake_irq, sizeof(y->wake_irq));
+	rr_ev_read(root, "/sys/kernel/wakeup_reasons/last_resume_reason", y->resume_reason,
+		   sizeof(y->resume_reason));
+	snprintf(p, sizeof(p), "%s/proc/interrupts", root);
+	fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || irqbuf_size < 2)
+		return;
+	while (total + 1 < (ssize_t)irqbuf_size &&
+	       (r = read(fd, irqbuf + total, irqbuf_size - 1 - (size_t)total)) > 0)
+		total += r;
+	close(fd);
+	irqbuf[total] = 0;
+	rr_ev_irq_name(irqbuf, y->wake_irq, y->wake_irq_name, sizeof(y->wake_irq_name));
+}
+
+/* ------------------------------------------ the kernel log cross-check -- */
+struct rr_kmsg {
+	int entries;			/* "PM: suspend entry" records seen */
+	int open;			/* the last entry has no exit yet */
+	int last_exit;			/* the last cycle's exit was seen */
+	int last_rtc;			/* "Resume caused by IRQ ..., s2mps18-irq" inside the last cycle */
+	int orphan_exit;		/* the last exit had no entry before it */
+	int lost;			/* records lost (EPIPE) while scanning */
+	char last_mode[12];		/* the last entry's mode */
+	char last_entry_s[24];		/* its kernel timestamp */
+};
+
+static void rr_kmsg_init(struct rr_kmsg *k)
+{
+	memset(k, 0, sizeof(*k));
+	snprintf(k->last_mode, sizeof(k->last_mode), "-");
+	snprintf(k->last_entry_s, sizeof(k->last_entry_s), "-");
+}
+
+/* One /dev/kmsg record "pri,seq,ts_us,flags;message", in order. */
+static void rr_kmsg_record(struct rr_kmsg *k, const char *rec, size_t n)
+{
+	const char *semi = memchr(rec, ';', n), *msg, *c1, *c2;
 	size_t ml;
 
 	if (!semi)
@@ -139,71 +347,160 @@ static void rr_ev_kmsg_record(struct rr_sleep_evidence *ev, const char *rec, siz
 	c2 = c1 ? memchr(c1 + 1, ',', (size_t)(semi - c1 - 1)) : NULL;
 	if (!c2)
 		return;
-	ml = n - (size_t)(semi + 1 - rec);
-	if (ml >= 17 && !memcmp(semi + 1, "PM: suspend entry", 17))
-		dst = ev->kmsg_entry;
-	else if (ml >= 16 && !memcmp(semi + 1, "PM: suspend exit", 16))
-		dst = ev->kmsg_exit;
-	if (!dst)
-		return;
-	us = strtoull(c2 + 1, NULL, 10);
-	snprintf(dst, sizeof(ev->kmsg_entry), "%llu.%06llu", us / 1000000ULL, us % 1000000ULL);
+	msg = semi + 1;
+	ml = n - (size_t)(msg - rec);
+	if (ml >= 19 && !memcmp(msg, "PM: suspend entry (", 19)) {
+		unsigned long long us = strtoull(c2 + 1, NULL, 10);
+		size_t i = 0;
+
+		while (i + 19 < ml && msg[19 + i] != ')' && i + 1 < sizeof(k->last_mode)) {
+			k->last_mode[i] = msg[19 + i];
+			i++;
+		}
+		k->last_mode[i] = 0;
+		snprintf(k->last_entry_s, sizeof(k->last_entry_s), "%llu.%06llu",
+			 us / 1000000ULL, us % 1000000ULL);
+		k->entries++;
+		k->open = 1;
+		k->last_exit = 0;
+		k->last_rtc = 0;
+		k->orphan_exit = 0;
+	} else if (ml >= 16 && !memcmp(msg, "PM: suspend exit", 16)) {
+		if (k->open) {
+			k->last_exit = 1;
+			k->orphan_exit = 0;
+		} else {
+			k->orphan_exit = 1;	/* its entry was lost or never seen */
+		}
+		k->open = 0;
+	} else if (k->open && memmem(msg, ml, "Resume caused by IRQ ", 21) &&
+		   memmem(msg, ml, RR_RTC_IRQ_NAME, strlen(RR_RTC_IRQ_NAME))) {
+		k->last_rtc = 1;
+	}
 }
 
-/* The line, without a newline or log level; returns its length (snprintf rules). */
-static int rr_ev_format(char *out, size_t n, const struct rr_sleep_evidence *ev)
-{
-	return snprintf(out, n,
-		"crownlte-diag: sleep_ok evidence: reason=%s elapsed_ms=%llu deadline_s=%u "
-		"boottime_ms=%llu monotonic_ms=%llu suspended_ms=%llu timer_sleeps=%u "
-		"last_sleep_ms=%llu last_wake_elapsed_ms=%llu last_sleep_start_elapsed_ms=%llu "
-		"suspend_success=%s suspend_fail=%s last_failed_dev=%s last_failed_errno=%s "
-		"last_failed_step=%s pm_wakeup_irq=%s irq_name=%s rtc0_wakeups=%s "
-		"last_resume_reason=%s kmsg_last_suspend_entry_s=%s kmsg_last_suspend_exit_s=%s pmsg=%d",
-		ev->reason, ev->elapsed_ms, ev->deadline_s, ev->boot_ms, ev->mono_ms,
-		ev->boot_ms >= ev->mono_ms ? ev->boot_ms - ev->mono_ms : 0, ev->track.sleeps,
-		ev->track.last_sleep_ms, ev->track.last_wake_ms,
-		ev->track.last_wake_ms >= ev->track.last_sleep_ms ?
-		ev->track.last_wake_ms - ev->track.last_sleep_ms : 0,
-		ev->success, ev->fail, ev->failed_dev, ev->failed_errno, ev->failed_step,
-		ev->wake_irq, ev->wake_irq_name, ev->rtc_wakeups, ev->resume_reason,
-		ev->kmsg_entry, ev->kmsg_exit, ev->pmsg);
-}
+/* ------------------------------------------------ the evidence lines ---- */
+struct rr_sleep_evidence {
+	const char *reason;		/* the timer's restart reason */
+	unsigned int deadline_s;
+	unsigned long long kill_ms;	/* the container kill (deadline - CONTAINER_MARGIN) */
+	unsigned long long elapsed_ms, boot_ms, mono_ms;
+	int pending;			/* a suspend still open when the evidence was taken */
+	char success[16], fail[16], failed_dev[48], failed_errno[16], failed_step[24];
+	struct rr_kmsg kmsg;
+	int pmsg;
+};
 
 /*
- * The files (under @root: "" on the phone, a directory in the host test).
- * The kernel log scan and the clocks are the caller's.
+ * The RTC-wake run (RUN-SHEET): the newest cycle must be one complete deep
+ * sleep (platform slept), entered before the container kill, at least 20 s
+ * long, woken within 2 s after the deadline by the S2MPS18 RTC alarm, and the
+ * kernel log must show the same cycle complete with that wake.
  */
-static void rr_ev_collect_files(struct rr_sleep_evidence *ev, const char *root,
-				char *irqbuf, size_t irqbuf_size)
+static const char *rr_ev_verdict(const struct rr_sleep_evidence *ev, const struct rr_cycles *s)
 {
-	char p[256];
-	int fd;
-	ssize_t r, total = 0;
+	const struct rr_cycle *y = rr_newest(s);
+	unsigned long long d = (unsigned long long)ev->deadline_s * 1000ULL;
 
+	if (strcmp(ev->reason, "deadline"))
+		return "INCONCLUSIVE:not-the-deadline";
+	if (ev->pending || s->pending)
+		return "INCONCLUSIVE:cycle-still-open";
+	if (!y)
+		return "INCONCLUSIVE:no-cycle";
+	if (y->kind != RR_SINGLE)
+		return "INCONCLUSIVE:last-window-ambiguous";
+	if (!y->d_slept)
+		return "INCONCLUSIVE:last-cycle-not-deep-slept";
+	if (y->t_next < d || y->t_next > d + 2000)
+		return "INCONCLUSIVE:wake-not-at-the-deadline";
+	if (y->t_next < y->gap_us / 1000ULL || y->t_next - y->gap_us / 1000ULL > ev->kill_ms)
+		return "INCONCLUSIVE:entered-after-the-container-kill";
+	if (y->gap_us < 20000000ULL)
+		return "INCONCLUSIVE:shorter-than-20s";
+	if (!y->d_rtc)
+		return "INCONCLUSIVE:no-rtc-alarm-event";
+	if (strcmp(y->wake_irq_name, RR_RTC_IRQ_NAME) && !strstr(y->resume_reason, RR_RTC_IRQ_NAME))
+		return "INCONCLUSIVE:wake-irq-not-s2mps18";
+	if (ev->kmsg.lost)
+		return "INCONCLUSIVE:kmsg-lost";
+	if (ev->kmsg.orphan_exit || !ev->kmsg.entries)
+		return "INCONCLUSIVE:kmsg-entry-missing";
+	if (!ev->kmsg.last_exit)
+		return "INCONCLUSIVE:kmsg-exit-missing";
+	if (strcmp(ev->kmsg.last_mode, "deep"))
+		return "INCONCLUSIVE:kmsg-mode-not-deep";
+	if (!ev->kmsg.last_rtc)
+		return "INCONCLUSIVE:kmsg-resume-not-s2mps18";
+	return "PASS";
+}
+
+static int rr_ev_format_cycle(char *out, size_t n, const struct rr_cycle *y)
+{
+	unsigned long long ms = y->gap_us / 1000ULL;
+
+	return snprintf(out, n,
+		"%s/%s t_prev=%llu t_next=%llu suspended_ms=%llu start_max_ms=%llu calls=%llu+%llu "
+		"deep_req=%llu demoted=%llu slept=%llu s2idle=%llu early=%llu aborted=%llu refused=%llu rtc=%llu",
+		y->kind == RR_SINGLE ? "single" : "ambiguous", y->mode, y->t_prev, y->t_next, ms,
+		y->t_next >= ms ? y->t_next - ms : 0, y->d_success, y->d_fail, y->d_deep_req,
+		y->d_demoted, y->d_slept, y->d_s2idle, y->d_early, y->d_aborted, y->d_refused, y->d_rtc);
+}
+
+/* Line 1: the verdict, the newest cycle with its wake, the kernel log cross-check. */
+static int rr_ev_format1(char *out, size_t n, const struct rr_sleep_evidence *ev,
+			 const struct rr_cycles *s)
+{
+	const struct rr_cycle *y = rr_newest(s);
+	char cyc[512];
+
+	if (y)
+		rr_ev_format_cycle(cyc, sizeof(cyc), y);
+	else
+		snprintf(cyc, sizeof(cyc), "none");
+	return snprintf(out, n,
+		"crownlte-diag: sleep_ok evidence: verdict=%s reason=%s elapsed_ms=%llu deadline_s=%u "
+		"kill_ms=%llu cycles=%u last=[%s pm_wakeup_irq=%s irq_name=%s last_resume_reason=%s] "
+		"kmsg=[entries=%d last_mode=%s last_entry_s=%s exit=%d s2mps18_resume=%d orphan_exit=%d lost=%d]",
+		rr_ev_verdict(ev, s), ev->reason, ev->elapsed_ms, ev->deadline_s, ev->kill_ms, s->n,
+		cyc, y ? y->wake_irq : "-", y ? y->wake_irq_name : "-", y ? y->resume_reason : "-",
+		ev->kmsg.entries, ev->kmsg.last_mode, ev->kmsg.last_entry_s, ev->kmsg.last_exit,
+		ev->kmsg.last_rtc, ev->kmsg.orphan_exit, ev->kmsg.lost);
+}
+
+/* Line 2: the cross-check totals, suspend_stats and the older cycles (short form). */
+static int rr_ev_format2(char *out, size_t n, const struct rr_sleep_evidence *ev,
+			 const struct rr_cycles *s)
+{
+	int len = snprintf(out, n,
+		"crownlte-diag: sleep_ok evidence 2: boottime_ms=%llu monotonic_ms=%llu suspended_ms=%llu "
+		"cycles_suspended_ms=%llu pending=%d suspend_success=%s suspend_fail=%s last_failed_dev=%s "
+		"last_failed_errno=%s last_failed_step=%s pmsg=%d older=",
+		ev->boot_ms, ev->mono_ms, ev->boot_ms >= ev->mono_ms ? ev->boot_ms - ev->mono_ms : 0,
+		s->sum_gap_us / 1000ULL, ev->pending || s->pending, ev->success, ev->fail,
+		ev->failed_dev, ev->failed_errno, ev->failed_step, ev->pmsg);
+
+	for (unsigned int i = 2; i <= RR_RING && i <= s->n && len > 0 && (size_t)len < n; i++) {
+		const struct rr_cycle *y = &s->ring[(s->n - i) % RR_RING];
+		unsigned long long ms = y->gap_us / 1000ULL;
+
+		len += snprintf(out + len, n - (size_t)len, "%s[%s/%s %llu..%llu %llums]",
+				i > 2 ? "," : "", y->kind == RR_SINGLE ? "single" : "ambiguous",
+				y->mode, y->t_prev, y->t_next, ms);
+	}
+	if (s->n < 2 && len > 0 && (size_t)len < n)
+		len += snprintf(out + len, n - (size_t)len, "none");
+	return len;
+}
+
+static void rr_ev_collect_stats(struct rr_sleep_evidence *ev, const char *root)
+{
 	rr_ev_read(root, "/sys/power/suspend_stats/success", ev->success, sizeof(ev->success));
 	rr_ev_read(root, "/sys/power/suspend_stats/fail", ev->fail, sizeof(ev->fail));
-	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_dev", ev->failed_dev,
-		   sizeof(ev->failed_dev));
+	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_dev", ev->failed_dev, sizeof(ev->failed_dev));
 	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_errno", ev->failed_errno,
 		   sizeof(ev->failed_errno));
 	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_step", ev->failed_step,
 		   sizeof(ev->failed_step));
-	rr_ev_read(root, "/sys/power/pm_wakeup_irq", ev->wake_irq, sizeof(ev->wake_irq));
-	rr_ev_read(root, "/sys/class/rtc/rtc0/device/power/wakeup_count", ev->rtc_wakeups,
-		   sizeof(ev->rtc_wakeups));
-	rr_ev_read(root, "/sys/kernel/wakeup_reasons/last_resume_reason", ev->resume_reason,
-		   sizeof(ev->resume_reason));
-	snprintf(ev->wake_irq_name, sizeof(ev->wake_irq_name), "-");
-	snprintf(p, sizeof(p), "%s/proc/interrupts", root);
-	fd = open(p, O_RDONLY | O_CLOEXEC);
-	if (fd < 0 || !irqbuf_size)
-		return;
-	while (total + 1 < (ssize_t)irqbuf_size &&
-	       (r = read(fd, irqbuf + total, irqbuf_size - 1 - (size_t)total)) > 0)
-		total += r;
-	close(fd);
-	irqbuf[total] = 0;
-	rr_ev_irq_name(irqbuf, ev->wake_irq, ev->wake_irq_name, sizeof(ev->wake_irq_name));
 }
 #endif

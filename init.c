@@ -550,87 +550,116 @@ static int timer_wake_alarm(const struct timespec *start, int *ep_out)
 
 #include "romram-sleep-evidence.h"
 
-static unsigned long long timer_ts_ms(const struct timespec *t)
+static unsigned long long timer_ts_us(const struct timespec *t)
 {
-        return (unsigned long long)t->tv_sec * 1000ULL + (unsigned long long)t->tv_nsec / 1000000ULL;
+        return (unsigned long long)t->tv_sec * 1000000ULL + (unsigned long long)t->tv_nsec / 1000ULL;
 }
 
-/* build-44: one tick of the suspend record (BOOTTIME - MONOTONIC grows only in suspend) */
-static void timer_sleep_tick(struct rr_sleep_track *t)
+static struct rr_cycles timer_cycles;
+static char timer_irqbuf[65536];
+
+/*
+ * build-45 (Sol R3 on build-44): one sample of the per-cycle counters
+ * (romram-sleep-evidence.h); a window that closes gets its wake facts.
+ */
+static void timer_cycle_tick(const struct timespec *start)
 {
+        struct rr_counters c;
+        struct rr_cycle *y;
         struct timespec m, b;
+        unsigned long long gap = 0, t;
 
         if (clock_gettime(CLOCK_MONOTONIC, &m) || clock_gettime(CLOCK_BOOTTIME, &b))
                 return;
-        if (timer_ts_ms(&b) >= timer_ts_ms(&m))
-                rr_sleep_tick(t, timer_ts_ms(&b) - timer_ts_ms(&m), deadline_sample_elapsed_ms);
+        if (timer_ts_us(&b) >= timer_ts_us(&m))
+                gap = timer_ts_us(&b) - timer_ts_us(&m);
+        t = (timer_ts_us(&b) - (timer_ts_us(start) <= timer_ts_us(&b) ? timer_ts_us(start) : 0)) / 1000ULL;
+        rr_read_counters("", &c);
+        y = rr_cycles_tick(&timer_cycles, &c, gap, t);
+        if (y)
+                rr_cycle_wake(y, "", timer_irqbuf, sizeof(timer_irqbuf));
+}
+
+/* One pass over /dev/kmsg into @k (non-blocking; EPIPE = records lost). */
+static void timer_kmsg_scan(struct rr_kmsg *k)
+{
+        static char rec[8192];
+        int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+        rr_kmsg_init(k);
+        if (fd < 0) {
+                k->lost = 1;
+                return;
+        }
+        for (int i = 0; i < 65536; i++) {
+                ssize_t r = read(fd, rec, sizeof(rec));
+
+                if (r > 0)
+                        rr_kmsg_record(k, rec, (size_t)r);
+                else if (r < 0 && errno == EPIPE)
+                        k->lost = 1;
+                else
+                        break;
+        }
+        close(fd);
 }
 
 /*
- * build-44 (Sol R2-S2 on build-43): right before the restart, one line on why
- * the system is awake (romram-sleep-evidence.h), to /dev/kmsg (its console
- * copy is what the returned Lineage reads as pmsg-ramoops-0) and, if the
- * kernel has one, /dev/pmsg0. Bounded: sysfs/proc reads and one non-blocking
- * pass over /dev/kmsg; nothing here can stop the restart.
+ * build-44/45: right before the restart, the evidence lines (verdict, the
+ * newest cycle, the kernel log cross-check; then totals and older cycles)
+ * to /dev/kmsg, whose console copy is what the returned Lineage reads as
+ * pmsg-ramoops-0, and to /dev/pmsg0 if the kernel has one. A cycle still
+ * open (woken, pm_suspend() not returned yet) is waited for, up to 1 s.
+ * Bounded; nothing here can stop the restart.
  */
-static void timer_evidence(int reason, const struct rr_sleep_track *t)
+static void timer_evidence(int reason, const struct timespec *start)
 {
         static const char * const names[] = {
                 [TIMER_EXPIRED] = "deadline", [TIMER_CLOCK_ERROR] = "clock-error",
                 [TIMER_BACKWARDS] = "clock-backwards", [TIMER_TICK_BOUND] = "tick-bound",
                 [TIMER_SLEEP_ERROR] = "sleep-error", [TIMER_INITIAL_CLOCK_ERROR] = "initial-clock-error",
         };
+        const struct timespec step = { .tv_sec = 0, .tv_nsec = 50000000 };
         static struct rr_sleep_evidence ev;
-        static char irqbuf[65536], rec[8192], line[1200];
+        static char l1[RR_LINE_MAX], l2[RR_LINE_MAX];
         struct timespec m, b;
-        int fd, n;
+        int fd;
 
         memset(&ev, 0, sizeof(ev));
         ev.reason = reason > 0 && reason <= TIMER_INITIAL_CLOCK_ERROR ? names[reason] : "?";
         ev.deadline_s = deadline_seconds;
+        ev.kill_ms = (unsigned long long)(deadline_seconds - CONTAINER_MARGIN) * 1000ULL;
+        for (int i = 0; i < 20; i++) {
+                timer_cycle_tick(start);
+                timer_kmsg_scan(&ev.kmsg);
+                if (!timer_cycles.pending && !ev.kmsg.open)
+                        break;
+                nanosleep(&step, NULL);
+        }
+        ev.pending = timer_cycles.pending;
         ev.elapsed_ms = deadline_sample_elapsed_ms;
         if (!clock_gettime(CLOCK_MONOTONIC, &m) && !clock_gettime(CLOCK_BOOTTIME, &b)) {
-                ev.mono_ms = timer_ts_ms(&m);
-                ev.boot_ms = timer_ts_ms(&b);
+                ev.mono_ms = timer_ts_us(&m) / 1000ULL;
+                ev.boot_ms = timer_ts_us(&b) / 1000ULL;
         }
-        ev.track = *t;
-        snprintf(ev.kmsg_entry, sizeof(ev.kmsg_entry), "-");
-        snprintf(ev.kmsg_exit, sizeof(ev.kmsg_exit), "-");
-        rr_ev_collect_files(&ev, "", irqbuf, sizeof(irqbuf));
-        fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd >= 0) {
-                for (int i = 0; i < 65536; i++) {
-                        ssize_t r = read(fd, rec, sizeof(rec));
-
-                        if (r > 0)
-                                rr_ev_kmsg_record(&ev, rec, (size_t)r);
-                        else if (!(r < 0 && errno == EPIPE))
-                                break;
-                }
-                close(fd);
-        }
+        rr_ev_collect_stats(&ev, "");
         fd = open("/dev/pmsg0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         ev.pmsg = fd < 0 ? -errno : 0;
-        n = rr_ev_format(line, sizeof(line), &ev);
-        if (n <= 0 || (size_t)n >= sizeof(line) - 1)
-                n = (int)strlen(line);
+        rr_ev_format1(l1, sizeof(l1), &ev, &timer_cycles);
+        rr_ev_format2(l2, sizeof(l2), &ev, &timer_cycles);
         if (fd >= 0) {
-                line[n] = '\n';
-                if (write(fd, line, (size_t)n + 1) < 0)
+                if (dprintf(fd, "%s\n%s\n", l1, l2) < 0)
                         ev.pmsg = -errno;
-                line[n] = 0;
                 close(fd);
         }
         fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
         if (fd >= 0) {
-                char out[1300];
-                int k = snprintf(out, sizeof(out), "<6>%s\n", line);
+                /* one record per write */
+                int w1 = dprintf(fd, "<6>%s\n", l1);
+                int w2 = dprintf(fd, "<6>%s\n", l2);
 
-                if (k > 0 && (size_t)k < sizeof(out)) {
-                        ssize_t w = write(fd, out, (size_t)k);
-
-                        (void)w;
-                }
+                (void)w1;
+                (void)w2;
                 close(fd);
         }
 }
@@ -643,9 +672,6 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
         unsigned int ticks = 0;
         int reason = 0, error = 0, sample;
         int ep = -1, alarm_error = 0;
-#ifdef RR_SLEEP_OK
-        struct rr_sleep_track track = { 0 };
-#endif
         close(STDIN_FILENO); close(STDOUT_FILENO); close(STDERR_FILENO);
 #ifdef RR_SLEEP_OK
         alarm_error = clock_failed ? clock_failed : timer_wake_alarm(start, &ep);
@@ -662,7 +688,7 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                 error = sample == 2 ? errno : 0;
 #ifdef RR_SLEEP_OK
                 if (sample != 2)
-                        timer_sleep_tick(&track);
+                        timer_cycle_tick(start);
 #endif
                 if (sample) {
                         reason = sample == 2 ? TIMER_CLOCK_ERROR :
@@ -701,7 +727,7 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                 ticks++;
         }
 #ifdef RR_SLEEP_OK
-        timer_evidence(reason, &track);
+        timer_evidence(reason, start);
 #endif
         timer_event(fd, TIMER_RESTART, reason, error);
         /* Default reboot only; no sync, no recovery command. */
