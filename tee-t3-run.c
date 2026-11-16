@@ -5,6 +5,10 @@
  *
  *   a0 a1 a2  keymaster TA via the dedicated client crownlte-t3-km
  *   b0 b1     gatekeeper TA via the dedicated client crownlte-t3-gk
+ *   r1a       TEE R1 (Documentation/crownlte/tee-r1.md in the kernel): the
+ *             read-only RPMB relay must be ready; drivers sec/TIMA/
+ *             CryptoManager; keymaster TA open/close (client stage a0)
+ *   r1b       r1a + gatekeeper TA open/close (second client, stage b0)
  *
  * Modes:
  *   check              pre-flight: stage file == compiled stage, kernel guard
@@ -16,9 +20,14 @@
  *   daemon             T2 daemon (private user node, uid 1000, no_new_privs,
  *                      seccomp) plus -r preloads of exactly the pinned drivers
  *                      of this stage; LOAD_DRIVER allowed only then.
- *   client             private mount namespace for the stage client, own pid
- *                      namespace + fresh /proc (hidepid=invisible), then pid 2:
- *                      uid 1000 + seccomp + exec of the client.
+ *   client [IDX]       private mount namespace for stage client IDX (0, or 1
+ *                      for r1b), own pid namespace + fresh /proc
+ *                      (hidepid=invisible), then pid 2: uid 1000 + seccomp +
+ *                      exec of the client.
+ *   rpmb-wait SECS     R1 stages: wait until the relay reports ready=1.
+ *   rpmb-stats TAG     R1 stages: print the relay counters; with TAG "end"
+ *                      also the R1 verdict lines (no refusal, no guard
+ *                      refusal, every OUT a verified read request).
  *
  * Every line on stdout starts with "T3 " (stdout is /dev/crownlte/probe.txt).
  */
@@ -49,10 +58,14 @@
 #include "romram-sha256.h"
 
 #ifndef T3_STAGE
-#error "build with -DT3_STAGE=\"a0|a1|a2|b0|b1\""
+#error "build with -DT3_STAGE=\"a0|a1|a2|b0|b1|r1a|r1b\""
 #endif
 #ifndef T3_CLIENT_SHA
 #error "build with -DT3_CLIENT_SHA=\"<sha256 of t3-client>\""
+#endif
+/* r1b only: the second client (gatekeeper), /dev/crownlte/t3-client2 */
+#ifndef T3_CLIENT2_SHA
+#define T3_CLIENT2_SHA ""
 #endif
 
 #define T3(...) printf("T3 " __VA_ARGS__)
@@ -190,24 +203,43 @@ static const struct t3_file GK_LIBS[] = {
 };
 #define DAEMON_SHA "c7f6275bfa7715c4eb927f16123e90d6ad9bafeae8c7e5f03e8f720da8875073"
 
+struct t3_client {
+	const char *name;			/* basename under /vendor/bin */
+	const char *arg;			/* the client's own stage argument */
+	const struct t3_blob *trustlet;		/* the TA it opens (pinned) */
+	const struct t3_file *libs;		/* unmasked in its namespace */
+};
+#define KMC(a) {"crownlte-t3-km", a, &KM, KM_LIBS}
+#define GKC(a) {"crownlte-t3-gk", a, &GK, GK_LIBS}
+
 struct t3_stage {
 	const char *name;
-	const char *client;			/* basename under /vendor/bin */
-	const struct t3_blob *trustlet;		/* the one pinned TA */
+	struct t3_client clients[2];		/* run in this order; name NULL = none */
 	const struct t3_blob *drivers[4];	/* pinned = preloaded, in this order */
-	const struct t3_file *libs;		/* unmasked in the client namespace */
 	const char *what;
+	int rpmb_ro;				/* TEE R1: read-only RPMB relay required */
 };
 static const struct t3_stage STAGES[] = {
-	{"a0", "crownlte-t3-km", &KM, {NULL}, KM_LIBS, "keymaster TA open/close; no drivers"},
-	{"a1", "crownlte-t3-km", &KM, {NULL}, KM_LIBS, "keymaster TA open, addRngEntropy, close; no drivers"},
-	{"a2", "crownlte-t3-km", &KM, {&SEC, &TIMA, &CM, NULL}, KM_LIBS,
-	 "drivers sec/TIMA/CryptoManager; keymaster open, configure(160000, 202608), addRngEntropy, close"},
-	{"b0", "crownlte-t3-gk", &GK, {NULL}, GK_LIBS, "gatekeeper TA open/close only; no command; no drivers"},
-	{"b1", "crownlte-t3-gk", &GK, {&CM, NULL}, GK_LIBS,
-	 "driver CryptoManager; gatekeeper TA + ONE verify (fake uid 0x7ffffff0, bounded 15 s)"},
+	{"a0", {KMC("a0")}, {NULL}, "keymaster TA open/close; no drivers", 0},
+	{"a1", {KMC("a1")}, {NULL}, "keymaster TA open, addRngEntropy, close; no drivers", 0},
+	{"a2", {KMC("a2")}, {&SEC, &TIMA, &CM, NULL},
+	 "drivers sec/TIMA/CryptoManager; keymaster open, configure(160000, 202608), addRngEntropy, close", 0},
+	{"b0", {GKC("b0")}, {NULL}, "gatekeeper TA open/close only; no command; no drivers", 0},
+	{"b1", {GKC("b1")}, {&CM, NULL},
+	 "driver CryptoManager; gatekeeper TA + ONE verify (fake uid 0x7ffffff0, bounded 15 s)", 0},
+	{"r1a", {KMC("a0")}, {&SEC, &TIMA, &CM, NULL},
+	 "TEE R1-a: read-only RPMB relay; drivers sec/TIMA/CryptoManager; keymaster TA open/close, no command", 1},
+	{"r1b", {KMC("a0"), GKC("b0")}, {&SEC, &TIMA, &CM, NULL},
+	 "TEE R1-b: read-only RPMB relay; drivers sec/TIMA/CryptoManager; keymaster TA open/close, then gatekeeper TA open/close; no command", 1},
 };
 static const struct t3_stage *st;
+static const char *const CLIENT_BIN[2] = {"/dev/crownlte/t3-client", "/dev/crownlte/t3-client2"};
+static const char *const CLIENT_SHA[2] = {T3_CLIENT_SHA, T3_CLIENT2_SHA};
+
+static int nclients(const struct t3_stage *s)
+{
+	return s->clients[1].name ? 2 : 1;
+}
 
 static int ndrivers(const struct t3_stage *s)
 {
@@ -525,8 +557,9 @@ static int guard_state(void)
 		return T3("FAIL kernel has no blob guard (driver_pins missing)\n"), -1;
 	drv = atoi(n);
 	T3("kernel guard on, trustlet_pins=%d driver_pins=%d\n", tl, drv);
-	if (tl != 1 || drv != ndrivers(st)) {
-		T3("FAIL pin counts for stage %s must be trustlet=1 driver=%d\n", st->name, ndrivers(st));
+	if (tl != nclients(st) || drv != ndrivers(st)) {
+		T3("FAIL pin counts for stage %s must be trustlet=%d driver=%d\n", st->name,
+		   nclients(st), ndrivers(st));
 		return -1;
 	}
 	return 0;
@@ -537,13 +570,15 @@ static int dt_pins(void)
 	static const char *base = "/sys/firmware/devicetree/base/tee/";
 	unsigned char got[4 * 48 + 1], want[4 * 48];
 	char path[256];
-	int n, nd = ndrivers(st);
+	int n, nd = ndrivers(st), nc = nclients(st);
 
 	snprintf(path, sizeof(path), "%ssamsung,tee-trustlet-allow", base);
-	pin_bytes(st->trustlet, want);
+	for (int i = 0; i < nc; i++)
+		pin_bytes(st->clients[i].trustlet, want + 48 * i);
 	n = read_bin(path, got, sizeof(got));
-	if (n != 48 || memcmp(got, want, 48)) {
-		T3("FAIL DT samsung,tee-trustlet-allow is not exactly the %s pin (%d bytes)\n", st->trustlet->file, n);
+	if (n != 48 * nc || memcmp(got, want, (size_t)(48 * nc))) {
+		T3("FAIL DT samsung,tee-trustlet-allow is not exactly the stage %s pins (%d bytes, want %d)\n",
+		   st->name, n, 48 * nc);
 		return -1;
 	}
 	snprintf(path, sizeof(path), "%ssamsung,tee-driver-allow", base);
@@ -555,7 +590,9 @@ static int dt_pins(void)
 		   st->name, n, 48 * nd);
 		return -1;
 	}
-	T3("DT pins exact: trustlet %s, %d driver(s)\n", st->trustlet->file, nd);
+	for (int i = 0; i < nc; i++)
+		T3("DT pins exact: trustlet %s\n", st->clients[i].trustlet->file);
+	T3("DT pins exact: %d driver(s)\n", nd);
 	return 0;
 }
 
@@ -570,24 +607,168 @@ static int masked_in_container(const char *path)
 	return 0;
 }
 
+/* ------------------------------------------------------------ TEE R1 relay */
+#define RPMB_DT "/sys/firmware/devicetree/base/ufs-srpmb"
+#define RPMB_SYS "/sys/bus/platform/devices/ufs-srpmb"
+
+/* "key=value" (decimal, may be negative) from the relay's one-line stats */
+static int stat_field(const char *buf, const char *key, long *val)
+{
+	size_t kl = strlen(key);
+
+	for (const char *p = buf; (p = strstr(p, key)); p += kl)
+		if ((p == buf || p[-1] == ' ') && p[kl] == '=') {
+			char *end;
+
+			errno = 0;
+			*val = strtol(p + kl + 1, &end, 10);
+			return (errno || end == p + kl + 1 || (*end != ' ' && *end != '\n' && *end)) ? -1 : 0;
+		}
+	return -1;
+}
+
+static int rpmb_read_stats(char *buf, size_t n)
+{
+	if (read_text(RPMB_SYS "/stats", buf, n) < 1) {
+		T3("FAIL cannot read %s/stats errno=%d\n", RPMB_SYS, errno);
+		return -1;
+	}
+	return 0;
+}
+
+/* Non-R1 stages run without the relay (as T3); R1 stages need it, ready. */
+static int rpmb_relay_check(void)
+{
+	char buf[1024], state[64] = "";
+	long refused = -1, grefused = -1;
+	struct stat sb;
+
+	if (!st->rpmb_ro) {
+		if (!lstat(RPMB_DT, &sb) || !lstat(RPMB_SYS, &sb)) {
+			T3("FAIL stage %s runs without an RPMB relay, but %s exists\n", st->name, RPMB_DT);
+			return -1;
+		}
+		T3("no RPMB relay (stage %s, as T3)\n", st->name);
+		return 0;
+	}
+	if (read_text(RPMB_DT "/compatible", buf, sizeof(buf)) < 1 || strcmp(buf, "samsung,ufs-srpmb-ro") ||
+	    read_text(RPMB_DT "/status", state, sizeof(state)) < 1 || strcmp(state, "okay")) {
+		T3("FAIL DT %s is not an enabled samsung,ufs-srpmb-ro node\n", RPMB_DT);
+		return -1;
+	}
+	if (read_text(RPMB_SYS "/state", state, sizeof(state)) < 1 || strcmp(state, "ready\n")) {
+		T3("FAIL RPMB relay state %s", state[0] ? state : "unreadable\n");
+		return -1;
+	}
+	if (rpmb_read_stats(buf, sizeof(buf)))
+		return -1;
+	T3("rpmb pre-flight %s", buf);
+	if (stat_field(buf, "refused", &refused) || stat_field(buf, "guard_refused", &grefused) ||
+	    refused || grefused) {
+		T3("FAIL RPMB relay already refused requests (refused=%ld guard_refused=%ld)\n",
+		   refused, grefused);
+		return -1;
+	}
+	T3("PASS RPMB relay ready, read-only, no refusals so far\n");
+	return 0;
+}
+
+static int do_rpmb_wait(int secs)
+{
+	char state[64] = "";
+
+	if (!st->rpmb_ro) {
+		T3("FAIL rpmb-wait: stage %s has no relay\n", st->name);
+		return 2;
+	}
+	for (int i = 0; i <= secs * 5; i++) {
+		state[0] = 0;
+		if (read_text(RPMB_SYS "/state", state, sizeof(state)) > 0 && !strcmp(state, "ready\n")) {
+			T3("rpmb relay ready after %d.%d s\n", i / 5, (i % 5) * 2);
+			return 0;
+		}
+		if (!strncmp(state, "failed", 6))
+			break;
+		usleep(200000);
+	}
+	T3("FAIL RPMB relay not ready: %s", state[0] ? state : "no state\n");
+	return 1;
+}
+
+/*
+ * R1 evidence. "end" adds the verdict: nothing refused by the relay or the
+ * guard, every SECURITY PROTOCOL OUT the relay sent was a read request it
+ * classified (out_sent == served) and the guard passed exactly those OUT/IN.
+ */
+static int do_rpmb_stats(const char *tag)
+{
+	static const char *const keys[] = {"irqs", "served", "reads_ok", "reads_failed", "out_sent",
+		"in_sent", "refused", "wsm_counter", "wsm_write", "wsm_unknown", "read_len", "frame_key",
+		"frame_counter", "frame_write", "frame_result", "frame_config", "frame_other",
+		"suspended", "guard_out_ok", "guard_in_ok", "guard_refused"};
+	enum { K_IRQS, K_SERVED, K_OK, K_FAILED, K_OUT, K_IN, K_REFUSED, K_GOUT = 18, K_GIN, K_GREF, NKEYS };
+	long v[NKEYS];
+	char buf[1024];
+	int bad = 0;
+
+	if (!st->rpmb_ro || rpmb_read_stats(buf, sizeof(buf)))
+		return 2;
+	T3("rpmb %s %s", tag, buf);
+	for (int i = 0; i < NKEYS; i++)
+		if (stat_field(buf, keys[i], &v[i])) {
+			T3("FAIL rpmb stats field %s missing\n", keys[i]);
+			return 1;
+		}
+	if (strcmp(tag, "end"))
+		return 0;
+	T3("rpmb refusals by type: wsm_counter=%ld wsm_write=%ld wsm_unknown=%ld read_len=%ld frame_key=%ld frame_counter=%ld frame_write=%ld frame_result=%ld frame_config=%ld frame_other=%ld total=%ld\n",
+	   v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[K_REFUSED]);
+	if (v[K_REFUSED] || v[K_GREF]) {
+		T3("FAIL rpmb: %ld relay refusals, %ld guard refusals (STOP rule: report, do not retry)\n",
+		   v[K_REFUSED], v[K_GREF]);
+		bad = 1;
+	}
+	if (v[K_OUT] != v[K_SERVED] || v[K_GOUT] != v[K_OUT] || v[K_GIN] != v[K_IN] || v[K_IN] > v[K_OUT]) {
+		T3("FAIL rpmb: counters disagree (served=%ld out_sent=%ld guard_out_ok=%ld in_sent=%ld guard_in_ok=%ld)\n",
+		   v[K_SERVED], v[K_OUT], v[K_GOUT], v[K_IN], v[K_GIN]);
+		bad = 1;
+	}
+	if (v[K_FAILED] || !v[K_OK]) {
+		T3("FAIL rpmb: reads_ok=%ld reads_failed=%ld\n", v[K_OK], v[K_FAILED]);
+		bad = 1;
+	}
+	T3("rpmb no-write evidence: every one of %ld SECURITY PROTOCOL OUT was a classified 0x0004 read request (out_sent=served=guard_out_ok), relay refusals=%ld, guard refusals=%ld\n",
+	   v[K_OUT], v[K_REFUSED], v[K_GREF]);
+	T3("%s rpmb stage=%s reads_ok=%ld (4.9 boot: about 15-20)\n", bad ? "FAIL" : "PASS", st->name, v[K_OK]);
+	return bad;
+}
+
 static int do_check(void)
 {
 	char stage[8] = {0}, path[256];
+	size_t sl = strlen(st->name);
 
 	T3("STAGE %s: %s\n", st->name, st->what);
-	if (read_text("/dev/crownlte/tee_t3", stage, sizeof(stage)) < 2 || strncmp(stage, st->name, 2) ||
-	    (stage[2] && stage[2] != '\n')) {
+	if (read_text("/dev/crownlte/tee_t3", stage, sizeof(stage)) < (int)sl || strncmp(stage, st->name, sl) ||
+	    (stage[sl] && (stage[sl] != '\n' || stage[sl + 1]))) {
 		T3("FAIL stage file /dev/crownlte/tee_t3 does not say %s\n", st->name);
 		return 1;
 	}
-	if (guard_state() || dt_pins() || no_scsi_passthrough())
+	if ((nclients(st) == 2) != (CLIENT_SHA[1][0] != 0)) {
+		T3("FAIL stage %s built with the wrong number of clients\n", st->name);
 		return 1;
-	if (blob_path(st->trustlet, path, sizeof(path)) || check_sha(path, st->trustlet->sha))
+	}
+	if (guard_state() || dt_pins() || no_scsi_passthrough() || rpmb_relay_check())
 		return 1;
+	for (int i = 0; i < nclients(st); i++)
+		if (blob_path(st->clients[i].trustlet, path, sizeof(path)) ||
+		    check_sha(path, st->clients[i].trustlet->sha) ||
+		    check_sha(CLIENT_BIN[i], CLIENT_SHA[i]))
+			return 1;
 	for (int i = 0; i < ndrivers(st); i++)
 		if (blob_path(st->drivers[i], path, sizeof(path)) || check_sha(path, st->drivers[i]->sha))
 			return 1;
-	if (check_sha("/vendor/bin/mcDriverDaemon", DAEMON_SHA) || check_sha("/dev/crownlte/t3-client", T3_CLIENT_SHA))
+	if (check_sha("/vendor/bin/mcDriverDaemon", DAEMON_SHA))
 		return 1;
 	/* The real HALs stay masked for the whole container (software keymaster). */
 	if (masked_in_container("/vendor/lib64/hw/keystore.mdfpp.so") ||
@@ -595,7 +776,8 @@ static int do_check(void)
 	    masked_in_container("/vendor/lib/libMcClient.so") ||
 	    masked_in_container("/dev/mobicore-user"))
 		return 1;
-	T3("PASS pre-flight stage=%s (guard, DT pins, blob hashes, masks, no bsg/sg)\n", st->name);
+	T3("PASS pre-flight stage=%s (guard, DT pins, blob hashes, masks, no bsg/sg%s)\n", st->name,
+	   st->rpmb_ro ? ", read-only RPMB relay ready" : ", no RPMB relay");
 	return 0;
 }
 
@@ -847,15 +1029,17 @@ static int empty_ro_dir(const char *path)
 	return mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,mode=0555");
 }
 
-static int do_client(void)
+static int do_client(int idx)
 {
 	const char *dir = "/dev/crownlte/t3-cns";
+	const struct t3_client *c = &st->clients[idx];
 	char empty[256], target[256], path[256];
 	struct t3_prog p;
 	int fd;
 
-	if (guard_state() || dt_pins() || no_scsi_passthrough())
+	if (guard_state() || dt_pins() || no_scsi_passthrough() || rpmb_relay_check())
 		return 124;
+	T3("client %d of stage %s: %s %s (%s)\n", idx, st->name, c->name, c->arg, c->trustlet->file);
 	if (private_user_node(dir))
 		goto fail;
 	/* The admin node and the property service are not reachable from here. */
@@ -873,7 +1057,7 @@ static int do_client(void)
 	if (empty_ro_dir("/efs") || empty_ro_dir("/mnt/vendor/efs"))
 		goto fail;
 	/* Unmask exactly this stage's libraries, then verify the real bytes. */
-	for (const struct t3_file *f = st->libs; f->path; f++) {
+	for (const struct t3_file *f = c->libs; f->path; f++) {
 		struct stat sb;
 
 		if (!lstat(f->path, &sb) && S_ISREG(sb.st_mode) && sb.st_size == 0 &&
@@ -884,20 +1068,20 @@ static int do_client(void)
 		if (check_sha(f->path, f->sha))
 			goto fail;
 	}
-	if (blob_path(st->trustlet, path, sizeof(path)) || check_sha(path, st->trustlet->sha))
+	if (blob_path(c->trustlet, path, sizeof(path)) || check_sha(path, c->trustlet->sha))
 		goto fail;
 	/* /vendor/bin becomes a read-only tmpfs holding only the verified client,
 	 * so the vendor linker namespace applies to it. */
-	if (check_sha("/dev/crownlte/t3-client", T3_CLIENT_SHA))
+	if (check_sha(CLIENT_BIN[idx], CLIENT_SHA[idx]))
 		goto fail;
 	if (mount("tmpfs", "/vendor/bin", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=64k"))
 		goto fail;
-	snprintf(target, sizeof(target), "/vendor/bin/%s", st->client);
+	snprintf(target, sizeof(target), "/vendor/bin/%s", c->name);
 	fd = open(target, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0755);
-	if (fd < 0 || close(fd) || bind_ro("/dev/crownlte/t3-client", target) ||
+	if (fd < 0 || close(fd) || bind_ro(CLIENT_BIN[idx], target) ||
 	    mount(NULL, "/vendor/bin", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL))
 		goto fail;
-	if (check_sha(target, T3_CLIENT_SHA))
+	if (check_sha(target, CLIENT_SHA[idx]))
 		goto fail;
 	if (build_client_filter(&p))
 		goto fail;
@@ -908,7 +1092,7 @@ static int do_client(void)
 	}
 	close_extra_fds();
 	/* Own pid namespace + fresh /proc: no other process is reachable. */
-	return client_pidns(target, st->client, st->name, &p, empty);
+	return client_pidns(target, c->name, c->arg, &p, empty);
 fail:
 	T3("FAIL client namespace setup errno=%d; client NOT started\n", errno);
 	return 124;
@@ -1012,10 +1196,21 @@ int main(int argc, char **argv)
 		return do_check();
 	if (argc == 2 && !strcmp(argv[1], "daemon"))
 		return do_daemon();
-	if (argc == 2 && !strcmp(argv[1], "client"))
-		return do_client();
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "client")) {
+		int idx = argc == 3 ? atoi(argv[2]) : 0;
+
+		if (idx < 0 || idx >= nclients(st) || (argc == 3 && strcmp(argv[2], idx ? "1" : "0"))) {
+			T3("FAIL client index %s for stage %s\n", argv[2], st->name);
+			return 2;
+		}
+		return do_client(idx);
+	}
+	if (argc == 3 && !strcmp(argv[1], "rpmb-wait"))
+		return do_rpmb_wait(atoi(argv[2]) > 0 && atoi(argv[2]) <= 300 ? atoi(argv[2]) : 60);
+	if (argc == 3 && !strcmp(argv[1], "rpmb-stats"))
+		return do_rpmb_stats(argv[2]);
 	if (argc >= 6 && !strcmp(argv[1], "supervise"))
 		return do_supervise(argc, argv);
-	T3("FAIL usage: tee-t3-run check|daemon|client|supervise TAG SECS TRACE ARGS...\n");
+	T3("FAIL usage: tee-t3-run check|daemon|client [IDX]|rpmb-wait SECS|rpmb-stats TAG|supervise TAG SECS TRACE ARGS...\n");
 	return 2;
 }

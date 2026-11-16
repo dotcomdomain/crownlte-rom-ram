@@ -28,7 +28,24 @@ if [ "$sd" != 0 ] || [ "$byname" != 0 ] || [ "$bsg" != 0 ] || [ "$sg" != 0 ]; th
     t3_fail 'storage or SCSI pass-through nodes visible in container; daemon NOT started'
 fi
 
-# 2. Pre-flight in C: stage, kernel guard + exact DT pins, blob/daemon/client hashes, masks.
+# 1b. TEE R1 stages: the read-only RPMB relay must have registered its WSM
+# with the secure world before the daemon loads anything (Documentation/
+# crownlte/tee-r1.md in the kernel). Other stages run without a relay.
+case "$STAGE" in
+    r1*) R1=1 ;;
+    *) R1=0 ;;
+esac
+rpmb_kmsg() {
+    # relay lines (every request and refusal) and the SWd's own log lines
+    dmesg 2>/dev/null | grep -E 'ufs-srpmb|srpmb-ro' | tail -80 | sed 's/^/T3 kmsg-rpmb /'
+    dmesg 2>/dev/null | grep -E '(mtk|[0-9a-f]{3})\|' | tail -120 | sed 's/^/T3 kmsg-swd /'
+}
+if [ "$R1" = 1 ]; then
+    $R rpmb-wait 60 || { rpmb_kmsg; t3_fail 'RPMB relay not ready; daemon NOT started'; }
+fi
+
+# 2. Pre-flight in C: stage, kernel guard + exact DT pins, blob/daemon/client hashes, masks,
+# and the relay (R1: ready, no refusal so far; other stages: absent).
 $R check || t3_fail 'pre-flight refused; daemon NOT started'
 
 for d in /data/vendor/mcRegistry /data/misc/mcRegistry /data/local/tmp/debugsession; do
@@ -65,7 +82,7 @@ for n in $(seq 1 60); do
     kill -0 "$dsup" 2>/dev/null || break
     if logcat -b all -d -v brief 2>/dev/null | grep -q 'TEE is ready'; then ready=1; break; fi
 done
-case "$STAGE" in a2) want_loads=3 ;; b1) want_loads=1 ;; *) want_loads=0 ;; esac
+case "$STAGE" in a2|r1a|r1b) want_loads=3 ;; b1) want_loads=1 ;; *) want_loads=0 ;; esac
 # Blob-path refusals (open-trustlet / admin-load-* / (gp-)open-session-registry,
 # i.e. a blob the kernel was asked to map) are fatal; UUID-path (open-session /
 # gp-open-session) refusals are the T2 guard working and are reported, as in T2.
@@ -86,14 +103,27 @@ kmsg_guard
 loads=$(dmesg 2>/dev/null | grep 'tee session-guard: admin-load-driver' | grep -c ': allowed')
 refused=$(blob_refusals)
 echo "T3 daemon ready=$ready driver_loads_allowed=$loads (want $want_loads) blob_refusals=$refused session_refusals=$(session_refusals)"
+[ "$R1" = 1 ] && $R rpmb-stats after-driver-loads
 stop_daemon() {
     kill -TERM "$dsup" 2>/dev/null
     wait "$dsup"
     echo "T3 daemon supervisor status=$?"
 }
+rpmb_end() {
+    # The R1 counters at the end, also into the kernel log (kmsg survives in
+    # pmsg/serial): refusals by type, guard refusals, OUT == served reads.
+    $R rpmb-stats end > /dev/crownlte/t3-rpmb-end.txt 2>&1
+    rpmb_rc=$?
+    cat /dev/crownlte/t3-rpmb-end.txt
+    while IFS= read -r l; do
+        echo "<6>crownlte-romram: $l" > /dev/kmsg
+    done < /dev/crownlte/t3-rpmb-end.txt
+    return $rpmb_rc
+}
 if [ "$ready" != 1 ] || [ "$loads" != "$want_loads" ] || [ "$refused" != 0 ]; then
     stop_daemon
     snapshot after
+    if [ "$R1" = 1 ]; then rpmb_kmsg; rpmb_end; fi
     t3_fail "daemon not ready or unexpected driver loads/refusals; client NOT started"
 fi
 
@@ -109,6 +139,14 @@ fi
 [ "$STAGE" = b1 ] && echo 'T3 STAGE b1: the client sends ONE gatekeeper VERIFY command (fake uid 0x7ffffff0)'
 $R supervise client 90 /dev/crownlte/tee-t3-client.strace client
 cstatus=$?
+if [ "$STAGE" = r1b ]; then
+    # R1-b: the gatekeeper client after the keymaster client, same daemon.
+    sleep 2
+    $R supervise client2 90 /dev/crownlte/tee-t3-client2.strace client 1
+    c2=$?
+    echo "T3 client2 status=$c2"
+    [ "$c2" = 0 ] || cstatus=$c2
+fi
 sleep 3
 logcat -b all -d -v brief 2>&1 | grep -E 'keymaster|Keymaster|keystore|MDFPP|McDaemon|McClient|MobiCore|TEE Gatekeeper|gatekeeper' |
     tail -60 | sed 's/^/T3 logcat /'
@@ -127,6 +165,7 @@ trace_totals() {
     grep -E 'mobicore' "$t" | grep -E 'ioctl' | head -60 | sed "s/^/T3 trace $2 /"
 }
 trace_totals /dev/crownlte/tee-t3-client.strace client
+[ "$STAGE" = r1b ] && trace_totals /dev/crownlte/tee-t3-client2.strace client2
 
 # 7. Stop the daemon, totals, after-snapshot, verdict.
 sleep 2
@@ -134,16 +173,36 @@ stop_daemon
 trace_totals /dev/crownlte/tee-t3-daemon.strace daemon
 snapshot after
 refused=$(blob_refusals)
+km=ffffffff00000000000000000000003e
+gk=08130000000000000000000000000000
+topens() {
+    dmesg 2>/dev/null | grep "tee session-guard: open-trustlet uuid=$1 type=3 " | grep -c ': allowed'
+}
 case "$STAGE" in
-    a*) uuid=ffffffff00000000000000000000003e ;;
-    b*) uuid=08130000000000000000000000000000 ;;
+    a*) opens=$(topens $km); cpass=$(grep -cE "^T3 PASS km stage=$STAGE" /dev/crownlte/probe.txt) ;;
+    b*) opens=$(topens $gk); cpass=$(grep -cE "^T3 PASS gk stage=$STAGE" /dev/crownlte/probe.txt) ;;
+    r1a) opens=$(topens $km); cpass=$(grep -cE '^T3 PASS km stage=a0' /dev/crownlte/probe.txt) ;;
+    r1b)
+        o1=$(topens $km); o2=$(topens $gk)
+        opens=$([ "$o1" -ge 1 ] && [ "$o2" -ge 1 ] && echo $((o1 + o2)) || echo 0)
+        p1=$(grep -cE '^T3 PASS km stage=a0' /dev/crownlte/probe.txt)
+        p2=$(grep -cE '^T3 PASS gk stage=b0' /dev/crownlte/probe.txt)
+        cpass=$([ "$p1" -ge 1 ] && [ "$p2" -ge 1 ] && echo $((p1 + p2)) || echo 0)
+        ;;
 esac
-opens=$(dmesg 2>/dev/null | grep "tee session-guard: open-trustlet uuid=$uuid type=3 " | grep -c ': allowed')
-cpass=$(grep -cE "^T3 PASS (km|gk) stage=$STAGE" /dev/crownlte/probe.txt)
-efsw=$(grep -E '^[0-9]+ +(write|pwrite64|writev|fsync)\([0-9]+<[^>]*/efs' /dev/crownlte/tee-t3-client.strace /dev/crownlte/tee-t3-daemon.strace 2>/dev/null | wc -l)
+efsw=$(grep -E '^[0-9]+ +(write|pwrite64|writev|fsync)\([0-9]+<[^>]*/efs' /dev/crownlte/tee-t3-client.strace /dev/crownlte/tee-t3-client2.strace /dev/crownlte/tee-t3-daemon.strace 2>/dev/null | wc -l)
 echo "T3 summary stage=$STAGE client_status=$cstatus client_pass=$cpass trustlet_opens_allowed=$opens blob_refusals=$refused session_refusals=$(session_refusals) efs_writes=$efsw"
-if [ "$cstatus" = 0 ] && [ "$cpass" -ge 1 ] && [ "$opens" -ge 1 ] && [ "$refused" = 0 ] && [ "$efsw" = 0 ]; then
+rpmb_ok=0
+if [ "$R1" = 1 ]; then
+    rpmb_kmsg
+    rpmb_end && rpmb_ok=1
+else
+    rpmb_ok=1
+fi
+if [ "$cstatus" = 0 ] && [ "$cpass" -ge 1 ] && [ "$opens" -ge 1 ] && [ "$refused" = 0 ] && [ "$efsw" = 0 ] && [ "$rpmb_ok" = 1 ]; then
     echo "T3 RESULT stage=$STAGE PASS"
+    [ "$R1" = 1 ] && echo "<6>crownlte-romram: T3 RESULT stage=$STAGE PASS" > /dev/kmsg
 else
     echo "T3 RESULT stage=$STAGE FAIL"
+    [ "$R1" = 1 ] && echo "<6>crownlte-romram: T3 RESULT stage=$STAGE FAIL" > /dev/kmsg
 fi

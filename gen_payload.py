@@ -29,9 +29,12 @@ if TEE_T2 and DEADLINE != '600':
     raise SystemExit('TEE_T2 requires DEADLINE=600')
 # TEE_T3=<stage>: T3 keymaster/gatekeeper TA stages on top of TEE_T2
 # (tee-t3-design.md). a0/a1/a2 keymaster, b0/b1 gatekeeper; b1 sends one verify.
+# r1a/r1b: TEE R1 (kernel Documentation/crownlte/tee-r1.md): the read-only RPMB
+# relay must be ready; drivers sec/TIMA/CryptoManager; r1a keymaster TA
+# open/close, r1b also gatekeeper TA open/close. No TA command in either.
 TEE_T3 = os.environ.get('TEE_T3', '')
-if TEE_T3 and (TEE_T3 not in ('a0', 'a1', 'a2', 'b0', 'b1') or not TEE_T2):
-    raise SystemExit('TEE_T3 must be a0|a1|a2|b0|b1 and requires TEE_T2=1')
+if TEE_T3 and (TEE_T3 not in ('a0', 'a1', 'a2', 'b0', 'b1', 'r1a', 'r1b') or not TEE_T2):
+    raise SystemExit('TEE_T3 must be a0|a1|a2|b0|b1|r1a|r1b and requires TEE_T2=1')
 SHOWCASE = os.environ.get('SHOWCASE', '0') == '1'
 # ADB=1: adb over the USB NCM link PID1 adds to its gadget (init.c, -DRR_ADB).
 # ADB_PUBKEY names the host's adb PUBLIC key (adbkey.pub format); it is the

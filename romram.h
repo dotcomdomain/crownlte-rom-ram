@@ -1438,6 +1438,9 @@ static int romram_child(void *unused)
         RR_DO("tee-t3-stage", rr_copy(RR_PAYLOAD "/tee_t3", RR_ROOT "/dev/crownlte/tee_t3", 0444));
         RR_DO("tee-t3-runner", rr_t2_copy_bin(RR_PAYLOAD "/tee-t3-run", RR_ROOT "/dev/crownlte/tee-t3-run", 0755));
         RR_DO("tee-t3-client", rr_t2_copy_bin(RR_PAYLOAD "/t3-client", RR_ROOT "/dev/crownlte/t3-client", 0755));
+        /* TEE R1-b: the second client (gatekeeper); the runner pins its sha. */
+        if (!access(RR_PAYLOAD "/t3-client2", F_OK))
+                RR_DO("tee-t3-client2", rr_t2_copy_bin(RR_PAYLOAD "/t3-client2", RR_ROOT "/dev/crownlte/t3-client2", 0755));
         /* No SCSI pass-through (RPMB W-LU) nodes: /dev/bsg is a read-only empty
          * tmpfs before ueventd starts (the sysfs bsg/scsi_generic masks already
          * hide the devices; this also blocks node creation). tee-t3.sh and the

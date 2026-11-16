@@ -28,12 +28,16 @@ cp "$SRC"/init.c "$SRC"/romram.h "$SRC"/romram-host-test.c "$SRC"/gen_payload.py
 cp "$SRC"/romram-handshake.h "$SRC"/romram-cache.h "$SRC"/romram-handshake-test.c "$SRC"/romram-handshake-mutants.sh .
 cp -r "$SRC"/templates .
 if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture.c .; fi
-# TEE_T3=<stage> (needs TEE_T2=1): stage runner + one dedicated client.
+# TEE_T3=<stage> (needs TEE_T2=1): stage runner + one dedicated client
+# (r1b: two, keymaster then gatekeeper). r1a/r1b are TEE R1 (read-only RPMB
+# relay; kernel Documentation/crownlte/tee-r1.md).
+T3_CLIENT2=
 case "${TEE_T3:-}" in
   '') ;;
-  a0|a1|a2) T3_CLIENT=km ;;
+  a0|a1|a2|r1a) T3_CLIENT=km ;;
   b0|b1) T3_CLIENT=gk ;;
-  *) echo "TEE_T3 must be a0|a1|a2|b0|b1"; exit 1 ;;
+  r1b) T3_CLIENT=km; T3_CLIENT2=gk ;;
+  *) echo "TEE_T3 must be a0|a1|a2|b0|b1|r1a|r1b"; exit 1 ;;
 esac
 if [ -n "${TEE_T3:-}" ]; then
   test "${TEE_T2:-0}" = 1
@@ -137,26 +141,36 @@ if [ -n "${TEE_T3:-}" ]; then
   rm bionic/rt.img
   printf '%s  %s\n' cbfa5f1675a5c009860223c0bdc042e6b3a1f65460419eff3f170f27dc796e9f bionic/libc.so \
     29d52f966a5fe42d412566402459b5a657f6fc73f859c94f6d2256bcbba8345c bionic/libdl.so | sha256sum -c
-  EXP=()
-  if [ "$T3_CLIENT" = km ]; then EXP=(-Wl,--export-dynamic-symbol=mc*); fi
-  clang-18 --target=aarch64-linux-android30 -std=gnu11 -O2 -Wall -Wextra -Werror \
-    -ffreestanding -nostdinc -isystem "$(clang-18 -print-resource-dir)/include" -fPIE \
-    -fno-stack-protector -ffixed-x18 -fno-exceptions -fno-asynchronous-unwind-tables \
-    -fuse-ld=lld -nostdlib -pie -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-z,now \
-    -Wl,-z,relro -Wl,-z,noexecstack -Wl,--hash-style=gnu -Wl,--no-undefined -Wl,--build-id=none \
-    "${EXP[@]}" "t3/crownlte-t3-$T3_CLIENT.c" bionic/libc.so bionic/libdl.so -o t3-client
-  llvm-readelf-18 -h -l -d --dyn-syms t3-client > t3-client-readelf.txt
-  grep -q 'Requesting program interpreter: /system/bin/linker64' t3-client-readelf.txt
-  test "$(grep -c '(NEEDED)' t3-client-readelf.txt)" = 2
-  grep -q 'Shared library: \[libc.so\]' t3-client-readelf.txt
-  grep -q 'Shared library: \[libdl.so\]' t3-client-readelf.txt
-  grep -q 'FLAGS_1.*PIE' t3-client-readelf.txt
-  if grep -qE 'TEXTREL|RUNPATH|RPATH' t3-client-readelf.txt; then echo "t3-client: TEXTREL/RPATH"; exit 1; fi
-  NMC=$(awk '$7!="UND" && $5=="GLOBAL" && $8 ~ /^mc[A-Z]/' t3-client-readelf.txt | wc -l)
-  if [ "$T3_CLIENT" = km ]; then test "$NMC" = 9; else test "$NMC" = 0; fi
+  # t3_client <km|gk> <output>: one bionic PIE client, checked like T3.
+  t3_client() {
+    local EXP=()
+    if [ "$1" = km ]; then EXP=(-Wl,--export-dynamic-symbol=mc*); fi
+    clang-18 --target=aarch64-linux-android30 -std=gnu11 -O2 -Wall -Wextra -Werror \
+      -ffreestanding -nostdinc -isystem "$(clang-18 -print-resource-dir)/include" -fPIE \
+      -fno-stack-protector -ffixed-x18 -fno-exceptions -fno-asynchronous-unwind-tables \
+      -fuse-ld=lld -nostdlib -pie -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-z,now \
+      -Wl,-z,relro -Wl,-z,noexecstack -Wl,--hash-style=gnu -Wl,--no-undefined -Wl,--build-id=none \
+      "${EXP[@]}" "t3/crownlte-t3-$1.c" bionic/libc.so bionic/libdl.so -o "$2"
+    llvm-readelf-18 -h -l -d --dyn-syms "$2" > "$2-readelf.txt"
+    grep -q 'Requesting program interpreter: /system/bin/linker64' "$2-readelf.txt"
+    test "$(grep -c '(NEEDED)' "$2-readelf.txt")" = 2
+    grep -q 'Shared library: \[libc.so\]' "$2-readelf.txt"
+    grep -q 'Shared library: \[libdl.so\]' "$2-readelf.txt"
+    grep -q 'FLAGS_1.*PIE' "$2-readelf.txt"
+    if grep -qE 'TEXTREL|RUNPATH|RPATH' "$2-readelf.txt"; then echo "$2: TEXTREL/RPATH"; exit 1; fi
+    NMC=$(awk '$7!="UND" && $5=="GLOBAL" && $8 ~ /^mc[A-Z]/' "$2-readelf.txt" | wc -l)
+    if [ "$1" = km ]; then test "$NMC" = 9; else test "$NMC" = 0; fi
+  }
+  t3_client "$T3_CLIENT" t3-client
   T3_SHA=$(sha256sum t3-client | cut -c1-64)
   echo "t3-client ($T3_CLIENT) sha256 $T3_SHA"
   T3_DEFS=(-DT3_STAGE="\"$TEE_T3\"" -DT3_CLIENT_SHA="\"$T3_SHA\"")
+  if [ -n "$T3_CLIENT2" ]; then
+    t3_client "$T3_CLIENT2" t3-client2
+    T3_SHA2=$(sha256sum t3-client2 | cut -c1-64)
+    echo "t3-client2 ($T3_CLIENT2) sha256 $T3_SHA2"
+    T3_DEFS+=(-DT3_CLIENT2_SHA="\"$T3_SHA2\"")
+  fi
   gcc -I. -O2 -Wall -Wextra -Werror -Wno-unused-function "${T3_DEFS[@]}" t3-seccomp-fixture.c -o t3-seccomp-fixture
   ./t3-seccomp-fixture | tee t3-seccomp-fixture.log
   # Client /proc isolation for real (root; private mount ns twice over).
@@ -166,6 +180,10 @@ if [ -n "${TEE_T3:-}" ]; then
   cp tee-t3-run rootfs/crownlte/tee-t3-run
   cp t3-client rootfs/crownlte/t3-client
   T3_SUMS=(tee-t3-run.c t3-seccomp-fixture.c t3-pidns-fixture.c t3/* bionic/libc.so bionic/libdl.so tee-t3-run t3-client)
+  if [ -n "$T3_CLIENT2" ]; then
+    cp t3-client2 rootfs/crownlte/t3-client2
+    T3_SUMS+=(t3-client2)
+  fi
 fi
 chmod 0644 rootfs/crownlte/* rootfs/crownlte/sanitized/*
 chmod 0755 rootfs/crownlte/probe.sh rootfs/crownlte/init_user0.sh rootfs/crownlte rootfs/crownlte/sanitized
