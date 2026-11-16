@@ -100,6 +100,8 @@ if [ "${TEE_T2:-0}" = 1 ]; then
   T2_CFLAGS=(-DRR_TEE_T2)
 fi
 if [ "${ADB:-0}" = 1 ]; then T2_CFLAGS+=(-DRR_ADB); fi
+# SLEEP_OK=1: a separate sleep-capable ramdisk, never the default (init.c, romram.h 5c)
+if [ "${SLEEP_OK:-0}" = 1 ]; then T2_CFLAGS+=(-DRR_SLEEP_OK); fi
 aarch64-linux-gnu-gcc "${T2_CFLAGS[@]}" -static -std=gnu11 -Os -Wall -Wextra -Werror -Wno-format-truncation init.c -o init
 aarch64-linux-gnu-readelf -h -l init > init-readelf.txt
 if grep -q INTERP init-readelf.txt; then echo "init is dynamic"; exit 1; fi

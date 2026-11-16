@@ -703,6 +703,8 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     adb_id = (f'; adb 1 key sha256 {sha((ADB_KEY + chr(10)).encode())} root {int(ADB_ROOT)}' if ADB else '')
     efs_id = (f'; efs-ro {len(efs[1])} files list sha256 {sha(efs[0].encode())}' if efs else '')
     efs_id += (f'; shub-s2 pins sha256 {sha(shub_pins.encode())}' if shub_pins else '')
+    # SLEEP_OK=1 (init.c -DRR_SLEEP_OK): recorded so a sleep-capable ramdisk is never mistaken
+    efs_id += '; sleep_ok 1' if os.environ.get('SLEEP_OK', '0') == '1' else ''
     (pay / 'payload-id').write_text(
         f'crownlte-rom-ram payload; manifest sha256 {sha(manifest)}; deadline {DEADLINE}s; '
         f'bypass enabled; showcase {int(SHOWCASE)}; rc replacements {sorted(repls)}; empties {sorted(EMPTY)}'

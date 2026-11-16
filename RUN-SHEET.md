@@ -1077,3 +1077,59 @@ Build: `ADB=1 ADB_ROOT=1 ADB_PUBKEY=rom-ram/adb-host-key/adbkey.pub
 EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`.
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
+
+## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16)
+
+Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). Packs
+`int14-sleep-r5` (s2idle default DTB), `int14-sleep-deep-r5` (deep default), `int14-sleep-rtc-deep-r5`
+(S-RTC + deep default; OWNER GATE S-RTC: attended T3 only).
+
+What changes:
+- The container keeps `/sys/power/state`, `/sys/power/wakeup_count` and `/sys/power/mem_sleep`, so
+  Android's suspend service suspends the system with the DT's default mem_sleep after a Power blank.
+  `/sys/power/disk` and `/sys/power/autosleep` stay masked, as do all UFS, SCSI and typec masks.
+- PID1's deadline (600 s) and the independent restart timer count on CLOCK_BOOTTIME: suspended time
+  counts. The timer child also arms a CLOCK_BOOTTIME_ALARM at the deadline (EPOLLWAKEUP).
+  - `-sleep-rtc-deep`: the S-RTC is a wake alarm RTC, the alarm wakes the phone at the deadline and
+    it restarts into Lineage without a key.
+  - `-sleep` and `-sleep-deep`: no wake alarm RTC. If the phone is asleep at the deadline, the restart
+    happens at the next wake: **press Power** (it restarts within ~1 s of the wake, and the container
+    is killed at that wake too).
+- Identification: `crownlte-diag: sleep_ok=1: SLEEP_OK ramdisk: ...` in the banner, `sleep_ok=1` at the
+  end of every `alive` line, `crownlte-diag: sleep_ok=1: deadline on CLOCK_BOOTTIME ...; deadline wake
+  alarm armed (...) errno=0; RTC wake alarms available|not available: ...` (the timer start), and
+  `crownlte-romram: sleep_ok=1: /sys/power/state, wakeup_count, mem_sleep left visible ...`.
+  `/crownlte/payload-id` ends with `; sleep_ok 1`.
+
+PID1 while unplugged:
+- **Unplug only after START** (Android running). Before START an EOF after READY disables the ROM stage
+  (`serial-eof-after-ready`), as in every pack.
+- The unplug hangs up the ACM tty: `serial write errno=5 (Input/output error); closing serial endpoint`.
+  PID1 reopens `/dev/ttyGS0` every second (the open works without a host; writes fill the gadget's
+  8 KiB buffer, then wait) and keeps caching the kernel log and the `L;`/`P;` lines (4 MiB; an overflow
+  drops the oldest unsent bytes, counted in `cache_dropped`, and a newline marks the gap).
+- While the system is suspended PID1 is frozen like every task: no `alive` lines for the sleep; they
+  resume at the wake. `elapsed_ms` includes the sleep (CLOCK_BOOTTIME).
+- Replug: the COM port comes back; restart the capture. The stream restarts at the beginning of the
+  cache (after the probe: the unsent part and at most 1 MiB already sent), after a newline, so lines
+  repeat. A READY sent after the replug is ignored (after START only DONE counts); no PROBE/START is
+  needed. adb over NCM: reconnect (`adb connect`).
+
+Expected kernel lines:
+- **s2idle** (`int14-sleep-r5`, or a deep pack with the cable in): `PM: suspend entry (s2idle)`; a deep
+  pack with the cable in logs `deep request: s2idle instead, vetoes usb-host (BC_STATUS ...)` first (a
+  PC port; a wall charger does not veto); the watchdog is stopped for s2idle (no `kept armed` line); at
+  the wake `PM: suspend exit`; the s2idle counters in
+  `/sys/devices/system/cpu/cpu*/cpuidle/state*/s2idle/usage` go up.
+- **deep** (deep packs, cable out): `deep request: deep allowed (...)` (logged when the veto set
+  changes), `PM: suspend entry (deep)`, `s3c2410-wdt 10050000.watchdog: suspend: kept armed, timeout
+  60 s, WTCON ...`, `Disabling non-boot CPUs`, `sleep: deep: CPU_SUSPEND fn=0xc4000001 state=0x3000000
+  0x60c=...` (the last line before the sleep); after the wake `deep cycle: slept ... psci=0 ...
+  WAKEUP_STAT=... EINT_PEND=... N ms`, `s3c2410-wdt ...: resume: armed, timeout 30 s, WTCON ...` (or
+  `resume: found WTCON ... restarting` if the block lost its state), `PM: suspend exit`;
+  `/sys/devices/platform/exynos9810-sleep/status` shows `slept N`. `/proc/uptime` advances by the real
+  time.
+- **Watchdog check:** stay asleep for more than 60 s (3 min). A reset about 60 s after the `CPU_SUSPEND`
+  line (shim bounce) is sleep-1 failure F5 and a daily blocker: report it at once.
+- `deep refused: ...` / `deep cycle: refused: ...`: a late gate refused (two in a row start the
+  backoff); the system then sleeps s2idle.

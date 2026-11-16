@@ -20,7 +20,8 @@
  *      (androidboot.* values) and a masked /proc/sysrq-trigger; a fresh sysfs
  *      with the UFS host, its driver bind/unbind, the UFS module parameters,
  *      the SCSI bus/classes, USB role/typec classes and /sys/power/{state,
- *      wakeup_count,mem_sleep,disk} hidden; EFS_RO_DIR builds only: a
+ *      wakeup_count,mem_sleep,disk,autosleep} hidden (SLEEP_OK builds: only
+ *      disk and autosleep); EFS_RO_DIR builds only: a
  *      read-only RAM tmpfs /mnt/vendor/efs with sha256-verified copies of a
  *      few EFS files (the EFS partition stays unmounted);
  *   6. switches root (MS_MOVE + chroot) and execs /system/bin/init
@@ -1493,8 +1494,19 @@ static int romram_child(void *unused)
                         "/sys/class/scsi_host", "/sys/class/scsi_device", "/sys/class/scsi_disk",
                         "/sys/class/scsi_generic", "/sys/class/bsg", "/sys/class/typec",
                         "/sys/class/usb_role", "/sys/class/dual_role_usb" };
+#ifdef RR_SLEEP_OK
+                /*
+                 * SLEEP_OK ramdisk (never the default): state, wakeup_count
+                 * and mem_sleep stay as stock init expects them, so Android's
+                 * suspend service can suspend the system (s2idle or deep).
+                 * Hibernation and the kernel autosleep stay hidden.
+                 */
+                static const char *files[] = { "/sys/power/disk", "/sys/power/autosleep" };
+                rr_log("sleep_ok=1: /sys/power/state, wakeup_count, mem_sleep left visible for Android; disk, autosleep masked");
+#else
                 static const char *files[] = { "/sys/power/state", "/sys/power/wakeup_count",
                         "/sys/power/mem_sleep", "/sys/power/disk", "/sys/power/autosleep" };
+#endif
                 for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
                         snprintf(path, sizeof(path), RR_ROOT "%s", dirs[i]);
                         RR_DO("mask-dir", rr_mask_dir(path));

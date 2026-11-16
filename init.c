@@ -51,6 +51,27 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * SLEEP_OK=1 (build.sh, -DRR_SLEEP_OK; a separate ramdisk, never the
+ * default): Android may suspend the system (s2idle or deep), so the
+ * container keeps /sys/power/{state,wakeup_count,mem_sleep} (romram.h 5c).
+ * The deadline then runs on CLOCK_BOOTTIME: suspended time counts, and the
+ * first wake after the deadline restarts the phone. The timer child also
+ * arms a CLOCK_BOOTTIME_ALARM at the deadline, which wakes the system for
+ * the restart where alarmtimer has a wake-capable RTC (the S-RTC DTBs);
+ * elsewhere the restart waits for the next wake (press Power).
+ */
+#ifdef RR_SLEEP_OK
+#include <stdint.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#define RR_CLOCK		CLOCK_BOOTTIME
+#define RR_SLEEP_OK_VAL		1
+#else
+#define RR_CLOCK		CLOCK_MONOTONIC
+#define RR_SLEEP_OK_VAL		0
+#endif
+
 static int kmsg = -1;
 #include "romram-cache.h"   /* history[], remember(), forward_line() */
 static unsigned long long deadline_sample_elapsed_ms;
@@ -427,7 +448,7 @@ static unsigned long long elapsed_ms(const struct timespec *start)
 {
         struct timespec now;
         long long ms;
-        if (clock_gettime(CLOCK_MONOTONIC, &now))
+        if (clock_gettime(RR_CLOCK, &now))
                 return 0;
         ms = (long long)(now.tv_sec - start->tv_sec) * 1000LL +
              (long long)(now.tv_nsec - start->tv_nsec) / 1000000LL;
@@ -439,7 +460,7 @@ static int deadline_reached(const struct timespec *start)
         struct timespec now;
         time_t seconds;
         long nanoseconds;
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+        if (clock_gettime(RR_CLOCK, &now)) {
                 deadline_sample_valid = 0;
                 return 2;
         }
@@ -484,14 +505,63 @@ static void timer_event(int fd, int kind, int reason, int error)
                 return;
 }
 
+#ifdef RR_SLEEP_OK
+/*
+ * SLEEP_OK: a CLOCK_BOOTTIME_ALARM timerfd at the deadline (absolute, the
+ * same CLOCK_BOOTTIME instant deadline_reached() tests), in an epoll set
+ * with EPOLLWAKEUP: once it expires the system stays awake until this child
+ * has run its next check, so a wake by the alarm cannot be lost to an
+ * immediate re-suspend. Returns 0 (armed, *ep_out set) or an errno; the
+ * plain 100 ms tick loop is the fallback. Whether the alarm can wake the
+ * system from suspend depends on a wake-capable RTC (PID1 reports that).
+ */
+static int timer_wake_alarm(const struct timespec *start, int *ep_out)
+{
+        struct itimerspec its = { 0 };
+        struct epoll_event ev = { .events = EPOLLIN | EPOLLWAKEUP };
+        int tfd, ep, error;
+
+        tfd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (tfd < 0)
+                return errno;
+        its.it_value.tv_sec = start->tv_sec + (time_t)deadline_seconds;
+        its.it_value.tv_nsec = start->tv_nsec;
+        if (timerfd_settime(tfd, TFD_TIMER_ABSTIME, &its, NULL)) {
+                error = errno;
+                close(tfd);
+                return error;
+        }
+        ep = epoll_create1(EPOLL_CLOEXEC);
+        if (ep < 0) {
+                error = errno;
+                close(tfd);
+                return error;
+        }
+        ev.data.fd = tfd;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev)) {
+                error = errno;
+                close(ep);
+                close(tfd);
+                return error;
+        }
+        *ep_out = ep;
+        return 0;
+}
+#endif
+
 static void timer_child(int fd, const struct timespec *start, int clock_failed)
 {
         const struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };
         const unsigned int max_ticks = (deadline_seconds + 30) * 10;
         unsigned int ticks = 0;
         int reason = 0, error = 0, sample;
+        int ep = -1, alarm_error = 0;
         close(STDIN_FILENO); close(STDOUT_FILENO); close(STDERR_FILENO);
-        timer_event(fd, TIMER_STARTED, 0, 0);
+#ifdef RR_SLEEP_OK
+        alarm_error = clock_failed ? clock_failed : timer_wake_alarm(start, &ep);
+#endif
+        /* reason: 1 = the SLEEP_OK deadline wake alarm is armed (errno: why not) */
+        timer_event(fd, TIMER_STARTED, ep >= 0, alarm_error);
         for (;;) {
                 if (clock_failed) {
                         error = clock_failed;
@@ -509,6 +579,26 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                         reason = TIMER_TICK_BOUND;
                         break;
                 }
+#ifdef RR_SLEEP_OK
+                if (ep >= 0) {
+                        struct epoll_event ev;
+                        int n = epoll_wait(ep, &ev, 1, 100);
+
+                        if (n < 0) {
+                                error = errno;
+                                reason = TIMER_SLEEP_ERROR;
+                                break;
+                        }
+                        if (n > 0) {
+                                uint64_t expiries;
+                                ssize_t r = read(ev.data.fd, &expiries, sizeof(expiries));
+
+                                (void)r;        /* the check above runs next */
+                        }
+                        ticks++;
+                        continue;
+                }
+#endif
                 if (nanosleep(&delay, NULL)) {
                         error = errno;
                         reason = TIMER_SLEEP_ERROR;
@@ -588,6 +678,18 @@ static void timer_report(int reader, pid_t child, int *reaped)
                 announce("independent timer event=%d reason=%d errno=%d elapsed_ms=%llu clock_sample_valid=%d",
                          event.kind, event.reason, event.error,
                          event.elapsed_ms, event.sample_valid);
+#ifdef RR_SLEEP_OK
+                if (event.kind == TIMER_STARTED) {
+                        /* alarmtimer uses an RTC only if it has wake alarms */
+                        int rtc = !access("/sys/class/rtc/rtc0/wakealarm", F_OK);
+
+                        announce("sleep_ok=1: deadline on CLOCK_BOOTTIME (suspended time counts); deadline wake alarm %s errno=%d; RTC wake alarms %s: %s",
+                                 event.reason ? "armed (CLOCK_BOOTTIME_ALARM, EPOLLWAKEUP)" : "NOT armed",
+                                 event.error, rtc ? "available" : "not available",
+                                 event.reason && rtc ? "the alarm wakes the phone for the restart" :
+                                 "after the deadline the restart happens at the next wake (press Power)");
+                }
+#endif
                 if (event.kind == TIMER_RESTART)
                         announce("diagnostic deadline reached; independent child requesting default restart; physical fallback may be required");
                 if (event.kind == TIMER_RETURNED)
@@ -934,7 +1036,7 @@ int main(void)
         };
 
         load_deadline();
-        clock_failed = clock_gettime(CLOCK_MONOTONIC, &start) ? errno : 0;
+        clock_failed = clock_gettime(RR_CLOCK, &start) ? errno : 0;
         deadline_sample_elapsed_ms = 0;
         deadline_sample_valid = !clock_failed;
         /* Fork before mounts, console output, proc reads or configfs setup. */
@@ -993,6 +1095,9 @@ int main(void)
                  "CROWNLTE-UFS-READY-1", "CROWNLTE-UFS-PROBE-1", "CROWNLTE-ROMRAM-START-1");
         announce("while the stage is disabled, READY is answered with one line %s reason=<r> errno=<e> plus the cached log; PROBE and START stay ignored",
                  UFS_DISABLED);
+        announce("sleep_ok=%d: %s", RR_SLEEP_OK_VAL, RR_SLEEP_OK_VAL ?
+                 "SLEEP_OK ramdisk: Android may suspend (container /sys/power/state, wakeup_count, mem_sleep visible; disk, autosleep masked); deadline on CLOCK_BOOTTIME" :
+                 "suspend entry points masked in the container (/sys/power/state, wakeup_count, mem_sleep, disk, autosleep)");
         uname_valid = uname(&uts) == 0;
         if (uname_valid)
                 announce("kernel %s %s %s", uts.release, uts.version, uts.machine);
@@ -1106,7 +1211,7 @@ int main(void)
                 }
                 if (first || now - last_alive >= 15000) {
                         last_alive = now;
-                        announce("alive elapsed_ms=%llu deadline_s=%u USB stage=%s errno=%d udc=%s ready=%d probe_req=%d probe_ok=%d start_req=%d container=%ld reaped=%d killed=%d cache=%zu sent=%zu cache_dropped=%llu kmsg_lost=%llu kernel=%s ufs_stage=%s ufs_errno=%d",
+                        announce("alive elapsed_ms=%llu deadline_s=%u USB stage=%s errno=%d udc=%s ready=%d probe_req=%d probe_ok=%d start_req=%d container=%ld reaped=%d killed=%d cache=%zu sent=%zu cache_dropped=%llu kmsg_lost=%llu kernel=%s ufs_stage=%s ufs_errno=%d sleep_ok=%d",
                                  now, deadline_seconds, usb_state.stage, -usb_state.error,
                                  usb_state.udc[0] ? usb_state.udc : "none", ufs.ready,
                                  ufs.requested, ufs.probe_status_ok, ufs.start_requested,
@@ -1114,7 +1219,7 @@ int main(void)
                                  history_dropped, drain.lost,
                                  uname_valid ? uts.release : "unavailable",
                                  ufs_stage_text(&ufs, stage_text, sizeof(stage_text)),
-                                 ufs.failed ? ufs.fail_errno : 0);
+                                 ufs.failed ? ufs.fail_errno : 0, RR_SLEEP_OK_VAL);
                 }
                 first = 0;
                 {
