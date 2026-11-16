@@ -1091,7 +1091,11 @@ What changes:
 - PID1's deadline (600 s) and the independent restart timer count on CLOCK_BOOTTIME: suspended time
   counts. The timer child also arms a CLOCK_BOOTTIME_ALARM at the deadline (EPOLLWAKEUP).
   - `-sleep-rtc-deep`: the S-RTC is a wake alarm RTC, the alarm wakes the phone at the deadline and
-    it restarts into Lineage without a key.
+    it restarts into Lineage without a key, but only if the timer start line reports
+    `deadline wake alarm armed (...) errno=0` and `RTC wake alarms available`. If arming failed
+    (errno != 0) the restart falls back to the next wake: **press Power** after the deadline, as below.
+  - Every pack: if the phone is still asleep after the deadline (and the RTC pack has not restarted
+    by itself within ~1 min of it), **press Power**; the restart follows within ~1 s of the wake.
   - `-sleep` and `-sleep-deep`: no wake alarm RTC. If the phone is asleep at the deadline, the restart
     happens at the next wake: **press Power** (it restarts within ~1 s of the wake, and the container
     is killed at that wake too).
