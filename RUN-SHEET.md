@@ -1479,3 +1479,14 @@ The `int15-*` packs are now the fix-round-4 packs; the round-3 ones Sol R4 revie
   that and a Sol approval.
 - **Daily boot:** each closed-gate warning (`G-OTG closed: ... left unchanged: gate closed`,
   `G-SD closed: ... left unchanged: gate closed`) appears at most once per boot.
+- **int15-otg, boost status file** (owner S9 policy, fix round 4): with G-OTG armed,
+  `cat /sys/bus/i2c/devices/*-0025/otg_boost_state`.
+  - New step 1b, nothing attached: `state=off wakeup=0 sleep_refused=0 deep_veto=0 failures=0
+    since_s=0 next_retry_ms=0` (`deep_veto=1` is normal while a host-mode device is attached).
+  - Step 3, during the session: `state=session wakeup=1 sleep_refused=1 deep_veto=1 failures=0`.
+  - Step 5, after the unplug: back to `state=off ... failures=0`.
+  - **Abort:** the file shows `unknown`, `found-on`, `off-unconfirmed` or `given-up`, or dmesg shows
+    `VBUS boost state unresolved: ...` (at most one such line per minute). Note it and read the file
+    once a minute: `failures` grows and `next_retry_ms` stays at or below 60000; the phone stays
+    awake (no suspend) by design. If `VBUS boost state resolved after ...` does not appear within
+    5 minutes: unplug everything, reboot to the daily DTB, report the lines and the file content.
