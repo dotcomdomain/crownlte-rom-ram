@@ -1182,7 +1182,8 @@ no RPMB path exists (ufs-srpmb not ported, /dev/bsg RO-masked, no /dev/sg*, UFS 
 Kernel `crownlte-tee-r1` (int14 r6 f7647c1e7 + R1: 0ce2b435d, 7d50b66e2, ff4792fbf, de11c2d1d,
 doc 8979f2eee; Sol R1 fixes 8e4a59307 S1, 464dad793 S2, doc c06d32792; fix round 2 8abb7271c
 sticky STOP latch, doc 69b4e36f2; fix round 3 daff841bc STOP as the last step before every SWd
-start, doc 3acfc3471; fix round 4 686893d01 STOP at NQ admission, doc 429c784b8). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
+start, doc 3acfc3471; fix round 4 686893d01 STOP at NQ admission, doc 429c784b8; Sol R5 APPROVE, nit fixed in round 5
+740d615e9, doc a8d239489). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
 `Documentation/crownlte/tee-r1.md`. This branch is `tee-r1`: 04d7074 (build-41 PID1) + merge of
 tee-t3 68655ca (3a15079) + stages r1a/r1b (ce205a2) + Sol R1 S2/S3 (925deac) + fix round 2
 R1 STOP gate (1354d4d).
@@ -1197,14 +1198,16 @@ DEADLINE=600 ./build.sh <fresh dir>`.
 
 | stage | ramdisk | daemon -r preloads | clients (each: own mount and pid ns, uid 1000, seccomp, no EFS) | pack |
 |---|---|---|---|---|
-| r1a | build-52 1ebfb092 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery c07fcd2f |
-| r1b | build-53 e81df087 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery dfb71498 |
+| r1a | build-52 1ebfb092 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery 972c6700 |
+| r1b | build-53 e81df087 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery 22f06aad |
 
-Both use Image 93deead7 (fix round 4; the ramdisks are unchanged), shim bbea959, restore
+Both use Image 90827334 (fix round 5; the ramdisks are unchanged), shim bbea959, restore
 RECOVERY 8763860c, DTBs
 `romram-v23a-int14-tee-r1a` ebc0cc22 / `-tee-r1b` fa17ac4f (with `samsung,tee-r1-stop`).
 
 Superseded, do not run (each has a SUPERSEDED.txt):
+- before fix round 5: `pack-romram-tee-r1-{a,b}-s5` c07fcd2f / dfb71498 (Image 93deead7, same
+  ramdisks);
 - before fix round 4: `pack-romram-tee-r1-{a,b}-s4` 82906f2c / 448256a4 (Image 1c993931, same
   ramdisks);
 - before fix round 3: `pack-romram-tee-r1-{a,b}-s3` 0acd3286 / b233f482 (Image 205f5b0f, same
@@ -1258,7 +1261,7 @@ What the R1 stages add to T3 (tee-t3.sh / tee-t3-run.c):
   and the push to the NQ ring or overflow list run under the latch lock. A start notification
   is therefore refused or admitted strictly before the latch. One admitted to the overflow
   list before the latch is in flight; if the next flush delivers it after the latch, it is
-  counted (`inflight=`) and logged. A fatal SWd line latches before it is printed. State:
+  counted (`inflight=`, in the same latch-lock section as the ring push) and logged. A fatal SWd line latches before it is printed. State:
   `/sys/module/mcDrvModule/parameters/r1_stop`
   (`armed= latched= triggers= refused= inflight= reason=`).
 - **R1 STOP gate (Sol R2-S3).** `tee-t3-run` `r1_stop_gate()` runs at the pre-flight, as
@@ -1298,3 +1301,31 @@ STOP on any of: a refusal (relay or guard), `reads_failed`, `res 32`, or a SWd l
 magic, partition init or retry exhaustion. The runner enforces this for everything it would start
 next. Then keep the logs and report frame types and
 addresses; do not run the next stage. Writes are a separate stage (owner policy b, own review).
+
+### TEE R1: run and judge (PC side)
+
+Pre-conditions (phone-use rule):
+- the phone is idle on the cable (adb `device`, screen off), battery at least 30%;
+- R1-b only after an R1-a PASS.
+
+```
+cd /c/Users/Patrick/tools
+./run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/tee-r1-a 720 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1
+./run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/tee-r1-b 720 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1
+```
+
+Capture 720 s: the PID1 deadline is 600 s, plus the handshake and the delayed UFS start. The
+capture ends early, 25 s after the DONE frame. The serial log is `<dir>/serial-ready.bin` and
+the 6.12 kmsg tail after the return is `<dir>/first-return-pmsg.bin`.
+
+Judge (`S=<dir>/serial-ready.bin`):
+
+| pattern | meaning |
+|---|---|
+| `grep -a -c 'T3 RESULT stage=r1[ab] PASS' $S` | PASS candidate (the runner verdict) |
+| `grep -a -E 'T3 PASS rpmb stage\|T3 rpmb refusals by type\|r1-stop kernel \(end\)' $S` | evidence: `reads_ok` 15-20, `total=0 guard=0`, `latched=0 inflight=0` |
+| `grep -a -E 'tee r1-stop: (LATCHED\|refused)\|T3 STOP\|REFUSED' $S` | STOP: keep the logs, do not run R1-b, report the `REFUSED` frame type and address lines |
+| `grep -a -E 'open session: res 32\|not serving\|RPMB relay not ready\|T3 RESULT stage=r1[ab] FAIL' $S` | FAIL: MCP 32 still (RPMB hypothesis), the relay not up, or another failure |
+
+PASS = the first pattern matches once, the second shows `reads_ok>=1 ... total=0 guard=0`
+and `latched=0`, and the STOP and FAIL patterns match nothing.
