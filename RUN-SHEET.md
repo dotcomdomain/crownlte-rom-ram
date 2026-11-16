@@ -1292,6 +1292,10 @@ available (`ADB_ROOT=1`).
    the shutdown. Pass = steps 1-4.
 
 ### int15-sd (G-SD)
+**Prerequisite (Sol R2-S8): an expendable microSD card** with no data of any value, freshly
+formatted, and nothing else of value on it during the run: step 4 removes the card during a write,
+which can corrupt the filesystem (metadata, not only the file being copied). Never use a card that
+holds photos, backups or an adopted-storage volume.
 Read-only views: `cat /sys/devices/platform/sd-rails/rail_regs` (self-test DTB only) and
 `dmesg | grep -E "sd-rail|sd-rails|sd rail|mmc0|dwmmc|vqmmc|vmmc"`.
 1. Boot **without** a card: `int15 selftest: sd-rail PASS gate G-SD OPEN: refused 134/134 with no write
@@ -1306,8 +1310,14 @@ Read-only views: `cat /sys/devices/platform/sd-rails/rail_regs` (self-test DTB o
    (1.8 V), `rail_regs` then `L2CTRL1(0x4a)=0xc0 vqmmc on 1.8 V`.
 3. Eject while idle: `mmc0: card ... removed`, both rails off (`reg=0x68 val=0x00`, `reg=0x4a val=0x00
    mask=0xc0`); vold unmounts; no `sd rail update` after that.
-4. Re-insert, start a large copy to the card, eject during the copy: I/O errors for the copy only,
-   the card removed, both rails off as in 3, no kernel warning or oops.
+4. **Expendable card only.** Re-insert, start a large copy to the card, eject during the copy.
+   Expected from the kernel: I/O errors for the outstanding requests, `mmc0: card ... removed`, both
+   rails off as in 3, no kernel warning or oops. **The filesystem on the card may be corrupted**
+   (an interrupted write can leave metadata half-written; vold may report it as damaged at the next
+   insert): this is expected and not a kernel failure. Before the card is used again for anything,
+   run an offline filesystem check on a PC (`fsck.vfat -a` / `fsck.exfat` / Windows `chkdsk /f`
+   with the card in a reader) or reformat it; for the rest of this run, reformat it in the phone
+   (Settings -> Storage -> format) at step 5 before relying on its contents.
 5. Re-insert (after UHS the power-up first sets LDO2 back to 0x28); suspend with the card in (screen
    off, wake): one off pair and one on pair per cycle, the card stays mounted; insert/remove while
    suspended wakes the phone.
