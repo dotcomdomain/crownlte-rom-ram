@@ -1344,3 +1344,38 @@ Only after the four single packs passed: boot, all four `int15 selftest: ... PAS
 haptic 2-3, LED 2-3, SD 2-3 and OTG 3+5 in one boot (the gates share the MAX77705 0x66 owner and the
 charger: no interaction expected; any new failure here that the single packs did not show is
 reported with the single-pack logs).
+
+### int15 fix round 1 (Sol R1): additions to the checks above
+
+The packs `int15-*` are the fix-round-1 packs; the reviewed ones are kept as `int15-*-s1`
+(SUPERSEDED.txt: do not run). Every step above stays; these lines are added.
+
+- **Every pack, a self-test FAIL now blocks the gate for that boot** (Sol R1-S4). After any
+  `int15 selftest: ... FAIL` line the matching "blocked" line must follow; stop that gate's steps
+  for the boot and report both lines. **Abort** if a FAIL line has no blocked line after it.
+  - haptic: `haptic: self-test failed: blocked for this boot` (plus `, MOTOR_EN off unconfirmed:
+    retrying, suspend refused` if EN could not be cleared); the hw1 line ends
+    `haptic=selftest-failed`; `/sys/class/timed_output/vibrator` is absent.
+  - LED: `led: self-test failed: blocked for this boot`; the hw1 line ends `led=selftest-failed`;
+    `/sys/class/sec/led` is absent and the LED is off (if still lit, it goes off at the next
+    shutdown).
+  - SD: `int15 selftest: sd-rail FAIL: rails not registered this boot, no SD host`; no dw_mmc
+    probe (no `mmc0`); `rail_regs` is still readable: report it.
+  - OTG: `int15 selftest: otg FAIL: VBUS boost and G-USBC-IRQ blocked for this boot (interrupt off,
+    masks as saved), USB roles and the path switch unaffected` (or `masks restore pending,
+    retried`); dump 0x25 0x0E/0x0F/0x10 and 0x66 0x23 (they must equal the values before the boot;
+    with `restore pending` dump again after 10 s); adb must still work. With an OTG device plugged
+    in that boot: `VBUS needed (we are source): refused, the int15 self-test failed this boot` and
+    0x69 0xB7 & 0x0a == 0.
+- **int15-sd steps 2-5** (Sol R1-S1): these lines must **not** appear:
+  `1.8 V signalling refused: no CMD11 accepted`, `1.2 V signalling refused: no CMD11 accepted`,
+  `vqmmc signal voltage not set: vqmmc not enabled, card I/O blocked`. If one appears, report it
+  with `rail_regs`: that power-up does no card I/O, the next insert/power-up retries.
+  Step 5 (re-insert after a UHS card), exact order: `sd rail update reg=0x68 val=0xc0 ... -> 0xe8`,
+  then `sd rail update reg=0x4a val=0x28 mask=0x3f 0000 -> 0x28` (the 2.8 V restore), then
+  `sd rail update reg=0x4a val=0xc0 mask=0xc0 0x28 -> 0xe8`; never `reg=0x4a val=0xc0` while
+  L2CTRL1 is 0x00.
+- **Home-key click** (Sol R1-S2): no step: it needs the touch force key, which no current DTB
+  enables. The click now runs through the normal haptic path (PWM at the current intensity's duty,
+  then MOTOR_EN for 7 ms, the normal stop); at intensity 0 it gives no drive
+  (`haptic: homekey press at intensity 0: no drive`).
