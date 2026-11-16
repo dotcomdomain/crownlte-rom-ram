@@ -1439,7 +1439,7 @@ lines are added.
   on could not be ruled out: ownership given up` at reboot or remove: unplug everything, power off
   fully, report.
 - **int15-sd steps 3, 4 and 6** (Sol R3-S10; deliberate deviation from 4.9, which switched vmmc off
-  first): each power-off logs `sd rail update reg=0x4a val=0000 mask=0xc0 ...` (vqmmc off) **before**
+  first; hardware-unverified, see fix round 4): each power-off logs `sd rail update reg=0x4a val=0000 mask=0xc0 ...` (vqmmc off) **before**
   `sd rail update reg=0x68 val=0000 mask=0xc0 0xe8 -> 0x28` (vmmc off); the reverse order is a FAIL.
   Lines that must not appear in a normal run (report them with `rail_regs`): `vmmc: off refused:
   vqmmc not confirmed off`, `vqmmc: on refused: vmmc not confirmed on`, `vqmmc still on: vmmc left
@@ -1447,3 +1447,35 @@ lines are added.
   `vmmc off` together with `vqmmc on`.
 - **int15-sd step 1b:** unchanged; if vqmmc cannot be switched off, `vmmc: off refused ...` and
   `vmmc: couldn't disable: -ECANCELED` follow and vmmc stays on (expected and safe).
+
+### int15 fix round 4 (Sol R4): additions to the checks above
+
+The `int15-*` packs are now the fix-round-4 packs; the round-3 ones Sol R4 reviewed are kept as
+`int15-*-s4` (and `-s3`; SUPERSEDED.txt: do not run). Every step above stays; these lines are added.
+
+- **int15-sd steps 3, 4 and 6** (Sol R4-S11): `card clock stop not confirmed: rails left on, next
+  power off retries` must not appear. If it does: record it with the `Timeout sending command` line
+  before it; `rail_regs` must show both rails on; re-insert and eject again: that power-off must
+  switch both rails off, vqmmc first.
+- **The vqmmc-then-vmmc power-off order is hardware-unverified** (Sol R4-S12): it rests on the
+  assumption that a powered host I/O rail into an unpowered card may back-power it. DT49 shows only
+  LDO31 = vmmc, LDO2 = vqmmc, the internal CMD/DAT/CLK pulls disabled and a separate card-detect GPIO
+  without pull; it does not show the external pull-up supplies, a level shifter, power-off
+  isolation, or whether any I/O pull is fed from vmmc. This run is the evidence.
+- **G-SD promotion criteria (to the daily DTB)**, all from the attended int15-sd run with an
+  expendable card:
+  1. the self-test PASS and the hw3 line at boot, without a card and with one;
+  2. insert and eject (idle) at least 5 times each, every power-off vqmmc first, `rail_regs` never
+     vmmc off with vqmmc on;
+  3. eject during a large write (step 4), then the card checked offline on a PC: only the damage of
+     the interrupted write, and after a reformat a clean check;
+  4. suspend/resume with the card mounted, at least 5 cycles, the card still mounted and readable;
+  5. **power-off/on cycles** (full shutdown and boot) with the card in, at least 3, then the card
+     checked offline on a PC (`fsck.vfat -n` / `fsck.exfat -n` / `chkdsk` without /f): **fsck
+     clean**;
+  6. no `refused`, `not confirmed`, `card clock stop not confirmed` or I/O error line outside the
+     step-4 eject, and no kernel warning or oops.
+  Report the logs, `rail_regs` dumps and the fsck output; G-SD reaches the daily DTB only after
+  that and a Sol approval.
+- **Daily boot:** each closed-gate warning (`G-OTG closed: ... left unchanged: gate closed`,
+  `G-SD closed: ... left unchanged: gate closed`) appears at most once per boot.
