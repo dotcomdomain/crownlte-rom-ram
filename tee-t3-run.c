@@ -25,9 +25,11 @@
  *                      (hidepid=invisible), then pid 2: uid 1000 + seccomp +
  *                      exec of the client.
  *   rpmb-wait SECS     R1 stages: wait until the relay reports ready=1.
- *   rpmb-gate          R1 stages: the relay is ready and nothing was refused,
- *                      failed or suspended so far (also part of check and
- *                      of every client launch); exit 0 only then.
+ *   rpmb-gate          R1 stages: the R1 STOP gate (r1_stop_gate(): no sticky
+ *                      STOP, kernel latch armed and clear, relay clean, no
+ *                      fatal kmsg line); also run by check and inside every
+ *                      client launch right before the client starts; exit 0
+ *                      only when it passes.
  *   rpmb-stats TAG     R1 stages: print the relay counters; with TAG "end"
  *                      also the retry-aware R1 verdict (rpmb_end_problems).
  *
@@ -57,6 +59,7 @@
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #include <linux/audit.h>
+#include <sys/klog.h>
 #include "romram-sha256.h"
 
 #ifndef T3_STAGE
@@ -728,8 +731,12 @@ static void rpmb_print_problems(const char *what, unsigned p)
 }
 
 /* ------------------------------------------------------------ TEE R1 relay */
+#ifndef RPMB_DT
 #define RPMB_DT "/sys/firmware/devicetree/base/ufs-srpmb"
+#endif
+#ifndef RPMB_SYS
 #define RPMB_SYS "/sys/bus/platform/devices/ufs-srpmb"
+#endif
 
 static int rpmb_read_stats(char *buf, size_t n, long v[RPMB_NKEYS])
 {
@@ -810,6 +817,172 @@ static int do_rpmb_wait(int secs)
 	return 1;
 }
 
+/* ------------------------------------------------------------ R1 STOP gate */
+#ifndef R1_STOP_SYS
+#define R1_STOP_SYS "/sys/module/mcDrvModule/parameters/r1_stop"
+#endif
+#ifndef R1_STICKY
+#define R1_STICKY "/dev/crownlte/t3-r1-stop"
+#endif
+
+/*
+ * kmsg lines that stop an R1 stage (Sol review R2-S3): the kernel latch's
+ * SWd patterns (kernel r1_stop.h mc_r1_stop_patterns[], same strings) plus
+ * the kernel's own lines for MCP 32, a UFS guard refusal of SECURITY
+ * PROTOCOL and the latch itself (latched / refused / further trigger; the
+ * "armed" line is not fatal).
+ */
+static const char *const R1_FATAL[] = {
+	"check magic fail",
+	"Initialized magic number",
+	"partition ctx loading fail",
+	"RPMB work is out of retry_cnt",
+	"read data error in LDFW",
+	"write error in LDFW",
+	"error in CryptoManager F/W",
+	"exceed maximum SMC retry count",
+	"open session: res 32/",
+	"diagnostic rejects SCSI opcode a2",
+	"diagnostic rejects SCSI opcode b5",
+	"tee r1-stop: LATCHED",
+	"tee r1-stop: refused",
+	"tee r1-stop: trigger",
+};
+
+/* Fatal lines in @log; the first one (truncated) in @first. */
+static int r1_fatal_count(const char *log, size_t n, char *first, size_t fl)
+{
+	int count = 0;
+
+	first[0] = 0;
+	for (size_t i = 0; i < n;) {
+		size_t j = i;
+		char line[512];
+		size_t ll;
+
+		while (j < n && log[j] != '\n')
+			j++;
+		ll = j - i < sizeof(line) - 1 ? j - i : sizeof(line) - 1;
+		memcpy(line, log + i, ll);
+		line[ll] = 0;
+		for (unsigned k = 0; k < sizeof(R1_FATAL) / sizeof(R1_FATAL[0]); k++)
+			if (strstr(line, R1_FATAL[k])) {
+				if (!count++)
+					snprintf(first, fl, "%.*s", (int)(fl - 1), line);
+				break;
+			}
+		i = j + 1;
+	}
+	return count;
+}
+
+/* The whole kernel log ring (malloc'd). 0, or -1 when it cannot be read. */
+static int t3_klog_read(char **out, size_t *len)
+{
+	int size = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, NULL, 0), n;
+	char *buf;
+
+	if (size <= 0 || size > (64 << 20))
+		return -1;
+	buf = malloc((size_t)size);
+	if (!buf)
+		return -1;
+	n = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, buf, size);
+	if (n < 0) {
+		free(buf);
+		return -1;
+	}
+	*out = buf;
+	*len = (size_t)n;
+	return 0;
+}
+#ifndef T3_READ_KMSG
+#define T3_READ_KMSG t3_klog_read
+#endif
+
+static void r1_sticky_set(const char *when, const char *why)
+{
+	char msg[1024];
+	int fd = open(R1_STICKY, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+
+	if (fd < 0) {
+		T3("FAIL cannot record the sticky R1 STOP in %s errno=%d\n", R1_STICKY, errno);
+		return;
+	}
+	snprintf(msg, sizeof(msg), "R1 STOP before %s: %s\n", when, why);
+	if (write(fd, msg, strlen(msg)) < 0)
+		T3("FAIL cannot write %s errno=%d\n", R1_STICKY, errno);
+	close(fd);
+}
+
+/*
+ * R1 STOP gate (Sol review R2-S3). Run at the pre-flight, by "rpmb-gate"
+ * (tee-t3.sh before each client) and inside every client launch after the
+ * namespace setup, immediately before the client is started. Sticky: the
+ * first failure is recorded in R1_STICKY and every later gate refuses.
+ *   1. no sticky STOP yet;
+ *   2. the kernel latch (R1_STOP_SYS) is armed and not latched;
+ *   3. the relay is ready and its counters are clean (rpmb_relay_check());
+ *   4. no fatal kmsg line (R1_FATAL), and the log could be read.
+ * An open that slips past this check is refused by the kernel latch.
+ */
+static int r1_stop_gate(const char *when)
+{
+	char buf[512] = "", why[400] = "", first[300];
+	long armed = -1, latched = -1;
+	char *log = NULL;
+	size_t len = 0;
+	int n;
+
+	if (read_text(R1_STICKY, buf, sizeof(buf)) > 0 || !access(R1_STICKY, F_OK)) {
+		T3("FAIL R1 STOP is sticky (before %s): %s", when, buf[0] ? buf : "(empty)\n");
+		return -1;
+	}
+	if (read_text(R1_STOP_SYS, buf, sizeof(buf)) < 1)
+		snprintf(why, sizeof(why), "kernel r1-stop state %s unreadable (errno %d)", R1_STOP_SYS, errno);
+	else if (stat_field(buf, "armed", &armed) || stat_field(buf, "latched", &latched) || armed != 1)
+		snprintf(why, sizeof(why), "kernel r1-stop latch not armed: %.200s", buf);
+	else if (latched != 0)
+		snprintf(why, sizeof(why), "kernel r1-stop latch is LATCHED: %.200s", buf);
+	else if (rpmb_relay_check())
+		snprintf(why, sizeof(why), "RPMB relay not clean");
+	else if (T3_READ_KMSG(&log, &len))
+		snprintf(why, sizeof(why), "kernel log unreadable (errno %d)", errno);
+	else if ((n = r1_fatal_count(log, len, first, sizeof(first))))
+		snprintf(why, sizeof(why), "%d fatal kmsg line(s), first: %.250s", n, first);
+	free(log);
+	if (why[0]) {
+		r1_sticky_set(when, why);
+		T3("FAIL R1 STOP before %s: %s\n", when, why);
+		return -1;
+	}
+	T3("PASS R1 gate before %s: kernel latch armed and clear, relay clean, no fatal kmsg line\n", when);
+	return 0;
+}
+
+/* End of run: the kernel latch never latched and no gate stopped. */
+static int r1_stop_end(void)
+{
+	char buf[512] = "";
+	long armed = -1, latched = -1;
+	int bad = 0;
+
+	if (read_text(R1_STOP_SYS, buf, sizeof(buf)) < 1 || stat_field(buf, "armed", &armed) ||
+	    stat_field(buf, "latched", &latched) || armed != 1 || latched != 0) {
+		T3("FAIL r1-stop kernel: %s", buf[0] ? buf : "unreadable\n");
+		bad = 1;
+	} else {
+		T3("r1-stop kernel: %s", buf);
+	}
+	if (!access(R1_STICKY, F_OK)) {
+		buf[0] = 0;
+		read_text(R1_STICKY, buf, sizeof(buf));
+		T3("FAIL r1-stop sticky: %s", buf[0] ? buf : "(empty)\n");
+		bad = 1;
+	}
+	return bad;
+}
+
 /*
  * R1 evidence. "end" adds the retry-aware verdict (rpmb_end_problems());
  * other tags print the counters only.
@@ -834,6 +1007,9 @@ static int do_rpmb_stats(const char *tag)
 	   v[K_GOUT_SUB] - v[K_OUT], v[K_GIN_SUB] - v[K_IN]);
 	p = rpmb_end_problems(v);
 	rpmb_print_problems("end", p);
+	/* Sol review R2-S3: the kernel latch stayed clear, no gate stopped */
+	if (r1_stop_end())
+		p |= 1u << 31;
 	T3("rpmb no-write evidence: %ld logical OUT, each a classified 0x0004 read request (out_sent=served); %ld submitted OUT, each validated as 0x0004 in the same queue attempt (%ld validated attempts); relay refusals=%ld, guard refusals=%ld\n",
 	   v[K_OUT], v[K_GOUT_SUB], v[K_GOUT_CHK], v[K_REFUSED], v[K_GREF]);
 	T3("%s rpmb stage=%s reads_ok=%ld (4.9 boot: about 15-20)\n", p ? "FAIL" : "PASS", st->name, v[K_OK]);
@@ -855,7 +1031,8 @@ static int do_check(void)
 		T3("FAIL stage %s built with the wrong number of clients\n", st->name);
 		return 1;
 	}
-	if (guard_state() || dt_pins() || no_scsi_passthrough() || rpmb_relay_check())
+	if (guard_state() || dt_pins() || no_scsi_passthrough() ||
+	    (st->rpmb_ro ? r1_stop_gate("pre-flight") : rpmb_relay_check()))
 		return 1;
 	for (int i = 0; i < nclients(st); i++)
 		if (blob_path(st->clients[i].trustlet, path, sizeof(path)) ||
@@ -1187,6 +1364,18 @@ static int do_client(int idx)
 
 		setrlimit(RLIMIT_CORE, &core);
 	}
+	/*
+	 * Sol review R2-S3: the last user-space STOP check, after all setup and
+	 * immediately before the client starts; the kernel latch covers what
+	 * happens after it.
+	 */
+	if (st->rpmb_ro) {
+		char when[48];
+
+		snprintf(when, sizeof(when), "client %d launch", idx);
+		if (r1_stop_gate(when))
+			return 124;
+	}
 	close_extra_fds();
 	/* Own pid namespace + fresh /proc: no other process is reachable. */
 	return client_pidns(target, c->name, c->arg, &p, empty);
@@ -1307,7 +1496,7 @@ int main(int argc, char **argv)
 	if (argc == 3 && !strcmp(argv[1], "rpmb-stats"))
 		return do_rpmb_stats(argv[2]);
 	if (argc == 2 && !strcmp(argv[1], "rpmb-gate"))
-		return st->rpmb_ro && !rpmb_relay_check() ? 0 : 1;
+		return st->rpmb_ro && !r1_stop_gate("shell gate") ? 0 : 1;
 	if (argc >= 6 && !strcmp(argv[1], "supervise"))
 		return do_supervise(argc, argv);
 	T3("FAIL usage: tee-t3-run check|daemon|client [IDX]|rpmb-wait SECS|rpmb-gate|rpmb-stats TAG|supervise TAG SECS TRACE ARGS...\n");

@@ -40,17 +40,22 @@ rpmb_kmsg() {
     dmesg 2>/dev/null | grep -E 'ufs-srpmb|srpmb-ro' | tail -80 | sed 's/^/T3 kmsg-rpmb /'
     dmesg 2>/dev/null | grep -E '(mtk|[0-9a-f]{3})\|' | tail -120 | sed 's/^/T3 kmsg-swd /'
 }
-# R1 STOP rule (Sol R1-S3): these kernel/SWd lines end the stage before
-# anything else starts: MCP 32 (downgrade refused), SWd RPMB magic/partition
-# init or retry exhaustion, LDFW read/write errors, a guard refusal of a
-# SECURITY PROTOCOL command.
-R1_FATAL='mcp_cmd: open session: res 32|Initialized magic number|check magic fail|partition ctx loading fail|RPMB work is out of retry_cnt|read data error in LDFW|write error in LDFW|diagnostic rejects SCSI opcode (a2|b5)'
+# --- r1 gate begin ---
+# R1 STOP rule (Sol R1-S3, R2-S3). These kernel/SWd lines end the stage
+# before anything else starts: the SWd RPMB/rollback lines the kernel latch
+# also watches (r1_stop.h), MCP 32, a UFS guard refusal of SECURITY
+# PROTOCOL, and the kernel latch's own lines (not its "armed" line). The
+# same list is R1_FATAL in tee-t3-run.c.
+R1_FATAL='check magic fail|Initialized magic number|partition ctx loading fail|RPMB work is out of retry_cnt|read data error in LDFW|write error in LDFW|error in CryptoManager F/W|exceed maximum SMC retry count|open session: res 32/|diagnostic rejects SCSI opcode (a2|b5)|tee r1-stop: (LATCHED|refused|trigger)'
 r1_fatal() {
     dmesg 2>/dev/null | grep -cE "$R1_FATAL"
 }
 r1_gate() {
-    # $1: what is about to start. The relay must be clean (runner gate: no
-    # refusal, guard refusal, read failure or suspend) and no fatal line.
+    # $1: what is about to start. A quick kmsg scan here, then the runner's
+    # R1 STOP gate (sticky STOP, kernel latch armed and clear, relay clean,
+    # its own kmsg scan). The runner repeats that gate inside every client
+    # launch after the namespace setup, and the kernel latch refuses any
+    # open that slips past both (Sol review R2-S3).
     fatal=$(r1_fatal)
     echo "T3 R1 gate before $1: fatal kmsg lines=$fatal"
     if [ "$fatal" != 0 ]; then
@@ -59,11 +64,12 @@ r1_gate() {
         return 1
     fi
     if ! $R rpmb-gate; then
-        echo "T3 STOP: RPMB relay not clean before $1"
+        echo "T3 STOP: R1 STOP gate refused before $1"
         return 1
     fi
     return 0
 }
+# --- r1 gate end ---
 if [ "$R1" = 1 ]; then
     $R rpmb-wait 60 || { rpmb_kmsg; t3_fail 'RPMB relay not ready; daemon NOT started'; }
 fi
@@ -233,6 +239,7 @@ if [ "$R1" = 1 ]; then
     rpmb_kmsg
     fatal=$(r1_fatal)
     echo "T3 R1 fatal kmsg lines=$fatal"
+    echo "T3 r1-stop kernel (end): $(cat /sys/module/mcDrvModule/parameters/r1_stop 2>&1)"
     dmesg 2>/dev/null | grep -E "$R1_FATAL" | tail -20 | sed 's/^/T3 kmsg-fatal /'
     rpmb_end && [ "$fatal" = 0 ] && rpmb_ok=1
 else

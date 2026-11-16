@@ -55,6 +55,31 @@ m prefix-match '		if ((p == buf || p[-1] == '"' '"') && p[kl] == '"'='"') {' '		
 m sum-skips-frame-other '	for (int i = K_WSM_COUNTER; i <= K_FRAME_OTHER; i++)
 		sum += v[i];' '	for (int i = K_WSM_COUNTER; i < K_FRAME_OTHER; i++)
 		sum += v[i];'
+# R1 STOP gate (Sol review R2-S3)
+m gate-no-sticky-check '	if (read_text(R1_STICKY, buf, sizeof(buf)) > 0 || !access(R1_STICKY, F_OK)) {' '	if (0) {'
+m gate-no-sticky-record '	int fd = open(R1_STICKY, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);' '	int fd = -1;'
+m gate-ignores-latched '	else if (latched != 0)' '	else if (0)'
+m gate-ignores-armed '	else if (stat_field(buf, "armed", &armed) || stat_field(buf, "latched", &latched) || armed != 1)' '	else if (stat_field(buf, "armed", &armed) || stat_field(buf, "latched", &latched))'
+m gate-no-kmsg-scan '	else if ((n = r1_fatal_count(log, len, first, sizeof(first))))' '	else if ((n = 0))'
+m gate-unreadable-log-ok '	else if (T3_READ_KMSG(&log, &len))' '	else if (T3_READ_KMSG(&log, &len) && 0)'
+m gate-no-relay-check '	else if (rpmb_relay_check())
+		snprintf(why, sizeof(why), "RPMB relay not clean");' ''
+m fatal-drop-check-magic '	"check magic fail",
+' ''
+m fatal-drop-res32 '	"open session: res 32/",
+' ''
+m fatal-drop-guard-b5 '	"diagnostic rejects SCSI opcode b5",
+' ''
+m fatal-armed-line '	"tee r1-stop: LATCHED",' '	"tee r1-stop:",'
+m fatal-last-line-lost '		while (j < n && log[j] != '"'"'\n'"'"')
+			j++;' '		while (j < n && log[j] != '"'"'\n'"'"')
+			j++;
+		if (j == n)
+			break;'
+m end-ignores-latch '	if (r1_stop_end())
+		p |= 1u << 31;' ''
+m end-ignores-sticky '		T3("FAIL r1-stop sticky: %s", buf[0] ? buf : "(empty)\n");
+		bad = 1;' '		T3("FAIL r1-stop sticky: %s", buf[0] ? buf : "(empty)\n");'
 if [ $bad -eq 0 ] && [ $caught -eq $total ]; then
 	echo "t3 rpmb mutants: PASS ($caught/$total caught)"
 else

@@ -42,7 +42,7 @@ esac
 if [ -n "${TEE_T3:-}" ]; then
   test "${TEE_T2:-0}" = 1
   cp "$SRC"/tee-t3-run.c "$SRC"/t3-seccomp-fixture.c "$SRC"/t3-pidns-fixture.c .
-  cp "$SRC"/t3-rpmb-fixture.c "$SRC"/t3-rpmb-mutants.sh .
+  cp "$SRC"/t3-rpmb-fixture.c "$SRC"/t3-rpmb-mutants.sh "$SRC"/t3-r1-gate-shtest.sh .
   cp -r "$SRC"/t3 .
 fi
 
@@ -179,13 +179,22 @@ if [ -n "${TEE_T3:-}" ]; then
   ./t3-rpmb-fixture | tee t3-rpmb-fixture.log
   T3_DEFS="${T3_DEFS[*]}" bash ./t3-rpmb-mutants.sh | tee t3-rpmb-mutants.log
   grep -q '^t3 rpmb mutants: PASS' t3-rpmb-mutants.log
+  # Sol R2-S3: do_client() runs the R1 STOP gate after its setup, right before
+  # the client starts (close_extra_fds + client_pidns follow the gate)
+  awk "/^static int do_client\(int idx\)/,/^}/" tee-t3-run.c > t3-do-client.txt
+  grep -n -E "r1_stop_gate\(when\)|close_extra_fds\(\);|return client_pidns" t3-do-client.txt | cut -d: -f2- | tr -d "\t" > t3-do-client-order.txt
+  printf "%s\n" "if (r1_stop_gate(when))" "close_extra_fds();" "return client_pidns(target, c->name, c->arg, &p, empty);" | cmp - t3-do-client-order.txt
+  echo "t3 do_client order: R1 STOP gate, then close_extra_fds, then the client (checked)"
+  # the real tee-t3.sh R1 gate functions with mocked dmesg/runner (Sol R2-S3)
+  bash ./t3-r1-gate-shtest.sh templates/tee-t3.sh | tee t3-r1-gate-shtest.log
+  grep -q '^t3 r1 gate shtest: PASS' t3-r1-gate-shtest.log
   # Client /proc isolation for real (root; private mount ns twice over).
   gcc -I. -O1 -Wall -Wextra -Werror -Wno-unused-function "${T3_DEFS[@]}" t3-pidns-fixture.c -o t3-pidns-fixture
   unshare --mount --propagation private ./t3-pidns-fixture | tee t3-pidns-fixture.log
   aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -I. "${T3_DEFS[@]}" tee-t3-run.c -o tee-t3-run
   cp tee-t3-run rootfs/crownlte/tee-t3-run
   cp t3-client rootfs/crownlte/t3-client
-  T3_SUMS=(tee-t3-run.c t3-seccomp-fixture.c t3-pidns-fixture.c t3-rpmb-fixture.c t3-rpmb-mutants.sh t3/* bionic/libc.so bionic/libdl.so tee-t3-run t3-client)
+  T3_SUMS=(tee-t3-run.c t3-seccomp-fixture.c t3-pidns-fixture.c t3-rpmb-fixture.c t3-rpmb-mutants.sh t3-r1-gate-shtest.sh t3/* bionic/libc.so bionic/libdl.so tee-t3-run t3-client)
   if [ -n "$T3_CLIENT2" ]; then
     cp t3-client2 rootfs/crownlte/t3-client2
     T3_SUMS+=(t3-client2)
