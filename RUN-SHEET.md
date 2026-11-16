@@ -1389,3 +1389,34 @@ The packs `int15-*` are the fix-round-1 packs; the reviewed ones are kept as `in
   enables. The click now runs through the normal haptic path (PWM at the current intensity's duty,
   then MOTOR_EN for 7 ms, the normal stop); at intensity 0 it gives no drive
   (`haptic: homekey press at intensity 0: no drive`).
+
+### int15 fix round 2 (Sol R2): additions to the checks above
+
+The `int15-*` packs are now the fix-round-2 packs; the round-1 ones Sol R2 reviewed are kept as
+`int15-*-s2` (SUPERSEDED.txt: do not run), the original ones as `int15-*-s1`. Every step above stays
+(int15-sd step 4 now needs an expendable card, see its prerequisite); these lines are added.
+
+- **int15-otg step 1** (Sol R2-S6): with G-OTG open, if dmesg shows `VBUS boost found on (CNFG_00 xx)
+  without a session of this driver: switching it off`, the next G-OTG line must be `VBUS boost found
+  on: switched off (poll)`. If the trial self-test ran, it shows `int15 selftest: otg FAIL CNFG_00
+  OTG|BOOST set before any session: ...` and the `blocked for this boot` line. Dump 0x69 0xB7:
+  (value & 0x0a) must be 0. Stop the G-OTG steps for this boot and report the lines.
+  **Abort:** `VBUS boost found on: switching it off failed` repeating for more than 10 s, or `VBUS
+  boost found on could not be switched off: ownership given up`: unplug everything, reboot to the
+  daily DTB, report. (G-OTG closed with the self-test switch: report `VBUS boost found on (CNFG_00 xx)
+  with G-OTG closed: left as found`; not expected on a normal boot.)
+- **int15-sd step 1, self-test FAIL** (Sol R2-S6 for SD): after the FAIL line there is now one of
+  `int15 selftest: sd-rail FAIL: rails confirmed off: L2CTRL1(0x4a)=0x.. L31CTRL(0x68)=0x..`
+  (expected 0x28 0x28 if the rails were at 4.9's vsel) or `int15 selftest: sd-rail FAIL: rails NOT
+  confirmed off: ...` (possibly preceded by `int15 selftest: sd-rail vqmmc|vmmc: off request <err>
+  (n/3)`, `... read <err> (n/4)` or `... state 0x.. is not 4.9's: no off request, left as found`),
+  then as before `int15 selftest: sd-rail FAIL: rails not registered this boot, no SD host`. Report
+  all of them and `rail_regs`; after "confirmed off" it must show `vmmc off` and `vqmmc off`.
+- **int15-sd new step 1b** (gate open, self-test PASS, boot without a card): about 30 s after the end
+  of boot the log shows `vqmmc: disabling` then `vmmc: disabling`, with two `sd rail update ...
+  val=0000 mask=0xc0` lines (0x4a first, then 0x68) if the boot firmware had left the rails on;
+  `rail_regs` afterwards: `vmmc off`, `vqmmc off`. Nothing is written if they were already off.
+- **int15-led / int15-haptic** (Sol R2-S7): steps and PASS lines unchanged. After a failed LED write
+  the LED now goes off instead of staying lit. Two haptic error lines can appear, only on I2C
+  trouble: `haptic: register re-init after resume failed, retried before the next run` and
+  `haptic: register init not confirmed, MOTOR_EN refused` (report them; the motor stays off).
