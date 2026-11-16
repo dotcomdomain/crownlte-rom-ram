@@ -1226,8 +1226,9 @@ host) from the newest cycle, and it means all of:
   to s2idle reads `single/s2idle`, a refused or early-woken one `deep-refused` / `deep-early`);
 - `t_next` between 420000 and 422000 (the sample after the wake, within 2 s of the alarm);
 - `start_max_ms` <= 395000 (the cycle began before the container kill) and `suspended_ms` >= 20000;
-- `rtc_events` >= 1 (the RTC wakeup source's `event_count` rose in that window: an RTC alarm
-  event) and the wake IRQ is the S2MPS18 PMIC interrupt, the RTC alarm's chain
+- `rtc_events` >= 1 (the RTC wakeup source's `event_count` rose in that window: an RTC event.
+  It is not alarm-only: the RTC core also reports from `rtc_set_time()` and its expired-alarm
+  enqueue/remove paths, so it proves an alarm only together with the next two conditions) and the wake IRQ is the S2MPS18 PMIC interrupt, the RTC alarm's chain
   (`irq_name=s2mps18-irq`, or `last_resume_reason` naming it); `rtc_wakeup_count` is information only
   (0 is no failure: it counts only while `events_check_enabled`);
 - the kernel log agrees on the same cycle: `kmsg=[... last_mode=deep ... exit=1 s2mps18_resume=1

@@ -118,7 +118,11 @@ static int rr_read_ull(const char *root, const char *path, unsigned long long *v
  * (<rtc0's parent>/wakeup/wakeupN/event_count): wakeup_source_report_event()
  * increments it for every event, whatever events_check_enabled is. The
  * S2MPS18 alarm handler reports each alarm twice (pm_wakeup_event() and
- * rtc_update_irq()'s pm_stay_awake()); nothing else reports on this source.
+ * rtc_update_irq()'s pm_stay_awake()). It is not an alarm-only counter: the
+ * RTC core also reports on it from rtc_set_time() (even when the driver
+ * rejects the write) and from its expired-alarm enqueue/remove paths. So a
+ * rise only says "an RTC event happened"; the verdict pairs it with the
+ * S2MPS18 wake IRQ and the kmsg resume line (Sol R5 S1).
  */
 static int rr_read_rtc_events(const char *root, unsigned long long *v)
 {
