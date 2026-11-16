@@ -40,6 +40,30 @@ rpmb_kmsg() {
     dmesg 2>/dev/null | grep -E 'ufs-srpmb|srpmb-ro' | tail -80 | sed 's/^/T3 kmsg-rpmb /'
     dmesg 2>/dev/null | grep -E '(mtk|[0-9a-f]{3})\|' | tail -120 | sed 's/^/T3 kmsg-swd /'
 }
+# R1 STOP rule (Sol R1-S3): these kernel/SWd lines end the stage before
+# anything else starts: MCP 32 (downgrade refused), SWd RPMB magic/partition
+# init or retry exhaustion, LDFW read/write errors, a guard refusal of a
+# SECURITY PROTOCOL command.
+R1_FATAL='mcp_cmd: open session: res 32|Initialized magic number|check magic fail|partition ctx loading fail|RPMB work is out of retry_cnt|read data error in LDFW|write error in LDFW|diagnostic rejects SCSI opcode (a2|b5)'
+r1_fatal() {
+    dmesg 2>/dev/null | grep -cE "$R1_FATAL"
+}
+r1_gate() {
+    # $1: what is about to start. The relay must be clean (runner gate: no
+    # refusal, guard refusal, read failure or suspend) and no fatal line.
+    fatal=$(r1_fatal)
+    echo "T3 R1 gate before $1: fatal kmsg lines=$fatal"
+    if [ "$fatal" != 0 ]; then
+        dmesg 2>/dev/null | grep -E "$R1_FATAL" | tail -20 | sed 's/^/T3 kmsg-fatal /'
+        echo "T3 STOP: fatal kernel/SWd line before $1"
+        return 1
+    fi
+    if ! $R rpmb-gate; then
+        echo "T3 STOP: RPMB relay not clean before $1"
+        return 1
+    fi
+    return 0
+}
 if [ "$R1" = 1 ]; then
     $R rpmb-wait 60 || { rpmb_kmsg; t3_fail 'RPMB relay not ready; daemon NOT started'; }
 fi
@@ -137,15 +161,27 @@ fi
 
 # 5. The client: private namespace, uid 1000, exact seccomp, bounded and traced.
 [ "$STAGE" = b1 ] && echo 'T3 STAGE b1: the client sends ONE gatekeeper VERIFY command (fake uid 0x7ffffff0)'
-$R supervise client 90 /dev/crownlte/tee-t3-client.strace client
-cstatus=$?
+if [ "$R1" = 1 ] && ! r1_gate 'the keymaster client'; then
+    echo 'T3 STOP: keymaster client NOT started; collecting evidence'
+    cstatus=126
+else
+    $R supervise client 90 /dev/crownlte/tee-t3-client.strace client
+    cstatus=$?
+fi
 if [ "$STAGE" = r1b ]; then
-    # R1-b: the gatekeeper client after the keymaster client, same daemon.
+    # R1-b: the gatekeeper client only after a clean keymaster client
+    # (status 0 and its PASS line) and a clean R1 gate (Sol R1-S3).
     sleep 2
-    $R supervise client2 90 /dev/crownlte/tee-t3-client2.strace client 1
-    c2=$?
-    echo "T3 client2 status=$c2"
-    [ "$c2" = 0 ] || cstatus=$c2
+    kmpass=$(grep -cE '^T3 PASS km stage=a0' /dev/crownlte/probe.txt)
+    if [ "$cstatus" = 0 ] && [ "$kmpass" -ge 1 ] && r1_gate 'the gatekeeper client'; then
+        $R supervise client2 90 /dev/crownlte/tee-t3-client2.strace client 1
+        c2=$?
+        echo "T3 client2 status=$c2"
+        [ "$c2" = 0 ] || cstatus=$c2
+    else
+        echo "T3 STOP: gatekeeper client NOT started (keymaster client status=$cstatus pass=$kmpass); collecting evidence"
+        [ "$cstatus" = 0 ] && cstatus=126
+    fi
 fi
 sleep 3
 logcat -b all -d -v brief 2>&1 | grep -E 'keymaster|Keymaster|keystore|MDFPP|McDaemon|McClient|MobiCore|TEE Gatekeeper|gatekeeper' |
@@ -195,7 +231,10 @@ echo "T3 summary stage=$STAGE client_status=$cstatus client_pass=$cpass trustlet
 rpmb_ok=0
 if [ "$R1" = 1 ]; then
     rpmb_kmsg
-    rpmb_end && rpmb_ok=1
+    fatal=$(r1_fatal)
+    echo "T3 R1 fatal kmsg lines=$fatal"
+    dmesg 2>/dev/null | grep -E "$R1_FATAL" | tail -20 | sed 's/^/T3 kmsg-fatal /'
+    rpmb_end && [ "$fatal" = 0 ] && rpmb_ok=1
 else
     rpmb_ok=1
 fi

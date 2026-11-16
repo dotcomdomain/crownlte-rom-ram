@@ -25,9 +25,11 @@
  *                      (hidepid=invisible), then pid 2: uid 1000 + seccomp +
  *                      exec of the client.
  *   rpmb-wait SECS     R1 stages: wait until the relay reports ready=1.
+ *   rpmb-gate          R1 stages: the relay is ready and nothing was refused,
+ *                      failed or suspended so far (also part of check and
+ *                      of every client launch); exit 0 only then.
  *   rpmb-stats TAG     R1 stages: print the relay counters; with TAG "end"
- *                      also the R1 verdict lines (no refusal, no guard
- *                      refusal, every OUT a verified read request).
+ *                      also the retry-aware R1 verdict (rpmb_end_problems).
  *
  * Every line on stdout starts with "T3 " (stdout is /dev/crownlte/probe.txt).
  */
@@ -607,10 +609,6 @@ static int masked_in_container(const char *path)
 	return 0;
 }
 
-/* ------------------------------------------------------------ TEE R1 relay */
-#define RPMB_DT "/sys/firmware/devicetree/base/ufs-srpmb"
-#define RPMB_SYS "/sys/bus/platform/devices/ufs-srpmb"
-
 /* "key=value" (decimal, may be negative) from the relay's one-line stats */
 static int stat_field(const char *buf, const char *key, long *val)
 {
@@ -627,20 +625,137 @@ static int stat_field(const char *buf, const char *key, long *val)
 	return -1;
 }
 
-static int rpmb_read_stats(char *buf, size_t n)
+/*
+ * The relay's counters (kernel crownlte-srpmb-ro.c stats, Sol R1-S2 levels):
+ * out_sent/in_sent = logical commands; guard_*_checked = queue attempts the
+ * UFS guard validated (requeues and retries again); guard_*_submitted =
+ * commands handed to the controller.
+ */
+enum rpmb_key {
+	K_IRQS, K_SERVED, K_OK, K_FAILED, K_OUT, K_IN, K_REFUSED,
+	K_WSM_COUNTER, K_WSM_WRITE, K_WSM_UNKNOWN, K_READ_LEN, K_FRAME_KEY,
+	K_FRAME_COUNTER, K_FRAME_WRITE, K_FRAME_RESULT, K_FRAME_CONFIG,
+	K_FRAME_OTHER, K_SUSPENDED, K_GOUT_CHK, K_GIN_CHK, K_GREF, K_GOUT_SUB,
+	K_GIN_SUB, RPMB_NKEYS
+};
+static const char *const RPMB_KEYS[RPMB_NKEYS] = {
+	"irqs", "served", "reads_ok", "reads_failed", "out_sent", "in_sent", "refused",
+	"wsm_counter", "wsm_write", "wsm_unknown", "read_len", "frame_key",
+	"frame_counter", "frame_write", "frame_result", "frame_config",
+	"frame_other", "suspended", "guard_out_checked", "guard_in_checked",
+	"guard_refused", "guard_out_submitted", "guard_in_submitted",
+};
+
+static int rpmb_parse(const char *buf, long v[RPMB_NKEYS], const char **missing)
 {
+	for (int i = 0; i < RPMB_NKEYS; i++)
+		if (stat_field(buf, RPMB_KEYS[i], &v[i])) {
+			*missing = RPMB_KEYS[i];
+			return -1;
+		}
+	return 0;
+}
+
+/* Problems, as bits; the names are printed. 0 = none. */
+#define RP_REFUSED	(1u << 0)	/* the relay refused a request (any type) */
+#define RP_GUARD	(1u << 1)	/* the UFS guard refused a SECURITY PROTOCOL attempt */
+#define RP_READ_FAIL	(1u << 2)	/* a served read failed (SCSI error) */
+#define RP_SUSPENDED	(1u << 3)	/* a request arrived during system suspend */
+#define RP_NEGATIVE	(1u << 4)	/* a counter unavailable (-1) or negative */
+#define RP_REFUSAL_SUM	(1u << 5)	/* refused != sum of the per-type refusals */
+#define RP_LOGICAL	(1u << 6)	/* out_sent != served or in_sent != out_sent */
+#define RP_NO_READ	(1u << 7)	/* reads_ok == 0 or reads_ok != served */
+#define RP_UNSUBMITTED	(1u << 8)	/* fewer submissions than successful logical commands */
+#define RP_UNCHECKED	(1u << 9)	/* a submission without a validated attempt */
+static const char *const RP_NAMES[] = {
+	"relay-refusal", "guard-refusal", "read-failed", "suspended", "counter-unavailable",
+	"refusal-sum", "logical-mismatch", "no-successful-read", "unsubmitted-command",
+	"unchecked-submission",
+};
+
+/* Before the daemon and before every client: nothing refused, failed or odd so far. */
+static unsigned rpmb_gate_problems(const long v[RPMB_NKEYS])
+{
+	unsigned p = 0;
+	long sum = 0;
+
+	for (int i = 0; i < RPMB_NKEYS; i++)
+		if (v[i] < 0)
+			p |= RP_NEGATIVE;
+	for (int i = K_WSM_COUNTER; i <= K_FRAME_OTHER; i++)
+		sum += v[i];
+	if (v[K_REFUSED] || sum)
+		p |= RP_REFUSED;
+	if (sum != v[K_REFUSED])
+		p |= RP_REFUSAL_SUM;
+	if (v[K_GREF])
+		p |= RP_GUARD;
+	if (v[K_FAILED])
+		p |= RP_READ_FAIL;
+	if (v[K_SUSPENDED])
+		p |= RP_SUSPENDED;
+	return p;
+}
+
+/*
+ * End of run, retry-aware: every logical command succeeded (no read failed),
+ * so each one reached the controller at least once (submitted >= logical);
+ * retries and requeues may add submissions and validated attempts, and every
+ * submission was validated in the same queuecommand call (checked >=
+ * submitted). Each served read is exactly one logical OUT (0x0004 frame)
+ * and one logical IN.
+ */
+static unsigned rpmb_end_problems(const long v[RPMB_NKEYS])
+{
+	unsigned p = rpmb_gate_problems(v);
+
+	if (v[K_OUT] != v[K_SERVED] || v[K_IN] != v[K_OUT])
+		p |= RP_LOGICAL;
+	if (!v[K_OK] || v[K_OK] != v[K_SERVED])
+		p |= RP_NO_READ;
+	if (v[K_GOUT_SUB] < v[K_OUT] || v[K_GIN_SUB] < v[K_IN])
+		p |= RP_UNSUBMITTED;
+	if (v[K_GOUT_CHK] < v[K_GOUT_SUB] || v[K_GIN_CHK] < v[K_GIN_SUB])
+		p |= RP_UNCHECKED;
+	return p;
+}
+
+static void rpmb_print_problems(const char *what, unsigned p)
+{
+	for (unsigned i = 0; i < sizeof(RP_NAMES) / sizeof(RP_NAMES[0]); i++)
+		if (p & (1u << i))
+			T3("FAIL rpmb %s: %s\n", what, RP_NAMES[i]);
+}
+
+/* ------------------------------------------------------------ TEE R1 relay */
+#define RPMB_DT "/sys/firmware/devicetree/base/ufs-srpmb"
+#define RPMB_SYS "/sys/bus/platform/devices/ufs-srpmb"
+
+static int rpmb_read_stats(char *buf, size_t n, long v[RPMB_NKEYS])
+{
+	const char *missing = NULL;
+
 	if (read_text(RPMB_SYS "/stats", buf, n) < 1) {
 		T3("FAIL cannot read %s/stats errno=%d\n", RPMB_SYS, errno);
+		return -1;
+	}
+	if (rpmb_parse(buf, v, &missing)) {
+		T3("FAIL rpmb stats field %s missing\n", missing);
 		return -1;
 	}
 	return 0;
 }
 
-/* Non-R1 stages run without the relay (as T3); R1 stages need it, ready. */
+/*
+ * Non-R1 stages run without the relay (as T3); R1 stages need it ready and
+ * clean (no refusal, guard refusal, read failure or suspend so far). Run
+ * at the pre-flight and before every client (Sol R1-S3).
+ */
 static int rpmb_relay_check(void)
 {
 	char buf[1024], state[64] = "";
-	long refused = -1, grefused = -1;
+	long v[RPMB_NKEYS];
+	unsigned p;
 	struct stat sb;
 
 	if (!st->rpmb_ro) {
@@ -660,16 +775,16 @@ static int rpmb_relay_check(void)
 		T3("FAIL RPMB relay state %s", state[0] ? state : "unreadable\n");
 		return -1;
 	}
-	if (rpmb_read_stats(buf, sizeof(buf)))
+	if (rpmb_read_stats(buf, sizeof(buf), v))
 		return -1;
-	T3("rpmb pre-flight %s", buf);
-	if (stat_field(buf, "refused", &refused) || stat_field(buf, "guard_refused", &grefused) ||
-	    refused || grefused) {
-		T3("FAIL RPMB relay already refused requests (refused=%ld guard_refused=%ld)\n",
-		   refused, grefused);
+	T3("rpmb gate %s", buf);
+	p = rpmb_gate_problems(v);
+	if (p) {
+		rpmb_print_problems("gate", p);
+		T3("FAIL RPMB relay not clean (STOP rule): nothing more is started\n");
 		return -1;
 	}
-	T3("PASS RPMB relay ready, read-only, no refusals so far\n");
+	T3("PASS RPMB relay ready, read-only, nothing refused or failed so far\n");
 	return 0;
 }
 
@@ -696,51 +811,33 @@ static int do_rpmb_wait(int secs)
 }
 
 /*
- * R1 evidence. "end" adds the verdict: nothing refused by the relay or the
- * guard, every SECURITY PROTOCOL OUT the relay sent was a read request it
- * classified (out_sent == served) and the guard passed exactly those OUT/IN.
+ * R1 evidence. "end" adds the retry-aware verdict (rpmb_end_problems());
+ * other tags print the counters only.
  */
 static int do_rpmb_stats(const char *tag)
 {
-	static const char *const keys[] = {"irqs", "served", "reads_ok", "reads_failed", "out_sent",
-		"in_sent", "refused", "wsm_counter", "wsm_write", "wsm_unknown", "read_len", "frame_key",
-		"frame_counter", "frame_write", "frame_result", "frame_config", "frame_other",
-		"suspended", "guard_out_ok", "guard_in_ok", "guard_refused"};
-	enum { K_IRQS, K_SERVED, K_OK, K_FAILED, K_OUT, K_IN, K_REFUSED, K_GOUT = 18, K_GIN, K_GREF, NKEYS };
-	long v[NKEYS];
+	long v[RPMB_NKEYS];
 	char buf[1024];
-	int bad = 0;
+	unsigned p;
 
-	if (!st->rpmb_ro || rpmb_read_stats(buf, sizeof(buf)))
+	if (!st->rpmb_ro || rpmb_read_stats(buf, sizeof(buf), v))
 		return 2;
 	T3("rpmb %s %s", tag, buf);
-	for (int i = 0; i < NKEYS; i++)
-		if (stat_field(buf, keys[i], &v[i])) {
-			T3("FAIL rpmb stats field %s missing\n", keys[i]);
-			return 1;
-		}
 	if (strcmp(tag, "end"))
 		return 0;
-	T3("rpmb refusals by type: wsm_counter=%ld wsm_write=%ld wsm_unknown=%ld read_len=%ld frame_key=%ld frame_counter=%ld frame_write=%ld frame_result=%ld frame_config=%ld frame_other=%ld total=%ld\n",
-	   v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[K_REFUSED]);
-	if (v[K_REFUSED] || v[K_GREF]) {
-		T3("FAIL rpmb: %ld relay refusals, %ld guard refusals (STOP rule: report, do not retry)\n",
-		   v[K_REFUSED], v[K_GREF]);
-		bad = 1;
-	}
-	if (v[K_OUT] != v[K_SERVED] || v[K_GOUT] != v[K_OUT] || v[K_GIN] != v[K_IN] || v[K_IN] > v[K_OUT]) {
-		T3("FAIL rpmb: counters disagree (served=%ld out_sent=%ld guard_out_ok=%ld in_sent=%ld guard_in_ok=%ld)\n",
-		   v[K_SERVED], v[K_OUT], v[K_GOUT], v[K_IN], v[K_GIN]);
-		bad = 1;
-	}
-	if (v[K_FAILED] || !v[K_OK]) {
-		T3("FAIL rpmb: reads_ok=%ld reads_failed=%ld\n", v[K_OK], v[K_FAILED]);
-		bad = 1;
-	}
-	T3("rpmb no-write evidence: every one of %ld SECURITY PROTOCOL OUT was a classified 0x0004 read request (out_sent=served=guard_out_ok), relay refusals=%ld, guard refusals=%ld\n",
-	   v[K_OUT], v[K_REFUSED], v[K_GREF]);
-	T3("%s rpmb stage=%s reads_ok=%ld (4.9 boot: about 15-20)\n", bad ? "FAIL" : "PASS", st->name, v[K_OK]);
-	return bad;
+	T3("rpmb refusals by type: wsm_counter=%ld wsm_write=%ld wsm_unknown=%ld read_len=%ld frame_key=%ld frame_counter=%ld frame_write=%ld frame_result=%ld frame_config=%ld frame_other=%ld total=%ld guard=%ld\n",
+	   v[K_WSM_COUNTER], v[K_WSM_WRITE], v[K_WSM_UNKNOWN], v[K_READ_LEN], v[K_FRAME_KEY],
+	   v[K_FRAME_COUNTER], v[K_FRAME_WRITE], v[K_FRAME_RESULT], v[K_FRAME_CONFIG],
+	   v[K_FRAME_OTHER], v[K_REFUSED], v[K_GREF]);
+	T3("rpmb commands: logical out=%ld in=%ld; validated attempts out=%ld in=%ld; submitted out=%ld in=%ld (retries/requeues out=%ld in=%ld)\n",
+	   v[K_OUT], v[K_IN], v[K_GOUT_CHK], v[K_GIN_CHK], v[K_GOUT_SUB], v[K_GIN_SUB],
+	   v[K_GOUT_SUB] - v[K_OUT], v[K_GIN_SUB] - v[K_IN]);
+	p = rpmb_end_problems(v);
+	rpmb_print_problems("end", p);
+	T3("rpmb no-write evidence: %ld logical OUT, each a classified 0x0004 read request (out_sent=served); %ld submitted OUT, each validated as 0x0004 in the same queue attempt (%ld validated attempts); relay refusals=%ld, guard refusals=%ld\n",
+	   v[K_OUT], v[K_GOUT_SUB], v[K_GOUT_CHK], v[K_REFUSED], v[K_GREF]);
+	T3("%s rpmb stage=%s reads_ok=%ld (4.9 boot: about 15-20)\n", p ? "FAIL" : "PASS", st->name, v[K_OK]);
+	return p ? 1 : 0;
 }
 
 static int do_check(void)
@@ -1209,8 +1306,10 @@ int main(int argc, char **argv)
 		return do_rpmb_wait(atoi(argv[2]) > 0 && atoi(argv[2]) <= 300 ? atoi(argv[2]) : 60);
 	if (argc == 3 && !strcmp(argv[1], "rpmb-stats"))
 		return do_rpmb_stats(argv[2]);
+	if (argc == 2 && !strcmp(argv[1], "rpmb-gate"))
+		return st->rpmb_ro && !rpmb_relay_check() ? 0 : 1;
 	if (argc >= 6 && !strcmp(argv[1], "supervise"))
 		return do_supervise(argc, argv);
-	T3("FAIL usage: tee-t3-run check|daemon|client [IDX]|rpmb-wait SECS|rpmb-stats TAG|supervise TAG SECS TRACE ARGS...\n");
+	T3("FAIL usage: tee-t3-run check|daemon|client [IDX]|rpmb-wait SECS|rpmb-gate|rpmb-stats TAG|supervise TAG SECS TRACE ARGS...\n");
 	return 2;
 }

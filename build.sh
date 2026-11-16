@@ -42,6 +42,7 @@ esac
 if [ -n "${TEE_T3:-}" ]; then
   test "${TEE_T2:-0}" = 1
   cp "$SRC"/tee-t3-run.c "$SRC"/t3-seccomp-fixture.c "$SRC"/t3-pidns-fixture.c .
+  cp "$SRC"/t3-rpmb-fixture.c "$SRC"/t3-rpmb-mutants.sh .
   cp -r "$SRC"/t3 .
 fi
 
@@ -173,13 +174,18 @@ if [ -n "${TEE_T3:-}" ]; then
   fi
   gcc -I. -O2 -Wall -Wextra -Werror -Wno-unused-function "${T3_DEFS[@]}" t3-seccomp-fixture.c -o t3-seccomp-fixture
   ./t3-seccomp-fixture | tee t3-seccomp-fixture.log
+  # TEE R1 relay accounting (gate + retry-aware end verdict), with mutants.
+  gcc -I. -O1 -Wall -Wextra -Werror -Wno-unused-function "${T3_DEFS[@]}" t3-rpmb-fixture.c -o t3-rpmb-fixture
+  ./t3-rpmb-fixture | tee t3-rpmb-fixture.log
+  T3_DEFS="${T3_DEFS[*]}" bash ./t3-rpmb-mutants.sh | tee t3-rpmb-mutants.log
+  grep -q '^t3 rpmb mutants: PASS' t3-rpmb-mutants.log
   # Client /proc isolation for real (root; private mount ns twice over).
   gcc -I. -O1 -Wall -Wextra -Werror -Wno-unused-function "${T3_DEFS[@]}" t3-pidns-fixture.c -o t3-pidns-fixture
   unshare --mount --propagation private ./t3-pidns-fixture | tee t3-pidns-fixture.log
   aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -I. "${T3_DEFS[@]}" tee-t3-run.c -o tee-t3-run
   cp tee-t3-run rootfs/crownlte/tee-t3-run
   cp t3-client rootfs/crownlte/t3-client
-  T3_SUMS=(tee-t3-run.c t3-seccomp-fixture.c t3-pidns-fixture.c t3/* bionic/libc.so bionic/libdl.so tee-t3-run t3-client)
+  T3_SUMS=(tee-t3-run.c t3-seccomp-fixture.c t3-pidns-fixture.c t3-rpmb-fixture.c t3-rpmb-mutants.sh t3/* bionic/libc.so bionic/libdl.so tee-t3-run t3-client)
   if [ -n "$T3_CLIENT2" ]; then
     cp t3-client2 rootfs/crownlte/t3-client2
     T3_SUMS+=(t3-client2)
