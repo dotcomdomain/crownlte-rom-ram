@@ -1182,7 +1182,7 @@ no RPMB path exists (ufs-srpmb not ported, /dev/bsg RO-masked, no /dev/sg*, UFS 
 Kernel `crownlte-tee-r1` (int14 r6 f7647c1e7 + R1: 0ce2b435d, 7d50b66e2, ff4792fbf, de11c2d1d,
 doc 8979f2eee; Sol R1 fixes 8e4a59307 S1, 464dad793 S2, doc c06d32792; fix round 2 8abb7271c
 sticky STOP latch, doc 69b4e36f2; fix round 3 daff841bc STOP as the last step before every SWd
-start, doc 3acfc3471). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
+start, doc 3acfc3471; fix round 4 686893d01 STOP at NQ admission, doc 429c784b8). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
 `Documentation/crownlte/tee-r1.md`. This branch is `tee-r1`: 04d7074 (build-41 PID1) + merge of
 tee-t3 68655ca (3a15079) + stages r1a/r1b (ce205a2) + Sol R1 S2/S3 (925deac) + fix round 2
 R1 STOP gate (1354d4d).
@@ -1197,14 +1197,16 @@ DEADLINE=600 ./build.sh <fresh dir>`.
 
 | stage | ramdisk | daemon -r preloads | clients (each: own mount and pid ns, uid 1000, seccomp, no EFS) | pack |
 |---|---|---|---|---|
-| r1a | build-52 1ebfb092 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery 82906f2c |
-| r1b | build-53 e81df087 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery 448256a4 |
+| r1a | build-52 1ebfb092 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery c07fcd2f |
+| r1b | build-53 e81df087 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery dfb71498 |
 
-Both use Image 1c993931 (fix round 3; the ramdisks are unchanged), shim bbea959, restore
+Both use Image 93deead7 (fix round 4; the ramdisks are unchanged), shim bbea959, restore
 RECOVERY 8763860c, DTBs
 `romram-v23a-int14-tee-r1a` ebc0cc22 / `-tee-r1b` fa17ac4f (with `samsung,tee-r1-stop`).
 
 Superseded, do not run (each has a SUPERSEDED.txt):
+- before fix round 4: `pack-romram-tee-r1-{a,b}-s4` 82906f2c / 448256a4 (Image 1c993931, same
+  ramdisks);
 - before fix round 3: `pack-romram-tee-r1-{a,b}-s3` 0acd3286 / b233f482 (Image 205f5b0f, same
   ramdisks);
 - before fix round 2: build-50/51, `pack-romram-tee-r1-{a,b}-s2` a43e3143 / eb8853f0
@@ -1252,8 +1254,13 @@ What the R1 stages add to T3 (tee-t3.sh / tee-t3-run.c):
   LOAD_CHECK until reboot (`tee r1-stop: refused ...`). From fix round 3 the check is also the
   last step before every SWd call that starts or loads something: `mcp_cmd()` for OPEN_SESSION,
   CHECK_LOAD_TA and LOAD_TOKEN (again after `queue_lock`), and `iwp_cmd()` for the GP TA open.
-  A fatal SWd line latches before it is printed. State:
-  `/sys/module/mcDrvModule/parameters/r1_stop`.
+  From fix round 4 the final check is at NQ admission: under `notifications_mutex`, the check
+  and the push to the NQ ring or overflow list run under the latch lock. A start notification
+  is therefore refused or admitted strictly before the latch. One admitted to the overflow
+  list before the latch is in flight; if the next flush delivers it after the latch, it is
+  counted (`inflight=`) and logged. A fatal SWd line latches before it is printed. State:
+  `/sys/module/mcDrvModule/parameters/r1_stop`
+  (`armed= latched= triggers= refused= inflight= reason=`).
 - **R1 STOP gate (Sol R2-S3).** `tee-t3-run` `r1_stop_gate()` runs at the pre-flight, as
   `rpmb-gate`, and inside every client launch after the namespace setup, immediately before
   the client starts. It refuses on:
