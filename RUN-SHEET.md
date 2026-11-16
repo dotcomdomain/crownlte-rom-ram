@@ -1243,3 +1243,104 @@ demotion), `cycle-still-open`, `kmsg-exit-missing`, `kmsg-entry-missing`, `kmsg-
 `entered-after-the-container-kill`, `wake-not-at-the-deadline`, `no-rtc-alarm-event`,
 `wake-irq-not-s2mps18`; line 1 missing from `first-return-pmsg.bin`; a replug or capture after 360 s;
 a Power press needed after 420 s.
+
+## int15: hardware owner gates open for testing (G-HAPTIC, G-LED, G-SD, G-OTG + G-USBC-IRQ; 2026-11-16)
+
+Owner decision 2026-11-16: each gate goes through its own trial pack, a Sol review and this attended
+fail-safe check before it reaches the daily DTB (the daily stays int14 r6's). Kernel
+`crownlte-integration-15` (Documentation/crownlte/integration-15.md), ramdisk **build-41** (600 s,
+`romram-adb-audio-pid1` 04d7074) in every pack:
+
+| Pack | Gates open (besides G-CHG-RESTART) | Use |
+|---|---|---|
+| `int15-haptic` | G-HAPTIC | first; isolates the motor |
+| `int15-led` | G-LED | |
+| `int15-sd` | G-SD | |
+| `int15-otg` | G-OTG + G-USBC-IRQ | |
+| `int15-gates` | all four | only after the four single packs passed |
+
+Each pack also sets its gate's self-test switch: at boot the kernel prints one
+`int15 selftest: <haptic|led|sd-rail|otg> PASS|FAIL ...` line per armed gate (`SKIP` if the switch is
+set with the gate closed). Any `FAIL` line: stop, do not run the gate's manual steps, pull the
+`kmsg-serial.txt` and report. All register dumps below are reads only (`i2cget`, `cat`); never
+`i2cset`. Run with the phone on the cable (serial capture) unless a step says otherwise; adb root is
+available (`ADB_ROOT=1`).
+
+### int15-haptic (G-HAPTIC)
+1. `dmesg | grep -E "int15 selftest: haptic|hw1 selftest: max77705"`: `int15 selftest: haptic PASS
+   intensity0-run: EN+LRA+DIV on, BIASEN, PWM 642/1284 ticks running; stop: EN+LRA off, PWM stopped
+   ...` and `hw1 selftest: max77705-pmic PASS ... haptic=armed`. No vibration during boot.
+2. **Fail-safe first, intensity 0:** hold the phone, then
+   `echo 0 > /sys/class/timed_output/vibrator/intensity; echo 1000 > /sys/class/timed_output/vibrator/enable`.
+   Expected: no vibration and no buzz for 1 s; dmesg `haptic: 1000 ms, intensity 0, duty 24414/48828 ns`.
+   **If the motor moves or buzzes:** `echo 0 > /sys/class/timed_output/vibrator/enable`, stop, report:
+   G-HAPTIC closes again.
+3. One tap: `echo 10000 > /sys/class/timed_output/vibrator/intensity; echo 30 > /sys/class/timed_output/vibrator/enable`:
+   one short tap; `cat /sys/class/timed_output/vibrator/enable` -> 0 afterwards. Then one keyboard
+   tap in Android with haptic feedback on (the vibrator HAL path). `dmesg | grep haptic`: no
+   `not confirmed` / `failed` line.
+4. Screen off, let it suspend, wake, repeat step 3 (resume re-init). Pass = steps 1-4 as written.
+
+### int15-led (G-LED)
+1. `dmesg | grep "int15 selftest: led"`: `led PASS blink: LEDEN=0x80 ... off: LEDEN=0x00 ...`. The blue
+   LED may flicker once for a few ms at boot (the self-test), nothing else.
+2. Blink through the light HAL's file: `echo "0x00ff0000 500 500" > /sys/class/sec/led/led_blink`:
+   red, about 0.5 s on / 0.5 s off; `cat /sys/class/sec/led/led_blink` -> 1.
+3. Off: `echo "0x00000000 0 0" > /sys/class/sec/led/led_blink`: LED off, `cat` -> 0; also
+   `echo 0 > /sys/class/sec/led/led_pattern`: off.
+4. A notification with the screen off: the LED blinks (HAL path). Reboot: the LED goes off during
+   the shutdown. Pass = steps 1-4.
+
+### int15-sd (G-SD)
+Read-only views: `cat /sys/devices/platform/sd-rails/rail_regs` (self-test DTB only) and
+`dmesg | grep -E "sd-rail|sd-rails|sd rail|mmc0|dwmmc|vqmmc|vmmc"`.
+1. Boot **without** a card: `int15 selftest: sd-rail PASS gate G-SD OPEN: refused 134/134 with no write
+   ..., accepted 3/3 with read-back ...`, `hw3 selftest: sd-rails PASS L31CTRL(0x68)=.. L2CTRL1(0x4a)=..`,
+   the dw_mmc probe, and **no** `sd rail update` line (no power-up without a card). If the hw3 line
+   says `FAIL unknown state`: stop and report the L2CTRL1 value (its boot value was never read
+   before; 0x28 is expected).
+2. Insert a card: within ~0.2 s `ACPM-MFD: sd rail update reg=0x68 val=0xc0 ...` (vmmc on), LDO2 at
+   vsel 0x28 (or `reg=0x4a val=0x28 mask=0x3f`), `reg=0x4a val=0xc0` (vqmmc on), `mmc0: new ... card`;
+   `rail_regs`: `L31CTRL(0x68)=0xe8 vmmc on 2.8 V L2CTRL1(0x4a)=0xe8 vqmmc on 2.8 V`; vold mounts it.
+   A UHS card: `mmc0: new ultra high speed SDR104|SDR50 ...` and `reg=0x4a val=0x00 mask=0x3f`
+   (1.8 V), `rail_regs` then `L2CTRL1(0x4a)=0xc0 vqmmc on 1.8 V`.
+3. Eject while idle: `mmc0: card ... removed`, both rails off (`reg=0x68 val=0x00`, `reg=0x4a val=0x00
+   mask=0xc0`); vold unmounts; no `sd rail update` after that.
+4. Re-insert, start a large copy to the card, eject during the copy: I/O errors for the copy only,
+   the card removed, both rails off as in 3, no kernel warning or oops.
+5. Re-insert (after UHS the power-up first sets LDO2 back to 0x28); suspend with the card in (screen
+   off, wake): one off pair and one on pair per cycle, the card stays mounted; insert/remove while
+   suspended wakes the phone.
+Pass = all as above, and `rail_regs` only ever shows vsel 0x28 (LDO31), 0x28/0x00 (LDO2), modes
+0b00/0b11.
+
+### int15-otg (G-OTG + G-USBC-IRQ)
+Charger dumps: `i2cget -f -y <bus> 0x69 <reg>`, bus = the adapter of `/sys/bus/i2c/devices/*-0069`.
+1. Boot with only the PC cable: `int15 selftest: otg PASS boost off (CNFG_00=..), ... (0 writes), G-OTG
+   OPEN, G-USBC-IRQ OPEN CC_INT_M=.. PD_INT_M=.. INTSRC_MASK=.. (saved ..), port dry, ...` and
+   `hw4 selftest: typec PASS ... G-OTG OPEN, G-USBC-IRQ OPEN`. Dump 0xB7 0xB9 0xBF 0xC3 ("before"):
+   0xB7 & 0x0a == 0.
+2. `grep max77705-usbc /proc/interrupts` twice 30 s apart, nothing changing: unchanged. Unplug and
+   replug the PC cable: it rises by a few, then stays still; no `interrupt storm`.
+3. A **bus-powered** device through the OTG adapter (flash drive or keyboard): `attach: we are source
+   ... DFP`, the `G-OTG: 69:..` field lines, `VBUS on (boost, OTG_ILIM 900 mA, FSW 3 MHz, skip off)`,
+   `dwc3 role host requested`, `usb 1-1: new high-speed USB device`; the device works. During the
+   session (adb over Wi-Fi, or skip the dump): 0xB7 & 0x0a == 0x0a, 0xB9 bits 7:6 = 01, 0xBF bits
+   1:0 = 00, 0xC3 bit 0 = 1. `echo mem > /sys/power/state` fails (EBUSY):
+   `system sleep refused: VBUS boost on`.
+4. Keep the session over 2 min (the charger watchdog is not kicked during OTG, as on 4.9): the
+   device stays powered; read 0xB4 and 0xB7 once and report both.
+5. Unplug: `detach`, `dwc3 role device requested`, `VBUS off (detach)`, the restore lines; 0xB7/0xB9/
+   0xBF/0xC3 equal step 1. No `teardown incomplete`, `charger field restore pending` or `latched`.
+6. Only with a PD device that can swap roles: swap to sink (`PR_Swap 1b: now sink`, `VBUS off (now
+   sink)`) and back (`PR_Swap 1d: now source`, `VBUS on`). Otherwise skip.
+7. Reboot with the device attached: step 1 again (the shutdown switched the boost off and restored
+   the fields and masks).
+**Abort** on any `FAIL`, `teardown incomplete`, `interrupt storm`, a warm connector, or 0xB7 & 0x0a
+!= 0 after step 5: pull the device, reboot to the daily DTB.
+
+### int15-gates
+Only after the four single packs passed: boot, all four `int15 selftest: ... PASS` lines, then
+haptic 2-3, LED 2-3, SD 2-3 and OTG 3+5 in one boot (the gates share the MAX77705 0x66 owner and the
+charger: no interaction expected; any new failure here that the single packs did not show is
+reported with the single-pack logs).
