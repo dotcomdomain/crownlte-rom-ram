@@ -52,7 +52,17 @@ if [ -n "${EFS_RO_DIR:-}" ]; then
 fi
 # Shell templates must at least parse (POSIX sh; the phone runs mksh).
 for s in templates/*.sh; do sh -n "$s"; done
-DEADLINE=${DEADLINE:-600} python3 gen_payload.py "$TR" payload
+# The deadline: exactly 600 s for every ramdisk; SLEEP_OK=1 (sleep tests,
+# deadline on CLOCK_BOOTTIME, suspended time counts) exactly 420 s (7 min).
+if [ "${SLEEP_OK:-0}" = 1 ]; then
+  DEADLINE=${DEADLINE:-420}
+  test "$DEADLINE" = 420
+else
+  DEADLINE=${DEADLINE:-600}
+  test "$DEADLINE" = 600
+fi
+echo "DEADLINE=$DEADLINE SLEEP_OK=${SLEEP_OK:-0}"
+DEADLINE=$DEADLINE python3 gen_payload.py "$TR" payload
 
 # 3a. Host test of the PID1 handshake, kernel log drain, forwarding writer and
 # log cache (romram-handshake.h, romram-cache.h), then its mutation check.
@@ -96,7 +106,7 @@ cat host-test.log | grep -v '^  log:'
 # 4. Static PID1.
 T2_CFLAGS=()
 if [ "${TEE_T2:-0}" = 1 ]; then
-  test "${DEADLINE:-600}" = 600
+  test "$DEADLINE" = 600		# TEE T2 runs on the 600 s plan (not with SLEEP_OK)
   T2_CFLAGS=(-DRR_TEE_T2)
 fi
 if [ "${ADB:-0}" = 1 ]; then T2_CFLAGS+=(-DRR_ADB); fi

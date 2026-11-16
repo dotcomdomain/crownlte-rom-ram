@@ -1078,18 +1078,22 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16)
+## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s deadline)
 
-Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). Packs
-`int14-sleep-r5` (s2idle default DTB), `int14-sleep-deep-r5` (deep default), `int14-sleep-rtc-deep-r5`
-(S-RTC + deep default; OWNER GATE S-RTC: attended T3 only).
+Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-43**
+(current) = build-42 with the deadline 420 s (7 min): build.sh makes a SLEEP_OK ramdisk exactly 420 s
+and every other ramdisk exactly 600 s. Packs (build-43, int14 r6): `int14-sleep-r6` (s2idle default
+DTB) and `int14-sleep-rtc-deep-r6` (S-RTC + deep default; OWNER GATE S-RTC: attended T3 only). There
+is no `-sleep-deep-r6`: the deep and RTC tests run in one boot of the rtc-deep pack (below). The
+build-42 packs (`int14-sleep-r5`, `-sleep-deep-r5`, `-sleep-rtc-deep-r5`, 600 s) are superseded.
 
 What changes:
 - The container keeps `/sys/power/state`, `/sys/power/wakeup_count` and `/sys/power/mem_sleep`, so
   Android's suspend service suspends the system with the DT's default mem_sleep after a Power blank.
   `/sys/power/disk` and `/sys/power/autosleep` stay masked, as do all UFS, SCSI and typec masks.
-- PID1's deadline (600 s) and the independent restart timer count on CLOCK_BOOTTIME: suspended time
-  counts. The timer child also arms a CLOCK_BOOTTIME_ALARM at the deadline (EPOLLWAKEUP).
+- PID1's deadline (420 s with build-43, `deadline_s=420` in every `alive` line; build-42: 600 s) and
+  the independent restart timer count on CLOCK_BOOTTIME: suspended time counts. The container is
+  killed at 395 s; a ROM start is refused after 360 s. The timer child also arms a CLOCK_BOOTTIME_ALARM at the deadline (EPOLLWAKEUP).
   - `-sleep-rtc-deep`: the S-RTC is a wake alarm RTC, the alarm wakes the phone at the deadline and
     it restarts into Lineage without a key, but only if the timer start line reports
     `deadline wake alarm armed (...) errno=0` and `RTC wake alarms available`. If arming failed
@@ -1137,3 +1141,22 @@ Expected kernel lines:
   line (shim bounce) is sleep-1 failure F5 and a daily blocker: report it at once.
 - `deep refused: ...` / `deep cycle: refused: ...`: a late gate refused (two in a row start the
   backoff); the system then sleeps s2idle.
+
+### One boot of `int14-sleep-rtc-deep-r6`: deep sleep, Power wake, sleep again, the alarm restart
+
+Times are PID1 time (`elapsed_ms`, CLOCK_BOOTTIME, from /init start); the restart is at 420 s.
+1. Boot, READY / PROBE / START as usual; wait for `sys.boot_completed=1` (about 90-120 s). Check the
+   timer start line: `deadline wake alarm armed (...) errno=0; RTC wake alarms available`.
+2. By ~150 s: unplug the cable, press Power (screen off). Expected: `deep request: deep allowed`,
+   `PM: suspend entry (deep)`, `suspend: kept armed, timeout 60 s`, `sleep: deep: CPU_SUSPEND ...`.
+3. Wait 3 min (longer than the 60 s watchdog: a reset ~60 s after `CPU_SUSPEND` is F5, a daily
+   blocker), then press Power: `deep cycle: slept ...`, `resume: armed, timeout 30 s`,
+   `PM: suspend exit`, the screen comes on. Now ~330-340 s.
+4. Replug for ~20 s so the capture gets the deep cycle from PID1's cache (the stream restarts at the
+   start of the cache after a newline; lines repeat), then unplug again by ~360 s.
+5. Press Power (screen off) and leave the phone alone, unplugged: it sleeps deep again. At 420 s the
+   deadline alarm (CLOCK_BOOTTIME_ALARM on the S-RTC) wakes it and PID1's timer restarts the phone
+   into Lineage without a key: the evidence is the restart itself at ~420 s (the boot animation
+   without a key press). The log of this second sleep and of the alarm wake is in PID1's cache only
+   and is lost with the restart (the cable must stay out for deep). If the phone has not restarted
+   by ~480 s, press Power: the restart follows the wake (then the alarm did not wake it: report).
