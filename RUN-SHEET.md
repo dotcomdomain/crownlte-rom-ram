@@ -1176,3 +1176,57 @@ Not PASS: any `T3 FAIL ...`, `T3 RESULT ... FAIL`, a `REFUSED (...)` blob line, 
 Unchanged from T2: the independent 600 s PID1 deadline restart, serial capture, restore image 8763860c. Nothing in
 T3 writes persistent storage from the NWd: /efs is a RO RAM copy (hidden from the clients), registries are tmpfs,
 no RPMB path exists (ufs-srpmb not ported, /dev/bsg RO-masked, no /dev/sg*, UFS SCSI write guard).
+
+## TEE R1: read-only RPMB relay, stages r1a/r1b (build-only, 2026-11-16)
+
+Kernel `crownlte-tee-r1` (int14 r6 f7647c1e7 + R1: 0ce2b435d, 7d50b66e2, ff4792fbf, de11c2d1d,
+doc 8979f2eee). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
+`Documentation/crownlte/tee-r1.md`. This branch is `tee-r1`: 04d7074 (build-41 PID1) + merge of
+tee-t3 68655ca (3a15079) + stages r1a/r1b (ce205a2). **Nothing here has run on the phone.**
+
+Build: `ADB=1 ADB_ROOT=1 ADB_PUBKEY=rom-ram/adb-host-key/adbkey.pub TEE_T2=1 TEE_T3=r1a|r1b
+DEADLINE=600 ./build.sh <fresh dir>`.
+- `EFS_RO_DIR` is refused with `TEE_T2`: T2 mounts a read-only RAM copy of the whole EFS. So
+  `SHUB_S2`/`AUDIO_A5` are not in these packs.
+- From this branch, build-41's own recipe still gives build-41 byte for byte (9c899d79,
+  checked).
+
+| stage | ramdisk | daemon -r preloads | clients (each: own mount and pid ns, uid 1000, seccomp, no EFS) | pack |
+|---|---|---|---|---|
+| r1a | build-48 6b09b8ec | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery 3161613c |
+| r1b | build-49 50f44c17 | same | keymaster `a0`, then gatekeeper `b0`: open/close only | `pack-romram-tee-r1-b` recovery 63eee4af |
+
+Both use Image 6dbe31b8, shim bbea959, restore RECOVERY 8763860c. DTBs:
+`romram-v23a-int14-tee-r1a` 2ff2c884, `-tee-r1b` df832ce3. Both are the int14 trial DTB plus
+TEE on, the session guard, the pins, `samsung,tee-swd-log` and the `ufs-srpmb` relay node.
+
+What the R1 stages add to T3 (tee-t3.sh / tee-t3-run.c):
+- **The daemon waits for the relay.**
+  - `tee-t3-run rpmb-wait 60` must see `/sys/bus/platform/devices/ufs-srpmb/state` = `ready`
+    before the pre-flight.
+  - The pre-flight and every client launch then require an enabled `samsung,ufs-srpmb-ro` DT
+    node, `ready`, and `refused=0 guard_refused=0`.
+  - Otherwise the daemon is NOT started (`T3 FAIL RPMB relay not ready`).
+  - Non-R1 stages require that no relay exists.
+- `T3 rpmb after-driver-loads ...` is printed once the three drivers are loaded.
+- At the end, `rpmb-stats end` prints `T3 rpmb end <stats>` and
+  `T3 rpmb refusals by type: wsm_counter= wsm_write= wsm_unknown= read_len= frame_key=
+  frame_counter= frame_write= frame_result= frame_config= frame_other= total=`, followed by
+  `T3 rpmb no-write evidence: ...` and `T3 PASS|FAIL rpmb stage=... reads_ok=N`.
+  - These lines also go to /dev/kmsg as `crownlte-romram: T3 rpmb ...`, so they survive in
+    pmsg and on serial.
+  - rpmb PASS requires all of: no relay or guard refusal; `out_sent` = `served` =
+    `guard_out_ok`; `in_sent` = `guard_in_ok`; `reads_failed` = 0; `reads_ok` > 0.
+- The relay lines (`T3 kmsg-rpmb`) and the SWd log lines (`T3 kmsg-swd`, `mtk|`/`xxx|`) are
+  re-printed at the end.
+- r1b runs the gatekeeper client (`client 1`, trace `tee-t3-client2.strace`) after the
+  keymaster client, against the same daemon.
+
+PASS: `T3 RESULT stage=r1a PASS` (r1b: `stage=r1b PASS`, both `T3 PASS km stage=a0` and
+`T3 PASS gk stage=b0`), and no `mcp_cmd: open session: res 32` in kmsg.
+
+Run R1-a first. Run R1-b only after R1-a passes.
+
+STOP on any of: a refusal (relay or guard), `reads_failed`, `res 32` with reads served, or a SWd
+line about RPMB magic or partition init. Then keep the logs and report frame types and
+addresses; do not run the next stage. Writes are a separate stage (owner policy b, own review).
