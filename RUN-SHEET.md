@@ -1322,10 +1322,10 @@ Judge (`S=<dir>/serial-ready.bin`):
 
 | pattern | meaning |
 |---|---|
-| `grep -a -c 'T3 RESULT stage=r1[ab] PASS' $S` | PASS candidate (the runner verdict) |
+| `grep -a '^P;T3 RESULT stage=<r1a or r1b> PASS' $S \| sort -u \| wc -l` | PASS candidate: the runner verdict from the probe record (`P;`) of the stage you ran. The same verdict is also echoed to kmsg, and a replug can replay the cache, so count only distinct `P;` lines |
 | `grep -a -E 'T3 PASS rpmb stage\|T3 rpmb refusals by type\|r1-stop kernel \(end\)' $S` | evidence: `reads_ok` 15-20, `total=0 guard=0`, `latched=0 inflight=0` |
 | `grep -a -E 'tee r1-stop: (LATCHED\|refused)\|T3 STOP\|REFUSED' $S` | STOP: keep the logs, do not run R1-b, report the `REFUSED` frame type and address lines |
-| `grep -a -E 'open session: res 32\|not serving\|RPMB relay not ready\|T3 RESULT stage=r1[ab] FAIL' $S` | FAIL: MCP 32 still (RPMB hypothesis), the relay not up, or another failure |
+| `grep -a -E 'open session: res 32\|daemon not ready\|RPMB relay not ready\|T3 RESULT stage=r1[ab] FAIL' $S` | FAIL: MCP 32 still (RPMB hypothesis), the relay not up, or another failure |
 
-PASS = the first pattern matches once, the second shows `reads_ok>=1 ... total=0 guard=0`
+PASS = the first command prints 1 (one distinct `P;` PASS line for that stage), the second shows `reads_ok>=1 ... total=0 guard=0`
 and `latched=0`, and the STOP and FAIL patterns match nothing.
