@@ -1078,11 +1078,12 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s deadline)
+## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s; build-44: evidence line)
 
-Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-43**
-(current) = build-42 with the deadline 420 s (7 min): build.sh makes a SLEEP_OK ramdisk exactly 420 s
-and every other ramdisk exactly 600 s. Packs (build-43, int14 r6): `int14-sleep-r6` (s2idle default
+Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-44**
+(current) = build-43 plus the deadline evidence line (below); build-43 = build-42 with the deadline
+420 s (7 min): build.sh makes a SLEEP_OK ramdisk exactly 420 s and every other ramdisk exactly 600 s.
+Non-SLEEP_OK builds are unchanged (their PID1 is byte-identical). Packs (build-44, int14 r6): `int14-sleep-r6` (s2idle default
 DTB) and `int14-sleep-rtc-deep-r6` (S-RTC + deep default; OWNER GATE S-RTC: attended T3 only). There
 is no `-sleep-deep-r6`: the deep and RTC tests run in one boot of the rtc-deep pack (below). The
 build-42 packs (`int14-sleep-r5`, `-sleep-deep-r5`, `-sleep-rtc-deep-r5`, 600 s) are superseded.
@@ -1108,6 +1109,17 @@ What changes:
   alarm armed (...) errno=0; RTC wake alarms available|not available: ...` (the timer start), and
   `crownlte-romram: sleep_ok=1: /sys/power/state, wakeup_count, mem_sleep left visible ...`.
   `/crownlte/payload-id` ends with `; sleep_ok 1`.
+- **Deadline evidence line (build-44).** Right before the deadline restart the timer child writes one
+  line, `crownlte-diag: sleep_ok evidence: reason=... elapsed_ms=... suspended_ms=... timer_sleeps=...
+  last_sleep_ms=... last_wake_elapsed_ms=... last_sleep_start_elapsed_ms=... suspend_success=...
+  suspend_fail=... last_failed_dev/errno/step=... pm_wakeup_irq=... irq_name=... rtc0_wakeups=...
+  last_resume_reason=... kmsg_last_suspend_entry_s=... kmsg_last_suspend_exit_s=... pmsg=...`, to
+  /dev/kmsg (and /dev/pmsg0 if present; `pmsg=-2`: the trial DT has no pmsg zone). The timer tracks
+  every suspend it sees (CLOCK_BOOTTIME minus CLOCK_MONOTONIC grows only in suspend): `last_*` is the
+  last sleep, in PID1 time. **Where to read it with the cable out:** the trial DT's ramoops console
+  zone is what the returned 4.9 Lineage exposes as `/sys/fs/pstore/pmsg-ramoops-0`, which run-trial.sh
+  saves as `first-return-pmsg.bin` (it holds the trial boot's last ~16 KB of console: every earlier
+  trial dir shows PID1's deadline lines there). `grep -a 'sleep_ok evidence' first-return-pmsg.bin`.
 
 PID1 while unplugged:
 - **Unplug only after START** (Android running). Before START an EOF after READY disables the ROM stage
@@ -1153,10 +1165,29 @@ Times are PID1 time (`elapsed_ms`, CLOCK_BOOTTIME, from /init start); the restar
    blocker), then press Power: `deep cycle: slept ...`, `resume: armed, timeout 30 s`,
    `PM: suspend exit`, the screen comes on. Now ~330-340 s.
 4. Replug for ~20 s so the capture gets the deep cycle from PID1's cache (the stream restarts at the
-   start of the cache after a newline; lines repeat), then unplug again by ~360 s.
-5. Press Power (screen off) and leave the phone alone, unplugged: it sleeps deep again. At 420 s the
-   deadline alarm (CLOCK_BOOTTIME_ALARM on the S-RTC) wakes it and PID1's timer restarts the phone
-   into Lineage without a key: the evidence is the restart itself at ~420 s (the boot animation
-   without a key press). The log of this second sleep and of the alarm wake is in PID1's cache only
-   and is lost with the restart (the cable must stay out for deep). If the phone has not restarted
-   by ~480 s, press Power: the restart follows the wake (then the alarm did not wake it: report).
+   start of the cache after a newline; lines repeat), then unplug again **by 360 s**. No replug and
+   no capture after that.
+5. Press Power (screen off) **by ~365 s** and leave the phone alone, unplugged: it must sleep deep
+   again **before 395 s** (at 395 s PID1 kills the container; a phone still awake then never sleeps
+   again). At 420 s the deadline alarm (CLOCK_BOOTTIME_ALARM on the S-RTC) should wake it and PID1's
+   timer restarts the phone into Lineage. If it has not restarted by ~480 s, press Power (the restart
+   follows the wake; the run is then inconclusive for the RTC wake).
+6. After the return to Lineage, run-trial.sh saves `first-return-pmsg.bin`; read the evidence line.
+
+**A keyless restart at ~420 s alone proves nothing**: the same restart happens with the phone awake
+(a late replug, a phone that never slept again). The RTC wake **passes** only if the evidence line
+shows all of:
+- `reason=deadline`;
+- `last_wake_elapsed_ms` between 420000 and 422000 (the timer woke within 2 s of the alarm);
+- `last_sleep_start_elapsed_ms` <= 395000 and `last_sleep_ms` >= 20000 (the second sleep began before
+  the container kill and lasted until the wake), and `timer_sleeps` >= 2;
+- the wake IRQ is the S2MPS18 PMIC interrupt (the RTC alarm's chain): `irq_name=s2mps18-irq`, or
+  `last_resume_reason` naming `s2mps18-irq`; and `rtc0_wakeups` >= 1 (the RTC cell's alarm event);
+- `suspended_ms` covers both sleeps: within 2 s of the first sleep (step 3's `deep cycle: slept ...
+  N ms`) plus `last_sleep_ms`.
+
+**Inconclusive** (report, no verdict on the RTC wake): the evidence line is missing; any criterion
+above fails; a replug or capture after 360 s; the second deep entry at or after 395 s, or not seen
+(`last_sleep_start_elapsed_ms` before step 4's replug means the last recorded sleep is the first
+one); a wake IRQ other than `s2mps18-irq` (for example the power key); `reason` other than
+`deadline`; a Power press needed after 420 s.

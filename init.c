@@ -547,6 +547,93 @@ static int timer_wake_alarm(const struct timespec *start, int *ep_out)
         *ep_out = ep;
         return 0;
 }
+
+#include "romram-sleep-evidence.h"
+
+static unsigned long long timer_ts_ms(const struct timespec *t)
+{
+        return (unsigned long long)t->tv_sec * 1000ULL + (unsigned long long)t->tv_nsec / 1000000ULL;
+}
+
+/* build-44: one tick of the suspend record (BOOTTIME - MONOTONIC grows only in suspend) */
+static void timer_sleep_tick(struct rr_sleep_track *t)
+{
+        struct timespec m, b;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &m) || clock_gettime(CLOCK_BOOTTIME, &b))
+                return;
+        if (timer_ts_ms(&b) >= timer_ts_ms(&m))
+                rr_sleep_tick(t, timer_ts_ms(&b) - timer_ts_ms(&m), deadline_sample_elapsed_ms);
+}
+
+/*
+ * build-44 (Sol R2-S2 on build-43): right before the restart, one line on why
+ * the system is awake (romram-sleep-evidence.h), to /dev/kmsg (its console
+ * copy is what the returned Lineage reads as pmsg-ramoops-0) and, if the
+ * kernel has one, /dev/pmsg0. Bounded: sysfs/proc reads and one non-blocking
+ * pass over /dev/kmsg; nothing here can stop the restart.
+ */
+static void timer_evidence(int reason, const struct rr_sleep_track *t)
+{
+        static const char * const names[] = {
+                [TIMER_EXPIRED] = "deadline", [TIMER_CLOCK_ERROR] = "clock-error",
+                [TIMER_BACKWARDS] = "clock-backwards", [TIMER_TICK_BOUND] = "tick-bound",
+                [TIMER_SLEEP_ERROR] = "sleep-error", [TIMER_INITIAL_CLOCK_ERROR] = "initial-clock-error",
+        };
+        static struct rr_sleep_evidence ev;
+        static char irqbuf[65536], rec[8192], line[1200];
+        struct timespec m, b;
+        int fd, n;
+
+        memset(&ev, 0, sizeof(ev));
+        ev.reason = reason > 0 && reason <= TIMER_INITIAL_CLOCK_ERROR ? names[reason] : "?";
+        ev.deadline_s = deadline_seconds;
+        ev.elapsed_ms = deadline_sample_elapsed_ms;
+        if (!clock_gettime(CLOCK_MONOTONIC, &m) && !clock_gettime(CLOCK_BOOTTIME, &b)) {
+                ev.mono_ms = timer_ts_ms(&m);
+                ev.boot_ms = timer_ts_ms(&b);
+        }
+        ev.track = *t;
+        snprintf(ev.kmsg_entry, sizeof(ev.kmsg_entry), "-");
+        snprintf(ev.kmsg_exit, sizeof(ev.kmsg_exit), "-");
+        rr_ev_collect_files(&ev, "", irqbuf, sizeof(irqbuf));
+        fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+                for (int i = 0; i < 65536; i++) {
+                        ssize_t r = read(fd, rec, sizeof(rec));
+
+                        if (r > 0)
+                                rr_ev_kmsg_record(&ev, rec, (size_t)r);
+                        else if (!(r < 0 && errno == EPIPE))
+                                break;
+                }
+                close(fd);
+        }
+        fd = open("/dev/pmsg0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        ev.pmsg = fd < 0 ? -errno : 0;
+        n = rr_ev_format(line, sizeof(line), &ev);
+        if (n <= 0 || (size_t)n >= sizeof(line) - 1)
+                n = (int)strlen(line);
+        if (fd >= 0) {
+                line[n] = '\n';
+                if (write(fd, line, (size_t)n + 1) < 0)
+                        ev.pmsg = -errno;
+                line[n] = 0;
+                close(fd);
+        }
+        fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) {
+                char out[1300];
+                int k = snprintf(out, sizeof(out), "<6>%s\n", line);
+
+                if (k > 0 && (size_t)k < sizeof(out)) {
+                        ssize_t w = write(fd, out, (size_t)k);
+
+                        (void)w;
+                }
+                close(fd);
+        }
+}
 #endif
 
 static void timer_child(int fd, const struct timespec *start, int clock_failed)
@@ -556,6 +643,9 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
         unsigned int ticks = 0;
         int reason = 0, error = 0, sample;
         int ep = -1, alarm_error = 0;
+#ifdef RR_SLEEP_OK
+        struct rr_sleep_track track = { 0 };
+#endif
         close(STDIN_FILENO); close(STDOUT_FILENO); close(STDERR_FILENO);
 #ifdef RR_SLEEP_OK
         alarm_error = clock_failed ? clock_failed : timer_wake_alarm(start, &ep);
@@ -570,6 +660,10 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                 }
                 sample = deadline_reached(start);
                 error = sample == 2 ? errno : 0;
+#ifdef RR_SLEEP_OK
+                if (sample != 2)
+                        timer_sleep_tick(&track);
+#endif
                 if (sample) {
                         reason = sample == 2 ? TIMER_CLOCK_ERROR :
                                  sample == 3 ? TIMER_BACKWARDS : TIMER_EXPIRED;
@@ -606,6 +700,9 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                 }
                 ticks++;
         }
+#ifdef RR_SLEEP_OK
+        timer_evidence(reason, &track);
+#endif
         timer_event(fd, TIMER_RESTART, reason, error);
         /* Default reboot only; no sync, no recovery command. */
         int result = reboot(RB_AUTOBOOT);

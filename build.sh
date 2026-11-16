@@ -26,6 +26,7 @@ exec > >(tee build.log) 2>&1
 } > romram-sha256.h
 cp "$SRC"/init.c "$SRC"/romram.h "$SRC"/romram-host-test.c "$SRC"/gen_payload.py .
 cp "$SRC"/romram-handshake.h "$SRC"/romram-cache.h "$SRC"/romram-handshake-test.c "$SRC"/romram-handshake-mutants.sh .
+cp "$SRC"/romram-sleep-evidence.h "$SRC"/romram-sleep-evidence-test.c .
 cp -r "$SRC"/templates .
 if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture.c .; fi
 
@@ -72,6 +73,11 @@ if ! ./romram-handshake-test > handshake-test.log 2>&1; then cat handshake-test.
 tail -n 2 handshake-test.log
 bash romram-handshake-mutants.sh > handshake-mutants.log 2>&1 || { cat handshake-mutants.log; exit 1; }
 tail -n 1 handshake-mutants.log
+# build-44: the SLEEP_OK deadline evidence line (romram-sleep-evidence.h)
+gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -fno-omit-frame-pointer romram-sleep-evidence-test.c -o romram-sleep-evidence-test
+if ! ./romram-sleep-evidence-test > sleep-evidence-test.log 2>&1; then cat sleep-evidence-test.log; exit 1; fi
+tail -n 1 sleep-evidence-test.log
 
 # 3b. Host test of the manifest verifier against the real images (+ negatives).
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -136,7 +142,7 @@ find rootfs -exec touch -h -d @0 {} +
 (cd rootfs; find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' | (echo .; cat) |
    cpio -o -H newc --reproducible --owner=0:0 2>/dev/null) | gzip -n -9 > diagnostic-initramfs.cpio.gz
 (cd rootfs; find . -type f | LC_ALL=C sort | xargs sha256sum) > rootfs-SHA256SUMS
-sha256sum init.c romram.h romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
+sha256sum init.c romram.h romram-sha256.h romram-handshake.h romram-cache.h romram-sleep-evidence.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
   payload/crownlte/manifest.txt $(ls payload/crownlte/efs-ro/list 2>/dev/null) > SHA256SUMS
 cat SHA256SUMS
 echo BUILD-OK
