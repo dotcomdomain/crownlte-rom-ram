@@ -1180,9 +1180,11 @@ no RPMB path exists (ufs-srpmb not ported, /dev/bsg RO-masked, no /dev/sg*, UFS 
 ## TEE R1: read-only RPMB relay, stages r1a/r1b (build-only, 2026-11-16)
 
 Kernel `crownlte-tee-r1` (int14 r6 f7647c1e7 + R1: 0ce2b435d, 7d50b66e2, ff4792fbf, de11c2d1d,
-doc 8979f2eee; Sol R1 fixes 8e4a59307 S1, 464dad793 S2, doc c06d32792). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
+doc 8979f2eee; Sol R1 fixes 8e4a59307 S1, 464dad793 S2, doc c06d32792; fix round 2 8abb7271c
+sticky STOP latch, doc 69b4e36f2). The design, policy, expected lines and PASS/STOP criteria are in the kernel's
 `Documentation/crownlte/tee-r1.md`. This branch is `tee-r1`: 04d7074 (build-41 PID1) + merge of
-tee-t3 68655ca (3a15079) + stages r1a/r1b (ce205a2) + Sol R1 S2/S3 (925deac).
+tee-t3 68655ca (3a15079) + stages r1a/r1b (ce205a2) + Sol R1 S2/S3 (925deac) + fix round 2
+R1 STOP gate (1354d4d).
 **Nothing here has run on the phone.**
 
 Build: `ADB=1 ADB_ROOT=1 ADB_PUBKEY=rom-ram/adb-host-key/adbkey.pub TEE_T2=1 TEE_T3=r1a|r1b
@@ -1194,12 +1196,16 @@ DEADLINE=600 ./build.sh <fresh dir>`.
 
 | stage | ramdisk | daemon -r preloads | clients (each: own mount and pid ns, uid 1000, seccomp, no EFS) | pack |
 |---|---|---|---|---|
-| r1a | build-50 3e54fa99 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery a43e3143 |
-| r1b | build-51 d8548636 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery eb8853f0 |
+| r1a | build-52 1ebfb092 | sec, TIMA, CryptoManager (pinned) | keymaster `a0`: open/close, no command | `pack-romram-tee-r1-a` recovery 0acd3286 |
+| r1b | build-53 e81df087 | same | keymaster `a0`, then gatekeeper `b0` (only after a clean keymaster client): open/close only | `pack-romram-tee-r1-b` recovery b233f482 |
 
-Both use Image 0f4b6f0c, shim bbea959, restore RECOVERY 8763860c. Superseded (before the Sol R1
-fixes, do not run): build-48/49, packs `pack-romram-tee-r1-a-s1` 3161613c and
-`pack-romram-tee-r1-b-s1` 63eee4af (Image 6dbe31b8). DTBs:
+Both use Image 205f5b0f, shim bbea959, restore RECOVERY 8763860c, DTBs
+`romram-v23a-int14-tee-r1a` ebc0cc22 / `-tee-r1b` fa17ac4f (with `samsung,tee-r1-stop`).
+
+Superseded, do not run (each has a SUPERSEDED.txt):
+- before fix round 2: build-50/51, `pack-romram-tee-r1-{a,b}-s2` a43e3143 / eb8853f0
+  (Image 0f4b6f0c);
+- before the Sol R1 fixes: build-48/49, `-s1` 3161613c / 63eee4af (Image 6dbe31b8). DTBs:
 `romram-v23a-int14-tee-r1a` 2ff2c884, `-tee-r1b` df832ce3. Both are the int14 trial DTB plus
 TEE on, the session guard, the pins, `samsung,tee-swd-log` and the `ufs-srpmb` relay node.
 
@@ -1231,20 +1237,43 @@ What the R1 stages add to T3 (tee-t3.sh / tee-t3-run.c):
     Retries and requeues are allowed and reported.
 - The relay lines (`T3 kmsg-rpmb`) and the SWd log lines (`T3 kmsg-swd`, `mtk|`/`xxx|`) are
   re-printed at the end.
+- **Kernel sticky STOP latch (Sol R2-S3).** Armed by `samsung,tee-r1-stop` in the R1 DTBs
+  only (boot line `tee r1-stop: armed`). It latches on:
+  - a relay refusal or read failure, or a request during suspend;
+  - a UFS guard refusal of SECURITY PROTOCOL;
+  - MCP 32;
+  - a fatal SWd RPMB/CryptoManager log line.
+
+  Once latched, the kernel refuses every new open-session, open-trustlet, LOAD_DRIVER and
+  LOAD_CHECK until reboot (`tee r1-stop: refused ...`). State:
+  `/sys/module/mcDrvModule/parameters/r1_stop`.
+- **R1 STOP gate (Sol R2-S3).** `tee-t3-run` `r1_stop_gate()` runs at the pre-flight, as
+  `rpmb-gate`, and inside every client launch after the namespace setup, immediately before
+  the client starts. It refuses on:
+  - a sticky STOP (`/dev/crownlte/t3-r1-stop`);
+  - a latched, unarmed or unreadable kernel latch;
+  - an unclean relay;
+  - a fatal or unreadable kernel log.
+
+  The first refusal writes the sticky file. The end verdict also fails on a latch or a sticky
+  STOP and prints `T3 r1-stop kernel: ...`.
 - **Stop gates (Sol R1-S3).**
   - Before each R1 client, `tee-t3.sh` runs `r1_gate`:
-    - no fatal kmsg line: `mcp_cmd: open session: res 32`, `Initialized magic number`,
-      `check magic fail`, `partition ctx loading fail`, `RPMB work is out of retry_cnt`,
-      `read data error in LDFW`, `write error in LDFW`, `diagnostic rejects SCSI opcode a2|b5`;
-    - `tee-t3-run rpmb-gate`: no refusal, guard refusal, read failure, suspend or unavailable
-      counter. The same gate also runs inside the pre-flight and inside every client launch.
+    - no fatal kmsg line: the SWd RPMB/CryptoManager patterns of the kernel latch,
+      `open session: res 32/`, `diagnostic rejects SCSI opcode a2|b5`,
+      `tee r1-stop: LATCHED|refused|trigger`;
+    - `tee-t3-run rpmb-gate`: the R1 STOP gate above.
   - r1b runs the gatekeeper client (`client 1`, trace `tee-t3-client2.strace`, same daemon) only
     if the keymaster client exited 0 with `T3 PASS km stage=a0` and the gate is clean.
     Otherwise it prints `T3 STOP: gatekeeper client NOT started ...; collecting evidence` and
     goes straight to traces, daemon stop, rpmb end and `RESULT ... FAIL`.
   - Any fatal line at the end also fails the stage (`T3 R1 fatal kmsg lines=N`).
-- Tests: build.sh runs `t3-rpmb-fixture` (119 checks: clean, retries, requeues, every failure
-  kind, parser) and `t3-rpmb-mutants.sh` (14/14).
+- Tests: build.sh runs:
+  - `t3-rpmb-fixture` (171 checks: clean, retries, requeues, every failure kind, parser, and the
+    R1 STOP gate with the late injection, stickiness and kernel latch states);
+  - `t3-rpmb-mutants.sh` (28/28);
+  - `t3-r1-gate-shtest.sh` (38 checks of the real shell gate functions);
+  - a structural check that `do_client()` runs the gate before the client starts.
 
 PASS: `T3 RESULT stage=r1a PASS` (r1b: `stage=r1b PASS`, both `T3 PASS km stage=a0` and
 `T3 PASS gk stage=b0`), and no `mcp_cmd: open session: res 32` in kmsg.
