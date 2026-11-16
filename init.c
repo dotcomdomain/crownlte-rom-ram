@@ -550,30 +550,24 @@ static int timer_wake_alarm(const struct timespec *start, int *ep_out)
 
 #include "romram-sleep-evidence.h"
 
-static unsigned long long timer_ts_us(const struct timespec *t)
-{
-        return (unsigned long long)t->tv_sec * 1000000ULL + (unsigned long long)t->tv_nsec / 1000ULL;
-}
-
 static struct rr_cycles timer_cycles;
 static char timer_irqbuf[65536];
 
 /*
  * build-45 (Sol R3 on build-44): one sample of the per-cycle counters
  * (romram-sleep-evidence.h); a window that closes gets its wake facts.
+ * build-47 (Sol R4): the clocks are read MONOTONIC, BOOTTIME, MONOTONIC and
+ * a delayed sample is rejected (rr_clock_sample()); no sample, no tick.
  */
 static void timer_cycle_tick(const struct timespec *start)
 {
         struct rr_counters c;
         struct rr_cycle *y;
-        struct timespec m, b;
-        unsigned long long gap = 0, t;
+        unsigned long long gap, boot, t;
 
-        if (clock_gettime(CLOCK_MONOTONIC, &m) || clock_gettime(CLOCK_BOOTTIME, &b))
+        if (rr_clock_sample(clock_gettime, &gap, &boot, &timer_cycles.clock_rejects))
                 return;
-        if (timer_ts_us(&b) >= timer_ts_us(&m))
-                gap = timer_ts_us(&b) - timer_ts_us(&m);
-        t = (timer_ts_us(&b) - (timer_ts_us(start) <= timer_ts_us(&b) ? timer_ts_us(start) : 0)) / 1000ULL;
+        t = (boot - (rr_ts_us(start) <= boot ? rr_ts_us(start) : 0)) / 1000ULL;
         rr_read_counters("", &c);
         y = rr_cycles_tick(&timer_cycles, &c, gap, t);
         if (y)
@@ -639,8 +633,8 @@ static void timer_evidence(int reason, const struct timespec *start)
         ev.pending = timer_cycles.pending;
         ev.elapsed_ms = deadline_sample_elapsed_ms;
         if (!clock_gettime(CLOCK_MONOTONIC, &m) && !clock_gettime(CLOCK_BOOTTIME, &b)) {
-                ev.mono_ms = timer_ts_us(&m) / 1000ULL;
-                ev.boot_ms = timer_ts_us(&b) / 1000ULL;
+                ev.mono_ms = rr_ts_us(&m) / 1000ULL;
+                ev.boot_ms = rr_ts_us(&b) / 1000ULL;
         }
         rr_ev_collect_stats(&ev, "");
         fd = open("/dev/pmsg0", O_WRONLY | O_NONBLOCK | O_CLOEXEC);

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * crownlte ROM-RAM PID1, SLEEP_OK only: the deadline restart's evidence
- * (build-44; per-cycle from build-45, Sol R3 on build-44).
+ * (build-44; per-cycle from build-45, Sol R3 on build-44; bracketed clock
+ * samples and the RTC event_count from build-47, Sol R4 on build-45).
  *
  * The independent timer child samples, at each of its 100 ms ticks, the
  * kernel's own per-cycle counters: /sys/power/suspend_stats/{success,fail}
@@ -9,14 +10,22 @@
  * counters (/sys/devices/platform/exynos9810-sleep/status: e9s_end() counts
  * every cycle, s2idle or deep, as exactly one of slept/s2idle/early/
  * aborted/refused; deep_requests/demoted count the arbiter), the RTC cell's
- * wakeup_count (one per RTC alarm event) and CLOCK_BOOTTIME minus
- * CLOCK_MONOTONIC (grows only while timekeeping is suspended: deep sleep AND
- * s2idle, whose tick_freeze() suspends it too). A window between two ticks
+ * wakeup source event_count (every event it reports; the S2MPS18 alarm
+ * handler reports each alarm) and CLOCK_BOOTTIME minus CLOCK_MONOTONIC
+ * (grows only while timekeeping is suspended: deep sleep AND s2idle, whose
+ * tick_freeze() suspends it too), read between two MONOTONIC reads so that
+ * a delayed read is rejected (rr_clock_sample()). A window between two ticks
  * that holds exactly one pm_suspend() and exactly one platform outcome is
  * one complete cycle: its suspended time is the exact gap growth, its start
  * is at most (tick after) - (suspended time). Anything else (two cycles in
  * one window, a gap without a counted cycle, counters out of step) is
- * recorded as ambiguous. The kernel log gives a cross-check of the last
+ * recorded as ambiguous; a gap growth that a later sample disproves (the
+ * gap back down: a suspended gap never shrinks) is dropped and counted as
+ * a transient. The RTC cell's power/wakeup_count is reported too, but it
+ * counts only while events_check_enabled is set (from a write of
+ * /sys/power/wakeup_count, as Android's suspend service does before each
+ * suspend, until the end of that suspend or the first wakeup event
+ * pm_wakeup_pending() sees), so the verdict does not use it. The kernel log gives a cross-check of the last
  * cycle: "PM: suspend entry (<mode>)" (printed after the arbiter, so a
  * demoted request reads s2idle), "Resume caused by IRQ <n>, <name>" and
  * "PM: suspend exit"; an exit without its entry, an entry without its exit
@@ -30,15 +39,20 @@
  */
 #ifndef ROMRAM_SLEEP_EVIDENCE_H
 #define ROMRAM_SLEEP_EVIDENCE_H
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* a gap growth below this is clock-read jitter, not a suspend (us) */
 #define RR_GAP_MIN_US		2000ULL
+/* a clock sample counts only if its two MONOTONIC reads are this close (us) */
+#define RR_CLOCK_BRACKET_US	500ULL
+#define RR_CLOCK_TRIES		8
 #define RR_RING			4
 #define RR_RTC_IRQ_NAME		"s2mps18-irq"
 /* a line's buffer: with "<6>" and "\n" it stays under /dev/kmsg's 1024-byte record limit */
@@ -49,7 +63,8 @@ struct rr_counters {
 	int ok;				/* every source read */
 	unsigned long long success, fail;
 	unsigned long long deep_req, demoted, s2idle, slept, early, aborted, refused;
-	unsigned long long rtc;
+	unsigned long long rtc_ev;	/* the RTC cell's wakeup source event_count */
+	unsigned long long rtc_wc;	/* its power/wakeup_count (only while events_check_enabled) */
 };
 
 /* The platform status' first line: "deep_requests %u demoted %u s2idle %u slept %u early %u aborted %u refused %u ..." */
@@ -98,6 +113,34 @@ static int rr_read_ull(const char *root, const char *path, unsigned long long *v
 	return end == buf ? -EINVAL : 0;
 }
 
+/*
+ * The RTC cell's wakeup source event_count, from its one wakeup class device
+ * (<rtc0's parent>/wakeup/wakeupN/event_count): wakeup_source_report_event()
+ * increments it for every event, whatever events_check_enabled is. The
+ * S2MPS18 alarm handler reports each alarm twice (pm_wakeup_event() and
+ * rtc_update_irq()'s pm_stay_awake()); nothing else reports on this source.
+ */
+static int rr_read_rtc_events(const char *root, unsigned long long *v)
+{
+	static const char dir[] = "/sys/class/rtc/rtc0/device/wakeup";
+	char p[256], q[sizeof(dir) + 300];
+	struct dirent *e;
+	int found = 0;
+	DIR *d;
+
+	snprintf(p, sizeof(p), "%s%s", root, dir);
+	d = opendir(p);
+	if (!d)
+		return -ENOENT;
+	while ((e = readdir(d)))
+		if (!strncmp(e->d_name, "wakeup", 6) && strlen(e->d_name) < 32 && !found++)
+			snprintf(q, sizeof(q), "%s/%s/event_count", dir, e->d_name);
+	closedir(d);
+	if (found != 1)
+		return -ENOENT;		/* none, or not one source: no RTC events */
+	return rr_read_ull(root, q, v);
+}
+
 static void rr_read_counters(const char *root, struct rr_counters *c)
 {
 	char st[512];
@@ -107,8 +150,11 @@ static void rr_read_counters(const char *root, struct rr_counters *c)
 		!rr_read_ull(root, "/sys/power/suspend_stats/fail", &c->fail) &&
 		!rr_read_text(root, "/sys/devices/platform/exynos9810-sleep/status", st, sizeof(st)) &&
 		!rr_parse_status(st, c);
-	if (rr_read_ull(root, "/sys/class/rtc/rtc0/device/power/wakeup_count", &c->rtc))
-		c->rtc = 0;	/* no wake alarm RTC: d_rtc stays 0 */
+	/* no wake alarm RTC (no wakeup source): both stay 0 */
+	if (rr_read_rtc_events(root, &c->rtc_ev))
+		c->rtc_ev = 0;
+	if (rr_read_ull(root, "/sys/class/rtc/rtc0/device/power/wakeup_count", &c->rtc_wc))
+		c->rtc_wc = 0;
 }
 
 /* ------------------------------------------------------- the cycles ---- */
@@ -120,7 +166,7 @@ struct rr_cycle {
 	unsigned long long t_prev, t_next;	/* PID1 time (ms) of the ticks around it */
 	unsigned long long gap_us;		/* timekeeping suspended in the window */
 	unsigned long long d_success, d_fail, d_deep_req, d_demoted;
-	unsigned long long d_s2idle, d_slept, d_early, d_aborted, d_refused, d_rtc;
+	unsigned long long d_s2idle, d_slept, d_early, d_aborted, d_refused, d_rtc_ev, d_rtc_wc;
 	char wake_irq[16], wake_irq_name[48], resume_reason[96];
 };
 
@@ -132,12 +178,56 @@ struct rr_cycles {
 	unsigned long long pend_gap_us, pend_outs;
 	unsigned int n;				/* windows closed */
 	unsigned long long sum_gap_us;		/* over the closed windows */
+	unsigned int clock_rejects;		/* clock reads rejected (rr_clock_sample) */
+	unsigned int transients;		/* gap growths disproven by a later sample */
 	struct rr_cycle ring[RR_RING];		/* ring[(n - 1) % RR_RING] = the newest */
 };
 
 static const struct rr_cycle *rr_newest(const struct rr_cycles *s)
 {
 	return s->n ? &s->ring[(s->n - 1) % RR_RING] : NULL;
+}
+
+static unsigned long long rr_ts_us(const struct timespec *t)
+{
+	return (unsigned long long)t->tv_sec * 1000000ULL + (unsigned long long)t->tv_nsec / 1000ULL;
+}
+
+typedef int (*rr_clock_fn)(clockid_t, struct timespec *);
+
+/*
+ * One clock sample for rr_cycles_tick(): MONOTONIC, BOOTTIME, MONOTONIC.
+ * BOOTTIME - MONOTONIC is the suspended time only if both are read at the
+ * same instant; a delay between the reads (preemption, an interrupt) adds to
+ * it. The sample counts only if the two MONOTONIC reads are at most
+ * RR_CLOCK_BRACKET_US apart; the gap is then BOOTTIME - the second read,
+ * at most RR_CLOCK_BRACKET_US below the true one (< RR_GAP_MIN_US).
+ * MONOTONIC stands still in suspend, so a suspend between the reads keeps
+ * them close, and the gap is that of an instant before or after it.
+ * Up to RR_CLOCK_TRIES tries; each rejected one counts in *rejects. Returns
+ * 0 with the gap and BOOTTIME (us), or -1: no sample this tick.
+ */
+static int rr_clock_sample(rr_clock_fn get, unsigned long long *gap_us, unsigned long long *boot_us,
+			   unsigned int *rejects)
+{
+	for (int i = 0; i < RR_CLOCK_TRIES; i++) {
+		struct timespec m1, b, m2;
+		unsigned long long um1, ub, um2;
+
+		if (get(CLOCK_MONOTONIC, &m1) || get(CLOCK_BOOTTIME, &b) || get(CLOCK_MONOTONIC, &m2))
+			return -1;
+		um1 = rr_ts_us(&m1);
+		ub = rr_ts_us(&b);
+		um2 = rr_ts_us(&m2);
+		if (um2 < um1 || um2 - um1 > RR_CLOCK_BRACKET_US || ub < um2) {
+			(*rejects)++;
+			continue;
+		}
+		*gap_us = ub - um2;
+		*boot_us = ub;
+		return 0;
+	}
+	return -1;
 }
 
 static void rr_classify(struct rr_cycle *y)
@@ -164,8 +254,8 @@ static void rr_classify(struct rr_cycle *y)
 }
 
 /*
- * One sample. @c: the counters now (c->ok false: unreadable, the window is
- * then ambiguous when it closes), @gap_us: CLOCK_BOOTTIME - CLOCK_MONOTONIC,
+ * One sample. @c: the counters now (c->ok false: unreadable, the open window
+ * is kept), @gap_us: CLOCK_BOOTTIME - CLOCK_MONOTONIC (rr_clock_sample()),
  * @t: PID1 time (ms). Returns the cycle closed by this sample, or NULL.
  */
 static struct rr_cycle *rr_cycles_tick(struct rr_cycles *s, const struct rr_counters *c,
@@ -200,10 +290,20 @@ static struct rr_cycle *rr_cycles_tick(struct rr_cycles *s, const struct rr_coun
 						s->base.aborted + s->base.refused);
 			}
 			s->pending = 1;
-		} else if (!s->pending) {
+		} else {
+			/*
+			 * Awake, no growth. A pending growth with the gap back
+			 * down was no suspend (a suspended gap never shrinks):
+			 * a delayed clock read. Drop it, count it.
+			 */
+			if (s->pending) {
+				s->pending = 0;
+				s->transients++;
+			}
 			s->base_gap_us = gap_us;
 			s->base_t = t;
-			s->base.rtc = c->rtc;
+			s->base.rtc_ev = c->rtc_ev;
+			s->base.rtc_wc = c->rtc_wc;
 		}
 		return NULL;
 	}
@@ -221,7 +321,8 @@ static struct rr_cycle *rr_cycles_tick(struct rr_cycles *s, const struct rr_coun
 	y->d_early = c->early - s->base.early;
 	y->d_aborted = c->aborted - s->base.aborted;
 	y->d_refused = c->refused - s->base.refused;
-	y->d_rtc = c->rtc >= s->base.rtc ? c->rtc - s->base.rtc : 0;
+	y->d_rtc_ev = c->rtc_ev >= s->base.rtc_ev ? c->rtc_ev - s->base.rtc_ev : 0;
+	y->d_rtc_wc = c->rtc_wc >= s->base.rtc_wc ? c->rtc_wc - s->base.rtc_wc : 0;
 	snprintf(y->wake_irq, sizeof(y->wake_irq), "-");
 	snprintf(y->wake_irq_name, sizeof(y->wake_irq_name), "-");
 	snprintf(y->resume_reason, sizeof(y->resume_reason), "-");
@@ -387,6 +488,7 @@ struct rr_sleep_evidence {
 	unsigned long long elapsed_ms, boot_ms, mono_ms;
 	int pending;			/* a suspend still open when the evidence was taken */
 	char success[16], fail[16], failed_dev[48], failed_errno[16], failed_step[24];
+	char rtc_name[32];		/* /sys/class/rtc/rtc0/name */
 	struct rr_kmsg kmsg;
 	int pmsg;
 };
@@ -418,7 +520,7 @@ static const char *rr_ev_verdict(const struct rr_sleep_evidence *ev, const struc
 		return "INCONCLUSIVE:entered-after-the-container-kill";
 	if (y->gap_us < 20000000ULL)
 		return "INCONCLUSIVE:shorter-than-20s";
-	if (!y->d_rtc)
+	if (!y->d_rtc_ev)	/* event_count, not wakeup_count (events_check_enabled only) */
 		return "INCONCLUSIVE:no-rtc-alarm-event";
 	if (strcmp(y->wake_irq_name, RR_RTC_IRQ_NAME) && !strstr(y->resume_reason, RR_RTC_IRQ_NAME))
 		return "INCONCLUSIVE:wake-irq-not-s2mps18";
@@ -441,10 +543,10 @@ static int rr_ev_format_cycle(char *out, size_t n, const struct rr_cycle *y)
 
 	return snprintf(out, n,
 		"%s/%s t_prev=%llu t_next=%llu suspended_ms=%llu start_max_ms=%llu calls=%llu+%llu "
-		"deep_req=%llu demoted=%llu slept=%llu s2idle=%llu early=%llu aborted=%llu refused=%llu rtc=%llu",
+		"deep_req=%llu demoted=%llu slept=%llu s2idle=%llu early=%llu aborted=%llu refused=%llu rtc_events=%llu rtc_wakeup_count=%llu",
 		y->kind == RR_SINGLE ? "single" : "ambiguous", y->mode, y->t_prev, y->t_next, ms,
 		y->t_next >= ms ? y->t_next - ms : 0, y->d_success, y->d_fail, y->d_deep_req,
-		y->d_demoted, y->d_slept, y->d_s2idle, y->d_early, y->d_aborted, y->d_refused, y->d_rtc);
+		y->d_demoted, y->d_slept, y->d_s2idle, y->d_early, y->d_aborted, y->d_refused, y->d_rtc_ev, y->d_rtc_wc);
 }
 
 /* Line 1: the verdict, the newest cycle with its wake, the kernel log cross-check. */
@@ -475,10 +577,11 @@ static int rr_ev_format2(char *out, size_t n, const struct rr_sleep_evidence *ev
 	int len = snprintf(out, n,
 		"crownlte-diag: sleep_ok evidence 2: boottime_ms=%llu monotonic_ms=%llu suspended_ms=%llu "
 		"cycles_suspended_ms=%llu pending=%d suspend_success=%s suspend_fail=%s last_failed_dev=%s "
-		"last_failed_errno=%s last_failed_step=%s pmsg=%d older=",
+		"last_failed_errno=%s last_failed_step=%s pmsg=%d rtc0=%s clock_rejects=%u transients=%u older=",
 		ev->boot_ms, ev->mono_ms, ev->boot_ms >= ev->mono_ms ? ev->boot_ms - ev->mono_ms : 0,
 		s->sum_gap_us / 1000ULL, ev->pending || s->pending, ev->success, ev->fail,
-		ev->failed_dev, ev->failed_errno, ev->failed_step, ev->pmsg);
+		ev->failed_dev, ev->failed_errno, ev->failed_step, ev->pmsg, ev->rtc_name,
+		s->clock_rejects, s->transients);
 
 	for (unsigned int i = 2; i <= RR_RING && i <= s->n && len > 0 && (size_t)len < n; i++) {
 		const struct rr_cycle *y = &s->ring[(s->n - i) % RR_RING];
@@ -502,5 +605,6 @@ static void rr_ev_collect_stats(struct rr_sleep_evidence *ev, const char *root)
 		   sizeof(ev->failed_errno));
 	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_step", ev->failed_step,
 		   sizeof(ev->failed_step));
+	rr_ev_read(root, "/sys/class/rtc/rtc0/name", ev->rtc_name, sizeof(ev->rtc_name));
 }
 #endif

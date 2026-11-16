@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Host test of romram-sleep-evidence.h (build-45, SLEEP_OK): per-cycle
+ * Host test of romram-sleep-evidence.h (build-45/47, SLEEP_OK): per-cycle
  * windows from the kernel's counters, the kernel log cross-check and the
  * RTC-wake verdict. Cases (Sol R3 on build-44): one deep cycle woken by the
  * RTC at the deadline (PASS); two sleeps merged into one sampling window; a
@@ -9,6 +9,11 @@
  * container kill; a power-key wake; no RTC event; a cycle still open at the
  * deadline; unreadable counters; a refused suspend. Plus the file reads, the
  * /proc/interrupts lookup and the line lengths (/dev/kmsg: 1024 bytes).
+ * build-47 (Sol R4 on build-45): every tick goes through rr_clock_sample()
+ * on fake clocks; a delayed clock read (Sol's case: 3 ms between MONOTONIC
+ * and BOOTTIME, then a valid deep sleep ending at 420 s) and its variants;
+ * a transient gap fed past the sampler is dropped once disproven; the RTC
+ * verdict uses event_count, with power/wakeup_count counting or not.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -37,7 +42,51 @@ struct sim {
 	struct rr_kmsg k;
 	unsigned long long kts_us;
 	unsigned int seq;
+	int evcheck;	/* events_check_enabled during the cycles (Android wrote wakeup_count) */
 };
+
+/*
+ * Fake clocks for rr_clock_sample(), read from the sim: BOOTTIME = FK_BOOT0 +
+ * PID1 time + the delays so far, MONOTONIC = BOOTTIME - the suspended time.
+ * fk_push() queues a delay before each of the next reads (0: none).
+ */
+#define FK_BOOT0 1000000ULL
+static struct sim *fk_sim;
+static unsigned long long fk_skew_us, fk_delay[64];
+static unsigned int fk_n, fk_head;
+static int fk_fail;
+
+static void fk_push(unsigned long long d)
+{
+	if (fk_n >= sizeof(fk_delay) / sizeof(fk_delay[0]))
+		abort();
+	fk_delay[fk_n++] = d;
+}
+
+static void fk_reset(void)
+{
+	fk_skew_us = 0;
+	fk_n = fk_head = 0;
+	fk_fail = 0;
+}
+
+static int fake_get(clockid_t id, struct timespec *ts)
+{
+	unsigned long long boot, v;
+
+	if (fk_fail)
+		return -1;
+	if (fk_head < fk_n) {
+		fk_skew_us += fk_delay[fk_head++];
+		if (fk_head == fk_n)
+			fk_n = fk_head = 0;
+	}
+	boot = FK_BOOT0 + fk_sim->t * 1000ULL + fk_skew_us;
+	v = id == CLOCK_BOOTTIME ? boot : boot - fk_sim->gap_us;
+	ts->tv_sec = (time_t)(v / 1000000ULL);
+	ts->tv_nsec = (long)(v % 1000000ULL) * 1000L;
+	return 0;
+}
 
 static void sim_init(struct sim *m)
 {
@@ -45,7 +94,9 @@ static void sim_init(struct sim *m)
 	m->c.ok = 1;
 	m->gap_us = 5000;
 	m->t = 1000;
+	m->evcheck = 1;
 	rr_kmsg_init(&m->k);
+	fk_reset();
 }
 
 static void klog(struct sim *m, const char *msg)
@@ -57,13 +108,17 @@ static void klog(struct sim *m, const char *msg)
 	rr_kmsg_record(&m->k, rec, (size_t)n);
 }
 
-/* the timer child's tick */
+/* the timer child's tick (timer_cycle_tick(): the clock sample, then the counters) */
 static struct rr_cycle *tick(struct sim *m, unsigned long long dt_ms)
 {
+	unsigned long long gap, boot;
 	struct rr_cycle *y;
 
 	m->t += dt_ms;
-	y = rr_cycles_tick(&m->s, &m->c, m->gap_us, m->t);
+	fk_sim = m;
+	if (rr_clock_sample(fake_get, &gap, &boot, &m->s.clock_rejects))
+		return NULL;
+	y = rr_cycles_tick(&m->s, &m->c, gap, (boot - FK_BOOT0) / 1000ULL);
 	if (y) {
 		snprintf(y->wake_irq, sizeof(y->wake_irq), "%s", "-");
 		snprintf(y->wake_irq_name, sizeof(y->wake_irq_name), "-");
@@ -101,7 +156,9 @@ static void cycle(struct sim *m, enum mode md, unsigned long long sleep_ms, int 
 	if (rtc) {
 		char l[96];
 
-		m->c.rtc++;
+		m->c.rtc_ev += 2;		/* pm_wakeup_event() + rtc_update_irq() */
+		if (m->evcheck)
+			m->c.rtc_wc += 2;
 		snprintf(l, sizeof(l), "Resume caused by IRQ 123, %s", wake_irq_name);
 		klog(m, l);
 	} else if (md != REFUSED) {
@@ -153,18 +210,44 @@ static const char *verdict(struct sim *m, const char *reason)
  * The one-boot RTC run: boot, a 180 s deep sleep woken by Power, awake,
  * the second deep sleep from @entry_ms (PID1 time) until the alarm at 420 s.
  */
-static void rtc_run(struct sim *m, unsigned long long entry_ms, enum mode second, int rtc,
-		    const char *irq_name)
+static void rtc_run_at(struct sim *m, unsigned long long entry_ms, enum mode second, int rtc,
+		       const char *irq_name, unsigned long long at_ms, const unsigned long long *pat,
+		       unsigned int npat)
 {
 	sim_init(m);
 	awake(m, 149000);				/* t = 150 s */
 	cycle(m, DEEP, 180000, 0, "gpio-keys:_KEY_POWER", 1, 1, 1);
 	tick(m, 30);					/* closes cycle 1 */
 	set_wake(m, "KEY_POWER");
+	if (npat) {
+		awake(m, at_ms - m->t);
+		for (unsigned int i = 0; i < npat; i++)
+			fk_push(pat[i]);
+	}
 	awake(m, entry_ms - m->t);			/* to the second entry */
 	cycle(m, second, 420000 - entry_ms, rtc, irq_name, 1, 1, 1);
 	tick(m, 30);					/* t ~ 420.05 s: closes cycle 2 */
 	set_wake(m, irq_name);
+}
+
+static void rtc_run(struct sim *m, unsigned long long entry_ms, enum mode second, int rtc,
+		    const char *irq_name)
+{
+	rtc_run_at(m, entry_ms, second, rtc, irq_name, 0, NULL, 0);
+}
+
+/* scripted clock values for rr_clock_sample() alone */
+static unsigned long long seq_v[32];
+static unsigned int seq_i;
+
+static int seq_get(clockid_t id, struct timespec *ts)
+{
+	unsigned long long v = seq_v[seq_i++ % 32];
+
+	(void)id;
+	ts->tv_sec = (time_t)(v / 1000000ULL);
+	ts->tv_nsec = (long)(v % 1000000ULL) * 1000L;
+	return 0;
 }
 
 int main(void)
@@ -179,7 +262,9 @@ int main(void)
 	rtc_run(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME);
 	y = newest(&m.s);
 	CHECK(m.s.n == 2 && y->kind == RR_SINGLE && !strcmp(y->mode, "deep-slept"));
-	CHECK(y->gap_us == 55000000ULL && y->d_rtc == 1 && y->d_slept == 1 && y->d_success == 1);
+	CHECK(y->gap_us == 55000000ULL && y->d_rtc_ev == 2 && y->d_rtc_wc == 2 && y->d_slept == 1 &&
+	      y->d_success == 1);
+	CHECK(m.s.clock_rejects == 0 && m.s.transients == 0);
 	CHECK(y->t_next - y->gap_us / 1000 <= 365100);
 	CHECK(!strcmp(verdict(&m, "deadline"), "PASS"));
 	printf("pass case: %s\n", verdict(&m, "deadline"));
@@ -275,7 +360,7 @@ int main(void)
 	m.c.deep_req++;
 	m.gap_us += 30000000ULL;
 	m.c.slept++;
-	m.c.rtc++;
+	m.c.rtc_ev += 2;
 	tick(&m, 20);					/* pending with its outcome */
 	m.gap_us += 9000000ULL;
 	tick(&m, 20);
@@ -289,7 +374,7 @@ int main(void)
 	tick(&m, 20);					/* pending, no outcome counted */
 	m.c.deep_req++;
 	m.c.slept++;
-	m.c.rtc++;
+	m.c.rtc_ev += 2;
 	m.c.success++;
 	tick(&m, 20);
 	y = newest(&m.s);
@@ -395,11 +480,199 @@ int main(void)
 	/* an RTC event while awake is not the next cycle's */
 	sim_init(&m);
 	awake(&m, 1000);
-	m.c.rtc++;
+	m.c.rtc_ev++;
+	m.c.rtc_wc++;
 	awake(&m, 1000);
 	cycle(&m, DEEP, 30000, 0, "gpio-keys:_KEY_POWER", 1, 1, 0);
 	tick(&m, 100);
-	CHECK(newest(&m.s)->d_rtc == 0);
+	CHECK(newest(&m.s)->d_rtc_ev == 0 && newest(&m.s)->d_rtc_wc == 0);
+
+	/*
+	 * The RTC's power/wakeup_count counts only while events_check_enabled:
+	 * without a wakeup_count write it stays, and the verdict does not need
+	 * it; event_count is what it needs.
+	 */
+	sim_init(&m);
+	rtc_run(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME);
+	{
+		struct sim m2;
+
+		sim_init(&m2);
+		m2.evcheck = 0;
+		awake(&m2, 149000);
+		cycle(&m2, DEEP, 180000, 0, "gpio-keys:_KEY_POWER", 1, 1, 1);
+		tick(&m2, 30);
+		set_wake(&m2, "KEY_POWER");
+		awake(&m2, 365000 - m2.t);
+		cycle(&m2, DEEP, 55000, 1, RR_RTC_IRQ_NAME, 1, 1, 1);
+		tick(&m2, 30);
+		set_wake(&m2, RR_RTC_IRQ_NAME);
+		y = newest(&m2.s);
+		CHECK(y->d_rtc_ev == 2 && y->d_rtc_wc == 0);
+		CHECK(!strcmp(verdict(&m2, "deadline"), "PASS"));
+		/* wakeup_count without event_count (cannot happen): not enough */
+		y->d_rtc_ev = 0;
+		y->d_rtc_wc = 2;
+		CHECK(!strcmp(verdict(&m2, "deadline"), "INCONCLUSIVE:no-rtc-alarm-event"));
+	}
+
+	/*
+	 * Sol R4 on build-45: a delayed clock read must not poison the next
+	 * cycle. Through rr_clock_sample(), as the timer child reads them.
+	 */
+	{
+		static const unsigned long long sol[] = { 0, 3000 };		/* MONOTONIC, 3 ms, BOOTTIME */
+		static const unsigned long long after_b[] = { 0, 0, 3000 };	/* BOOTTIME, 3 ms, MONOTONIC */
+		static const unsigned long long at_bound[] = { 0, 500 };
+		static const unsigned long long over_bound[] = { 0, 501 };
+		static const unsigned long long before[] = { 3000 };		/* before the first read */
+		unsigned long long all[3 * RR_CLOCK_TRIES];
+
+		/* Sol's exact case: 3 ms before the BOOTTIME read, then a valid deep sleep ending at 420 s */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, sol, 2);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS"));
+		CHECK(m.s.clock_rejects == 1 && m.s.transients == 0 && !m.s.pending);
+		y = newest(&m.s);
+		CHECK(y->kind == RR_SINGLE && y->gap_us == 55000000ULL);
+		/* the same during the replug (~340 s), and on the last tick before the entry */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 340000, sol, 2);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 1);
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364900, sol, 2);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 1);
+		/* the delay between BOOTTIME and the second MONOTONIC */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, after_b, 3);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 1);
+		/* at the bound: taken (error 0.5 ms < RR_GAP_MIN_US); just over: rejected */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, at_bound, 2);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 0 && !m.s.transients);
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, over_bound, 2);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 1);
+		/* a delay before the first read is no error */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, before, 1);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == 0);
+		/* every try delayed: no sample that tick */
+		for (unsigned int i = 0; i < 3 * RR_CLOCK_TRIES; i++)
+			all[i] = i % 3 == 1 ? 3000 : 0;
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, all, 3 * RR_CLOCK_TRIES);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS") && m.s.clock_rejects == RR_CLOCK_TRIES);
+		/* the same at the deadline tick: that window closes one tick later */
+		rtc_run_at(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME, 364000, sol, 2);
+		{
+			unsigned int n0 = m.s.n;
+
+			sim_init(&m);
+			awake(&m, 364000);
+			m.c.deep_req++;
+			m.gap_us += 56000000ULL;
+			m.t += 56000;
+			m.c.rtc_ev += 2;
+			m.c.rtc_wc += 2;
+			m.c.slept++;
+			m.c.success++;
+			for (unsigned int i = 0; i < 3 * RR_CLOCK_TRIES; i++)
+				fk_push(all[i]);
+			CHECK(tick(&m, 20) == NULL);			/* skipped */
+			y = tick(&m, 20);
+			CHECK(y && y->kind == RR_SINGLE && y->gap_us == 56000000ULL && n0 == 2);
+		}
+		/* a clock read error: no sample, nothing counted */
+		sim_init(&m);
+		awake(&m, 1000);
+		fk_fail = 1;
+		CHECK(tick(&m, 100) == NULL && m.s.clock_rejects == 0);
+		fk_fail = 0;
+	}
+
+	/* rr_clock_sample() alone: a suspend between the reads, MONOTONIC backwards */
+	{
+		unsigned long long gap = 0, boot = 0;
+		unsigned int rej = 0;
+
+		/* suspended between MONOTONIC and BOOTTIME: MONOTONIC stood still, the gap is the new one */
+		seq_i = 0;
+		seq_v[0] = 100000000ULL;
+		seq_v[1] = 100000000ULL + 5000ULL + 60000000ULL + 2;
+		seq_v[2] = 100000003ULL;
+		CHECK(!rr_clock_sample(seq_get, &gap, &boot, &rej) && rej == 0);
+		CHECK(gap == 60004999ULL && boot == 160005002ULL);
+		/* suspended between BOOTTIME and the second MONOTONIC: the gap before it */
+		seq_i = 0;
+		seq_v[0] = 100000000ULL;
+		seq_v[1] = 100005001ULL;
+		seq_v[2] = 100000002ULL;
+		CHECK(!rr_clock_sample(seq_get, &gap, &boot, &rej) && rej == 0 && gap == 4999ULL);
+		/* MONOTONIC backwards, then a good try */
+		seq_i = 0;
+		seq_v[0] = 100000000ULL;
+		seq_v[1] = 100005000ULL;
+		seq_v[2] = 99999000ULL;
+		seq_v[3] = 100000010ULL;
+		seq_v[4] = 100005011ULL;
+		seq_v[5] = 100000011ULL;
+		CHECK(!rr_clock_sample(seq_get, &gap, &boot, &rej) && rej == 1 && gap == 5000ULL);
+		/* BOOTTIME below MONOTONIC (impossible): rejected */
+		seq_i = 0;
+		for (int i = 0; i < 3 * RR_CLOCK_TRIES; i++)
+			seq_v[i] = i % 3 == 1 ? 90000000ULL : 100000000ULL;
+		rej = 0;
+		CHECK(rr_clock_sample(seq_get, &gap, &boot, &rej) == -1 && rej == RR_CLOCK_TRIES);
+	}
+
+	/*
+	 * Defence in depth: a transient gap fed to rr_cycles_tick() past the
+	 * sampler (the build-45 one-way read) is dropped once a later sample
+	 * disproves it, and the next genuine deep RTC sleep still passes.
+	 */
+	{
+		unsigned long long g;
+
+		sim_init(&m);
+		awake(&m, 149000);
+		cycle(&m, DEEP, 180000, 0, "gpio-keys:_KEY_POWER", 1, 1, 1);
+		tick(&m, 30);
+		set_wake(&m, "KEY_POWER");
+		awake(&m, 364000 - m.t);
+		m.t += 100;
+		g = m.gap_us + 3000;
+		CHECK(rr_cycles_tick(&m.s, &m.c, g, m.t) == NULL && m.s.pending);
+		tick(&m, 100);
+		CHECK(!m.s.pending && m.s.transients == 1);
+		awake(&m, 365000 - m.t);
+		cycle(&m, DEEP, 420000 - m.t, 1, RR_RTC_IRQ_NAME, 1, 1, 1);
+		tick(&m, 30);
+		set_wake(&m, RR_RTC_IRQ_NAME);
+		CHECK(!strcmp(verdict(&m, "deadline"), "PASS"));
+		/* a transient over several samples, then disproven */
+		sim_init(&m);
+		awake(&m, 10000);
+		for (int i = 0; i < 3; i++) {
+			m.t += 100;
+			rr_cycles_tick(&m.s, &m.c, m.gap_us + 3000 + (unsigned long long)i * 1000, m.t);
+		}
+		CHECK(m.s.pending);
+		tick(&m, 100);
+		CHECK(!m.s.pending && m.s.transients == 1);
+		cycle(&m, DEEP, 30000, 1, RR_RTC_IRQ_NAME, 1, 1, 1);
+		tick(&m, 30);
+		CHECK(newest(&m.s)->kind == RR_SINGLE && newest(&m.s)->gap_us == 30000000ULL);
+		/* repeated transients: each dropped and counted */
+		for (int i = 0; i < 5; i++) {
+			m.t += 100;
+			rr_cycles_tick(&m.s, &m.c, m.gap_us + 2500, m.t);
+			tick(&m, 100);
+		}
+		CHECK(m.s.transients == 6 && !m.s.pending);
+		/*
+		 * A transient on the last sample before the sleep cannot be
+		 * disproven before the cycle closes: ambiguous (conservative;
+		 * rr_clock_sample()'s error, < RR_GAP_MIN_US, never makes one).
+		 */
+		m.t += 100;
+		rr_cycles_tick(&m.s, &m.c, m.gap_us + 3000, m.t);
+		cycle(&m, DEEP, 30000, 1, RR_RTC_IRQ_NAME, 1, 1, 0);
+		tick(&m, 30);
+		CHECK(newest(&m.s)->kind == RR_AMBIGUOUS && !strcmp(newest(&m.s)->mode, "unexplained"));
+	}
 
 	/* a resume line outside a cycle does not count for the last one */
 	{
@@ -443,6 +716,8 @@ int main(void)
 			{ "/sys/devices/platform/exynos9810-sleep/status",
 			  "deep_requests 5 demoted 2 s2idle 3 slept 2 early 0 aborted 0 refused 1 slept_ms 1\n" },
 			{ "/sys/class/rtc/rtc0/device/power/wakeup_count", "4\n" },
+			{ "/sys/class/rtc/rtc0/device/wakeup/wakeup7/event_count", "9\n" },
+			{ "/sys/class/rtc/rtc0/name", "s2mps18-rtc\n" },
 			{ "/sys/power/pm_wakeup_irq", "123\n" },
 			{ "/sys/kernel/wakeup_reasons/last_resume_reason", "123 s2mps18-irq\n" },
 			{ "/proc/interrupts", " 123:  3  0  gpa0-gpio-bank 1 Level  s2mps18-irq\n" },
@@ -468,7 +743,16 @@ int main(void)
 		struct rr_counters c;
 
 		rr_read_counters(root, &c);
-		CHECK(c.ok && c.success == 7 && c.fail == 1 && c.slept == 2 && c.refused == 1 && c.rtc == 4);
+		CHECK(c.ok && c.success == 7 && c.fail == 1 && c.slept == 2 && c.refused == 1 &&
+		      c.rtc_ev == 9 && c.rtc_wc == 4);
+		/* two wakeup sources under the RTC: not one, no events */
+		snprintf(p, sizeof(p), "%s/sys/class/rtc/rtc0/device/wakeup/wakeup8", root);
+		CHECK(!mkdir(p, 0755));
+		rr_read_counters(root, &c);
+		CHECK(c.ok && c.rtc_ev == 0 && c.rtc_wc == 4);
+		CHECK(!rmdir(p));
+		rr_read_counters(root, &c);
+		CHECK(c.rtc_ev == 9);
 		struct rr_cycle cy;
 
 		memset(&cy, 0, sizeof(cy));
@@ -478,6 +762,7 @@ int main(void)
 		memset(&ev, 0, sizeof(ev));
 		rr_ev_collect_stats(&ev, root);
 		CHECK(!strcmp(ev.success, "7") && ev.failed_dev[0] == '?');	/* absent file: ?2 */
+		CHECK(!strcmp(ev.rtc_name, "s2mps18-rtc"));
 		snprintf(p, sizeof(p), "%s/sys/devices/platform/exynos9810-sleep/status", root);
 		unlink(p);
 		rr_read_counters(root, &c);
@@ -534,6 +819,7 @@ int main(void)
 	memset(ev.failed_dev, 'd', sizeof(ev.failed_dev) - 1);
 	memset(ev.failed_errno, '9', sizeof(ev.failed_errno) - 1);
 	memset(ev.failed_step, 's', sizeof(ev.failed_step) - 1);
+	memset(ev.rtc_name, 'n', sizeof(ev.rtc_name) - 1);
 	{
 		static struct rr_cycles s;
 		static char cyc[2048];
@@ -542,6 +828,7 @@ int main(void)
 		s.n = ~0U;
 		s.sum_gap_us = ~0ULL;
 		s.pending = 1;
+		s.clock_rejects = s.transients = ~0U;
 		for (int i = 0; i < RR_RING; i++) {
 			struct rr_cycle *c = &s.ring[i];
 
@@ -549,7 +836,7 @@ int main(void)
 			c->mode = "inconsistent";
 			c->t_prev = c->t_next = c->gap_us = c->d_success = c->d_fail = ~0ULL;
 			c->d_deep_req = c->d_demoted = c->d_s2idle = c->d_slept = ~0ULL;
-			c->d_early = c->d_aborted = c->d_refused = c->d_rtc = ~0ULL;
+			c->d_early = c->d_aborted = c->d_refused = c->d_rtc_ev = c->d_rtc_wc = ~0ULL;
 			memset(c->wake_irq, '9', sizeof(c->wake_irq) - 1);
 			memset(c->wake_irq_name, 'n', sizeof(c->wake_irq_name) - 1);
 			memset(c->resume_reason, 'r', sizeof(c->resume_reason) - 1);
