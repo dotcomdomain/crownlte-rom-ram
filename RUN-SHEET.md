@@ -1420,3 +1420,30 @@ The `int15-*` packs are now the fix-round-2 packs; the round-1 ones Sol R2 revie
   the LED now goes off instead of staying lit. Two haptic error lines can appear, only on I2C
   trouble: `haptic: register re-init after resume failed, retried before the next run` and
   `haptic: register init not confirmed, MOTOR_EN refused` (report them; the motor stays off).
+
+### int15 fix round 3 (Sol R3): additions to the checks above
+
+The `int15-*` packs are now the fix-round-3 packs; the round-2 ones Sol R3 reviewed are kept as
+`int15-*-s3` (and the older `-s2`, `-s1`; SUPERSEDED.txt: do not run). Every step above stays; these
+lines are added.
+
+- **Any boot, daily DTB included (gates closed):** two new possible lines, at most once each, log
+  only (no write follows): `G-OTG closed: VBUS boost found on (CNFG_00 xx, OTG|BOOST xx): left
+  unchanged: gate closed` (battery monitor) and `G-SD closed: SD rails found powered at boot
+  (L31CTRL(0x68)=0x.. vmmc ..., L2CTRL1(0x4a)=0x.. vqmmc ...): left unchanged: gate closed`. Record
+  them and report; nothing else changes on the daily.
+- **int15-otg step 1** (Sol R3-S9): with G-OTG open, if dmesg shows `system sleep refused: VBUS boost
+  on (not yet ruled out, CNFG_00 unreadable; ...)` or the G-OTG part keeps logging charger read
+  errors, the charger is not readable: the boost is treated as on (no suspend, no session). Report
+  it and do not continue the G-OTG steps for this boot. **Abort:** `CNFG_00 unreadable, a boost left
+  on could not be ruled out: ownership given up` at reboot or remove: unplug everything, power off
+  fully, report.
+- **int15-sd steps 3, 4 and 6** (Sol R3-S10; deliberate deviation from 4.9, which switched vmmc off
+  first): each power-off logs `sd rail update reg=0x4a val=0000 mask=0xc0 ...` (vqmmc off) **before**
+  `sd rail update reg=0x68 val=0000 mask=0xc0 0xe8 -> 0x28` (vmmc off); the reverse order is a FAIL.
+  Lines that must not appear in a normal run (report them with `rail_regs`): `vmmc: off refused:
+  vqmmc not confirmed off`, `vqmmc: on refused: vmmc not confirmed on`, `vqmmc still on: vmmc left
+  on, next power off retries`. **Pass criterion in every int15-sd step:** `rail_regs` never shows
+  `vmmc off` together with `vqmmc on`.
+- **int15-sd step 1b:** unchanged; if vqmmc cannot be switched off, `vmmc: off refused ...` and
+  `vmmc: couldn't disable: -ECANCELED` follow and vmmc stays on (expected and safe).
