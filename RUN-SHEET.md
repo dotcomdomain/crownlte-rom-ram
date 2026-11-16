@@ -1490,3 +1490,24 @@ The `int15-*` packs are now the fix-round-4 packs; the round-3 ones Sol R4 revie
     once a minute: `failures` grows and `next_retry_ms` stays at or below 60000; the phone stays
     awake (no suspend) by design. If `VBUS boost state resolved after ...` does not appear within
     5 minutes: unplug everything, reboot to the daily DTB, report the lines and the file content.
+
+### int15 fix round 5 (Sol R5): additions to the checks above
+
+The `int15-*` packs are now the fix-round-5 packs; the round-4 ones Sol R5 reviewed are kept as
+`int15-*-s5` (and `-s4`; SUPERSEDED.txt: do not run). Every step above stays; these lines are added
+for int15-sd (Sol R5-S14/S15: an incomplete SD power-off is latched and retried until the card has
+really been power cycled).
+
+- **Lines that must not appear in a normal run** (steps 2-6): `SD power off incomplete: rails kept
+  on, card I/O and power up refused until a confirmed power off`, `SD power off retry N failed, next
+  in M ms`, `system suspend refused: SD power off pending (retrying)`, `suspending with SD rails on:
+  power off still refused`, `card clock stop not confirmed: rails off in the safe order anyway
+  (losing power)`.
+- **If `SD power off incomplete` appears:** record `rail_regs` (both rails on is expected) and the
+  following lines; expect `SD power off completed (retry N): card power cycled, rescanning` once the
+  cause clears, then a new card detection (`mmc0: new ...`) and the vold remount. While it is
+  pending, card I/O errors are expected and the phone may refuse to suspend for up to 30 s (after
+  that the rails are switched off in the safe order and the suspend proceeds). Report all of it; a
+  latched power-off is a G-SD promotion blocker until understood.
+- **Shutdown during the run:** a `shutdown: pending SD power off ...` line appears only if a power-off
+  was pending; `completed` is expected.
