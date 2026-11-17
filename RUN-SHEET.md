@@ -1535,3 +1535,112 @@ refused: SD power off pending ...`, `suspending with SD rails on ...`, `shutdown
 - **Pass criterion unchanged:** `rail_regs` never shows `vmmc off` together with `vqmmc on`.
 - **G-SD promotion criterion 6** reads: no `refused`, `not confirmed`, `powering off anyway` or I/O
   error line outside the step-4 eject, and no kernel warning or oops.
+
+## int16: chg-49 merged, G-POWEROFF (4.9 power-off) open for testing (2026-11-16)
+
+Kernel `crownlte-integration-16` `f0f2e7700` (Documentation/crownlte/integration-16.md), Image
+`45e00ef4`, ramdisk **build-41** (600 s, `romram-adb-audio-pid1` 04d7074) in every pack. The daily
+DTB stays int14 r6's. Do not ship the int14 r6 kernel as the daily: it has int15 Sol R7 S19 (CHG set
+at unbind/shutdown during an input UV/OV) and no power-off ("power off" halts and the watchdog
+reboots about 30 s later). integration-16.md section 0 has the details.
+
+| Pack (PC: `trial-romram-20261104\<name>`) | Gates open (besides G-CHG-RESTART) | Use |
+|---|---|---|
+| `int16-poweroff` | G-POWEROFF | first: tests P1-P3 below |
+| `int16-chg` | G-CHG-CURRENT 5 V parity + G-CHG-CV | chg-49's attended run (`charger-49.md` section 6) on the merged kernel |
+| `int16-gates` | int15's four (with self-tests) + G-CHG-CURRENT/CV + G-POWEROFF | last, only after int16-poweroff, int16-chg and the int15 single packs passed |
+
+### G-POWEROFF: read this before a run
+
+- **A G-POWEROFF trial ends with the phone off or in LPM (off-mode) charging, not in Lineage.**
+  - `run-trial.sh` restores RECOVERY only after Lineage answers on adb within `RETURN_SECS`
+    (default 420 s, counted after the capture). Otherwise it logs `PHONE DID NOT RETURN (hang?)`
+    and exits 2, and the trial RECOVERY stays flashed.
+  - So run it with `RETURN_SECS=1200` and bring the phone back (below) inside that window, with
+    the cable in.
+  - If the window passes, boot the phone and restore by hand, as at the end of `run-trial.sh`:
+    `bright-recovery.img` to RECOVERY, then check the sha256 is `8763860c...`.
+  - **The restore step needs the phone booted into Lineage again.**
+- **Trigger: use sysrq, not the power menu.**
+  - In the trial, Lineage runs in PID1's container. Android's "Power off" and `reboot -p` only end
+    the container, and PID1 then restarts at its deadline into a normal boot. That is not a
+    G-POWEROFF result.
+  - Trigger the kernel power-off directly: `echo o > /proc/sysrq-trigger` (commands below). If the
+    shell refuses (permission or SELinux), stop and report.
+- **Getting back:**
+  - **Phone off:** press Power. REBOOT_MODE is still the trial's 4, so sboot boots RECOVERY, the
+    shim sees a cold start and bounces, and Lineage boots normally. The trial kernel does not run.
+  - **LPM charging screen:** long-press Power, and the charger boots Lineage. LPM runs from BOOT,
+    i.e. Lineage's 4.9 kernel, not the trial.
+  - **Neither off nor LPM** (dark, no LPM screen, serial silent): the CL0 watchdog resets into a
+    normal boot within about 30 s. Nothing after 2 min: Power+VolDown for 7 s.
+- **Expected kernel lines:**
+  - at boot (`adb shell 'su -c "dmesg | grep G-POWEROFF"'`):
+    `G-POWEROFF armed: 4.9 power-off (a charger: reset into LPM; none: PS_HOLD)`.
+  - at the power-off: `G-POWEROFF: charger: valid input (confirmed after 500 ms)` or
+    `... no valid input`, then either `G-POWEROFF: charger connected: reset into LPM (INFORM2 0)`
+    or `G-POWEROFF: PS_HOLD low (try 1)`.
+  - These lines reach the serial capture only while the cable is in.
+  - Any of these is a FAIL; report it with `kmsg-serial.txt`:
+    - `G-POWEROFF: ... failed`, or `not permitted`;
+    - `PS_HOLD low (try 2)` or later;
+    - `power key is not released` when you did not hold it;
+    - `charger status unreadable`.
+
+### P1: power off without a cable: fully off, Power boots
+1. Run the trial with the cable in as usual (`RETURN_SECS=1200`). Wait for adb, then check the
+   `G-POWEROFF armed` line.
+2. Arm a delayed power-off and unplug within 30 s:
+   `adb shell 'su -c "nohup sh -c \"sleep 30; echo o > /proc/sysrq-trigger\" >/dev/null 2>&1 &"'`
+3. **PASS:**
+   - the screen goes dark within about 40 s and the phone is off: no LED, no vibration, no logo;
+   - it **stays off for 2 min**. If it boots by itself, that is the watchdog after a halt: FAIL.
+4. Press Power, about 1 s. The phone boots: Samsung logo, then a short RECOVERY start and the shim
+   bounce, then Lineage. PASS.
+5. Plug the cable in. `run-trial.sh` restores RECOVERY.
+6. In Lineage, keep `reset-reason.txt` (saved by run-trial.sh) and also save
+   `adb shell 'su -c "tr \" \" \"\\n\" < /proc/cmdline | grep -E \"pwronsrc|pwroffsrc|rst_stat\""'`.
+   For comparison, take the same after a normal Lineage power-off and a Power-key boot.
+
+### P2: power off with the cable in: LPM charging, still charging after 2 min
+1. Run the trial on the PC USB port (charging and serial). Wait for adb and the armed line.
+2. `adb shell 'su -c "echo o > /proc/sysrq-trigger"'`. adb drops.
+3. **PASS:**
+   - the serial capture ends with `charger: valid input (confirmed after 500 ms)` and
+     `reset into LPM (INFORM2 0)`;
+   - the phone resets into the LPM charging screen (lpm.jpg, then the battery animation), not
+     into Lineage and not into the trial.
+4. **Still charging after more than 2 min** (past the MAX77705 charger watchdog, 80 s):
+   - wait 3 min, then press Power once: the battery animation shows charging;
+   - after 10 min the percentage has risen;
+   - with a USB meter: current flows at 3 min.
+5. Optional 4.9 reference for P3: still in LPM, unplug. The charger UI powers off (4.9 PS_HOLD,
+   REBOOT_MODE now 0). Plug back in: LPM charging should start. Note what happens.
+6. Long-press Power: Lineage boots. `run-trial.sh` restores RECOVERY.
+
+### P3: a cable plugged into an off phone
+- **After P1's 6.12 power-off (trial):** PARAM REBOOT_MODE is still 4. A cable plugged into the off
+  phone powers it on into RECOVERY, the shim bounces, and **Lineage boots normally: no LPM**.
+  - This is the trial deployment (the trial kernel lives in RECOVERY; sboot's recovery flag
+    cancels LPM), not the 6.12 power-off. Expected result: Lineage boots.
+  - Run it as P1 with step 4 replaced by plugging the cable in. If LPM appears instead, note it.
+- **The 4.9-parity result** (cable into an off phone, LPM charging) needs REBOOT_MODE 0 at the
+  power-off. That holds for P2's optional step 5, and for a 6.12 power-off once 6.12 is in BOOT.
+- Record both results.
+
+### int16-chg
+chg-49's attended run (`charger-49.md` section 6, the chg49-5v pack's checks) unchanged, on the
+merged kernel.
+
+New in the merged kernel: an unbind or shutdown leaves CHG cleared unless the last poll
+authorized charging (S19).
+
+### int16-gates
+Run only after the single packs passed. In one boot:
+1. int15-gates' checks (four `int15 selftest: ... PASS` lines; haptic 2-3, LED 2-3, SD 2-3,
+   OTG 3+5);
+2. the int16-chg checks;
+3. P2 last, since it ends the trial.
+
+The gates share the MAX77705 and the charger, so a new failure that the single packs did not show
+is reported with the single-pack logs.
