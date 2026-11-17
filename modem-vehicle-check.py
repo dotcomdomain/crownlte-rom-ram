@@ -32,6 +32,11 @@ gen_payload.py next to it, and of built MODEM ramdisk directories.
     record in the last 4 KiB of the RECOVERY partition and the EFS copy's
     nv_data.bin read-only, compares size and sha256 of the whole file, logs
     no hash or size, and a failure ends the stage before RADIO exists;
+ V12 (R3 S10) modem-m1-run.sh's RECOVERY handling: run-trial.sh and its
+    restore image checked, RECOVERY normal before, armed from run-trial.sh
+    on, the only phone write is dd of the verified bright image to RECOVERY
+    on 4.9, verified independently, traps on EXIT/INT/TERM clean up and
+    verify, run-trial.sh's status propagated;
  V11 (R2 S6) modem-m1-run.sh: M1_GO gate, pack checksum, zero image tail,
     4.9 only, two equal size/sha256 samples (the only values leaving the
     phone; never printed), run-trial.sh unchanged, patched copy deleted.
@@ -192,16 +197,43 @@ for want, msg in (('[ "${M1_GO:-}" = 1 ] || {', "M1_GO gate"),
                   ("sha256sum -c --quiet SHA256SUMS", "pack checksum"),
                   ("[ \"$(tail -c 4096 \"$D/recovery.img\" | tr -d '\\000' | wc -c)\" = 0 ]", "zero tail"),
                   ('[ "$R1" = "$R2" ] ||', "two equal samples"),
-                  ("case \"$K\" in 4.9.*) ;;", "4.9 only"),
-                  ('"$RT" "$RUN" "$SECS" "$CAP"', "run-trial.sh unchanged"),
-                  ('rm -f "$RUN/recovery.img"\nlog "run-trial.sh rc=', "patched image deleted"),
-                  ('cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$RUN/recovery.img"', "only the tail patched")):
+                  ('case "$($A shell uname -r 2>/dev/null | tr -d \'\\r\')" in 4.9.*) return 0 ;; *) return 1 ;; esac',
+                   "4.9 only"),
+                  ('"$RT" "$RUN" "$SECS" "$CAP" &\nCHILD=$!\nwait "$CHILD"', "run-trial.sh unchanged, waited for"),
+                  ('cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$PATCHED"', "only the tail patched")):
     check(want in wrc, "V11 modem-m1-run.sh: %s" % msg)
 su = re.findall(r"su -c '([^']*)'", wrc)
-check(len(su) == 1 and not re.search(r"\b(cat|cp|dd|od|xxd|base64|head|tail|adb pull)\b", su[0]) and
-      "sha256sum" in su[0] and "stat -c %s" in su[0], "V11 the phone command reads more than size and hash")
+nvsu = [s for s in su if "nv_data" in s or "efs" in s]
+check(len(nvsu) == 1 and not re.search(r"\b(cat|cp|dd|od|xxd|base64|head|tail|adb pull)\b", nvsu[0]) and
+      "sha256sum" in nvsu[0] and "stat -c %s" in nvsu[0], "V11 the phone command reads more than NV size and hash")
 check(not re.search(r"(log|echo|printf)[^\n]*\$\{?(NVSHA|R1|R2)\b", wrc), "V11 the NV hash is printed")
 check("pull" not in wrc, "V11 something is pulled off the phone")
+
+# V12 the wrapper's RECOVERY handling (R3 S10)
+RESTORE = "8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e"
+check("\nRESTORE=%s\n" % RESTORE in wrc and 'grep -q "^RESTORE=$RESTORE\\$" "$RT" ||' in wrc and
+      'grep -q "RECOVERY STILL ARMED" "$RT" ||' in wrc, "V12 run-trial.sh and its restore image not checked")
+dds = [s for s in su if re.search(r"\bdd\b", s)]
+check(dds == ["dd if=$BRIGHT of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync 2>&1 | tail -1; sync"] and
+      "\nBRIGHT=/data/local/tmp/bright-recovery.img\n" in wrc, "V12 the wrapper writes anything but the normal RECOVERY")
+vr = re.search(r"\nverify_recovery\(\) \{\n(.*?)\n\}\n", wrc, re.S)
+check(vr is not None and vr.group(1).find("if ! on_49; then") >= 0 and
+      vr.group(1).find("if ! on_49; then") < vr.group(1).find("dd if=$BRIGHT") and
+      0 <= vr.group(1).find('if [ "$bh" != "$RESTORE" ]; then') < vr.group(1).find("dd if=$BRIGHT") and
+      'rh=$(recovery_sha)' in vr.group(1) and 'if [ "$rh" = "$RESTORE" ]; then' in vr.group(1) and
+      vr.group(1).count("ARMED=0") == 1, "V12 RECOVERY not independently verified on 4.9 before/after a restore")
+ox = re.search(r"\non_exit\(\) \{\n(.*?)\n\}\n", wrc, re.S)
+check(ox is not None and 'kill -TERM "$CHILD"' in ox.group(1) and '[ -n "$PATCHED" ] && rm -f "$PATCHED"' in ox.group(1) and
+      re.search(r'if \[ "\$ARMED" = 1 \]; then\n\t\tverify_recovery \|\| \{ \[ "\$rc" = 0 \] && rc=3; \}', ox.group(1))
+      is not None and "RECOVERY MAY STILL BE ARMED" in ox.group(1), "V12 the exit path does not clean up and verify")
+check("\ntrap on_exit EXIT\n" in wrc and "exit 130' INT" in wrc and "exit 143' TERM" in wrc,
+      "V12 the traps are missing")
+check(wrc.find("\nARMED=1\n") >= 0 and wrc.find("\nARMED=1\n") < wrc.find('"$RT" "$RUN"'),
+      "V12 RECOVERY is not marked armed before run-trial.sh")
+check(re.search(r'\nexit "\$rc"\t# on_exit', wrc) is not None, "V12 run-trial.sh's status is not propagated")
+check(wrc.find('[ "$(recovery_sha)" = "$RESTORE" ] ||') >= 0 and
+      wrc.find('[ "$(recovery_sha)" = "$RESTORE" ] ||') < wrc.find("\nARMED=1\n"),
+      "V12 RECOVERY not checked normal before the trial")
 
 # V9 gen_payload.py
 for want, msg in (("/dev/crownlte/modem-check.sh boot {MODEM}", "boot stage arg"),

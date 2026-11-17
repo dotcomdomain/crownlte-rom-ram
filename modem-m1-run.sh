@@ -1,27 +1,43 @@
 #!/bin/bash
 # crownlte modem M1 trial (kernel Documentation/crownlte/modem-1.md 10.1,
-# Sol R2 S6): the NV reference, then the usual run-trial.sh.
+# Sol R2 S6, R3 S10): the NV reference, the usual run-trial.sh, then an
+# independent check that RECOVERY is the normal image again.
 #
 # usage (PC, Git Bash; the phone runs 4.9 Lineage with root adb):
 #   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds] [capture-script]
 #   modem-m1-run.sh --make-record <nv-sha256> <nv-size> <out-file>   (tests)
 #
 # 1. Refuses unless M1_GO=1 (owner D1: M0 passed with the NV guard, Sol
-#    approved the M1 code) and the pack matches its SHA256SUMS.
+#    approved the M1 code), the pack matches its SHA256SUMS and run-trial.sh
+#    restores the same RECOVERY image this script checks for.
 # 2. On the running 4.9 phone: size and sha256 of nv_data.bin, twice, 10 s
 #    apart; they must agree. Only these two values leave the phone (owner
 #    D7); they are not printed.
 # 3. Writes the CROWNLTE-NVREF-1 record (romram-nvref.h) into the last 4 KiB
 #    of a private copy of recovery.img (zero padding in every pack; checked)
-#    in a new run directory, and runs run-trial.sh on that directory: it
-#    flashes, checks the readback, captures, returns to 4.9 and restores
-#    RECOVERY in full (which erases the record). The copy is then deleted.
-# PID1 exposes RADIO only if the EFS RAM copy's nv_data.bin has exactly this
-# size and sha256; otherwise M1 ends before any CP power-on.
+#    in a new run directory and runs run-trial.sh on it: flash, readback,
+#    capture, return to 4.9, restore RECOVERY in full (erasing the record).
+# 4. RECOVERY counts as ARMED (it may hold the M1 image with a reference a
+#    later recovery boot could reuse) from the moment run-trial.sh starts
+#    until this script itself has read RECOVERY's sha256 on the 4.9 phone
+#    and found the normal image (RESTORE). If it is not, and the phone is
+#    on 4.9, the script restores it (dd of the phone's bright-recovery.img,
+#    after checking that file's sha256) and verifies again, up to 3 times.
+# 5. Every exit path, including Ctrl-C and SIGTERM (forwarded to
+#    run-trial.sh, whose own EXIT trap restores too), deletes the patched
+#    copy and runs step 4 if RECOVERY may be armed. The exit status is
+#    run-trial.sh's when it failed (any non-zero status: the M1 run failed),
+#    3 when RECOVERY could not be verified, 130/143 on INT/TERM, else 0.
+#    The last line is always "RESULT: ..." with the RECOVERY state.
+# CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL and CROWNLTE_M1_SAMPLE_SECS exist
+# for the host test (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
-A=/c/Users/Patrick/tools/platform-tools/adb.exe
-RT=/c/Users/Patrick/tools/run-trial.sh
+A=${CROWNLTE_M1_ADB:-/c/Users/Patrick/tools/platform-tools/adb.exe}
+RT=${CROWNLTE_M1_RUN_TRIAL:-/c/Users/Patrick/tools/run-trial.sh}
+SAMPLE=${CROWNLTE_M1_SAMPLE_SECS:-10}
+RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
+BRIGHT=/data/local/tmp/bright-recovery.img
 log() { echo "[$(date +%H:%M:%S)] modem-m1-run: $*"; }
 
 make_record() { # sha size out
@@ -43,6 +59,65 @@ if [ "${1:-}" = --make-record ]; then
 	exit $?
 fi
 
+# ---- RECOVERY state -------------------------------------------------------
+ARMED=0		# 1: RECOVERY may hold the M1 image and its NV reference
+PATCHED=	# the patched image copy on the PC (holds the reference)
+CHILD=		# run-trial.sh while it runs
+on_49() { # the phone answers adb and runs the 4.9 kernel
+	$A get-state 2>/dev/null | grep -q device || return 1
+	case "$($A shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
+}
+recovery_sha() { $A shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'" 2>/dev/null | tr -d '\r' | cut -c1-64; }
+# 0: RECOVERY verified to be the normal image (restoring it if needed)
+verify_recovery() {
+	local try rh bh
+	if ! on_49; then
+		log "RECOVERY STILL ARMED: the phone is not reachable on 4.9 Lineage, cannot verify (restore by hand: RUN-SHEET)"
+		return 3
+	fi
+	for try in 0 1 2 3; do
+		rh=$(recovery_sha)
+		if [ "$rh" = "$RESTORE" ]; then
+			$A shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
+			ARMED=0
+			log "RECOVERY verified: the normal image (${RESTORE:0:8}); not armed"
+			return 0
+		fi
+		[ "$try" = 3 ] && break
+		bh=$($A shell "su -c 'sha256sum $BRIGHT'" 2>/dev/null | tr -d '\r' | cut -c1-64)
+		if [ "$bh" != "$RESTORE" ]; then
+			log "RECOVERY STILL ARMED: $BRIGHT on the phone is not the normal image; not restoring from here"
+			return 3
+		fi
+		log "RECOVERY is not the normal image: restoring (attempt $((try + 1)) of 3)"
+		$A shell "su -c 'dd if=$BRIGHT of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync 2>&1 | tail -1; sync'" >/dev/null 2>&1
+	done
+	log "RECOVERY STILL ARMED: restore failed 3 times (restore by hand: RUN-SHEET)"
+	return 3
+}
+on_exit() {
+	local rc=$?
+	trap - EXIT INT TERM
+	if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+		kill -TERM "$CHILD" 2>/dev/null
+		wait "$CHILD" 2>/dev/null
+	fi
+	[ -n "$PATCHED" ] && rm -f "$PATCHED"
+	if [ "$ARMED" = 1 ]; then
+		verify_recovery || { [ "$rc" = 0 ] && rc=3; }
+	fi
+	if [ "$ARMED" = 1 ]; then
+		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (M1 image + NV reference); restore it by hand (RUN-SHEET)"
+	else
+		log "RESULT: rc=$rc; RECOVERY not armed"
+	fi
+	exit "$rc"
+}
+trap on_exit EXIT
+trap 'log "interrupted (INT)"; exit 130' INT
+trap 'log "terminated (TERM)"; exit 143' TERM
+
+# ---- preconditions --------------------------------------------------------
 D=${1:?usage: M1_GO=1 modem-m1-run.sh <modem-m1 dir> [secs] [capture-script]}
 SECS=${2:-600}
 CAP=${3:-/c/Users/Patrick/tools/ready-capture-auto.ps1}
@@ -52,31 +127,44 @@ SZ=$(stat -c %s "$D/recovery.img")
 [ $((SZ % 4096)) = 0 ] || { log "image size not 4 KiB aligned"; exit 1; }
 [ "$(tail -c 4096 "$D/recovery.img" | tr -d '\000' | wc -c)" = 0 ] || { log "image tail is not zero padding"; exit 1; }
 [ -f "$CAP" ] || { log "capture script $CAP missing"; exit 1; }
+grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8}: refusing"; exit 1; }
+grep -q "RECOVERY STILL ARMED" "$RT" || { log "$RT has no verified restore (EXIT trap): refusing"; exit 1; }
 
-$A get-state 2>/dev/null | grep -q device || { log "no adb device"; exit 1; }
-K=$($A shell uname -r | tr -d '\r')
-case "$K" in 4.9.*) ;; *) log "phone is not on 4.9 (uname $K)"; exit 1 ;; esac
+on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
+[ "$(recovery_sha)" = "$RESTORE" ] || { log "RECOVERY is not the normal image before the trial: refusing"; exit 1; }
 nvref() { # prints "<size> <sha256>" of the 4.9 nv_data.bin, or nothing
 	$A shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'" | tr -d '\r'
 }
-R1=$(nvref); sleep 10; R2=$(nvref)
+R1=$(nvref)
+sleep "$SAMPLE" &	# waited for, so INT/TERM act at once
+wait $!
+R2=$(nvref)
 [[ $R1 =~ ^[1-9][0-9]{0,11}\ [0-9a-f]{64}$ ]] || { log "could not read the 4.9 NV reference"; exit 1; }
-[ "$R1" = "$R2" ] || { log "nv_data.bin changed within 10 s on 4.9: retry (airplane mode first)"; exit 1; }
+[ "$R1" = "$R2" ] || { log "nv_data.bin changed within ${SAMPLE} s on 4.9: retry (airplane mode first)"; exit 1; }
 NVSIZE=${R1%% *}; NVSHA=${R1##* }
 log "4.9 NV reference taken (size $NVSIZE bytes; sha256 kept out of logs)"
 
-RUN="$D/run-$(date +%Y%m%d-%H%M%S)"
+# ---- the armed image -------------------------------------------------------
+RUN="$D/run-$(date +%Y%m%d-%H%M%S)-$$"
 mkdir "$RUN" || exit 1
+PATCHED="$RUN/recovery.img"
 make_record "$NVSHA" "$NVSIZE" "$RUN/nvref.rec" || { log "record failed"; exit 1; }
-cp "$D/recovery.img" "$RUN/recovery.img"
-dd if="$RUN/nvref.rec" of="$RUN/recovery.img" bs=4096 seek=$((SZ / 4096 - 1)) conv=notrunc status=none
+cp "$D/recovery.img" "$PATCHED"
+dd if="$RUN/nvref.rec" of="$PATCHED" bs=4096 seek=$((SZ / 4096 - 1)) conv=notrunc status=none
 rm -f "$RUN/nvref.rec"
-[ "$(stat -c %s "$RUN/recovery.img")" = "$SZ" ] &&
-	cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$RUN/recovery.img" ||
-	{ log "patched image check failed"; rm -f "$RUN/recovery.img"; exit 1; }
-log "running run-trial.sh on $RUN (image = pack + NV reference record)"
-"$RT" "$RUN" "$SECS" "$CAP"
+[ "$(stat -c %s "$PATCHED")" = "$SZ" ] && cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$PATCHED" ||
+	{ log "patched image check failed"; exit 1; }
+
+log "running run-trial.sh on $RUN (image = pack + NV reference record); RECOVERY armed until verified"
+ARMED=1
+"$RT" "$RUN" "$SECS" "$CAP" &
+CHILD=$!
+wait "$CHILD"
 rc=$?
-rm -f "$RUN/recovery.img"
-log "run-trial.sh rc=$rc; patched image deleted; results in $RUN"
-exit $rc
+CHILD=
+rm -f "$PATCHED"
+PATCHED=
+if [ "$rc" != 0 ]; then
+	log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified"
+fi
+exit "$rc"	# on_exit verifies RECOVERY (ARMED=1) and prints the RESULT line

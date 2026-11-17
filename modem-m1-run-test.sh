@@ -1,0 +1,239 @@
+#!/bin/bash
+# Host test of modem-m1-run.sh (Sol R3 S10) against a mocked phone: a fake
+# adb that keeps the phone's state in files, and fake run-trial.sh scripts
+# with selectable behaviours. No phone, no adb, no real image.
+# usage: modem-m1-run-test.sh <romram-src> <empty workdir>
+# Prints "modem-m1-run-test: PASS <n> checks".
+set -u
+SRC=$(cd "$1" && pwd)
+mkdir -p "$2"
+W=$(cd "$2" && pwd)
+WR=$SRC/modem-m1-run.sh
+RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
+NVSHA=1111111111111111111111111111111111111111111111111111111111111111
+checks=0; fails=0; n=0
+check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); echo "FAIL [$T] $2"; fi; }
+
+# ---- the fake phone ---------------------------------------------------------
+cat > "$W/adb" <<'EOF'
+#!/bin/bash
+# fake adb: state in $PHONE (online, kernel, recovery, bright, nv, nv2, dd_works)
+P=$PHONE
+echo "adb $*" >> "$P/calls.log"
+case "$1" in
+get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo "error: no devices" >&2; exit 1 ;;
+shell)
+	[ -e "$P/online" ] || exit 1
+	[ "$2" = uname ] && { cat "$P/kernel"; exit 0; }
+	case "$2" in
+	*nv_data.bin*)
+		k=$(cat "$P/nvreads" 2>/dev/null || echo 0); echo $((k + 1)) > "$P/nvreads"
+		if [ "$k" -ge 1 ] && [ -e "$P/nv2" ]; then cat "$P/nv2"; else cat "$P/nv"; fi ;;
+	*"sha256sum /dev/block/by-name/RECOVERY"*) echo "$(cat "$P/recovery")  /dev/block/by-name/RECOVERY" ;;
+	*"sha256sum /data/local/tmp/bright-recovery.img"*) echo "$(cat "$P/bright")  /data/local/tmp/bright-recovery.img" ;;
+	*"dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY"*)
+		echo dd >> "$P/dd.log"
+		[ -e "$P/dd_works" ] && cp "$P/bright" "$P/recovery"
+		echo "68149248 bytes copied" ;;
+	*"rm -f /data/local/tmp/trial-recovery.img"*) touch "$P/trial_removed" ;;
+	*) echo "UNEXPECTED $2" >> "$P/calls.log"; exit 1 ;;
+	esac ;;
+*) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
+esac
+EOF
+# fake run-trial.sh: the lines the wrapper requires of the real one, then the mode
+{
+	echo '#!/bin/bash'
+	echo "RESTORE=$RESTORE"
+	echo '# (the real script logs "RECOVERY STILL ARMED" when its verified restore fails)'
+	cat <<'EOF'
+P=$PHONE; D=$1
+echo "run-trial $*" >> "$P/calls.log"
+echo $$ > "$P/rt.pid"
+# the flashed image must carry the reference record of the phone's NV
+[ "$(tail -c 4096 "$D/recovery.img" | head -c 17)" = "CROWNLTE-NVREF-1" ] || { echo "no record"; exit 9; }
+tail -c 4096 "$D/recovery.img" | sed -n 2p | grep -q "^nv_sha256=$(cut -d' ' -f2 "$P/nv")\$" || { echo "wrong record"; exit 9; }
+sha256sum "$D/recovery.img" | cut -c1-64 > "$P/recovery"	# flashed: RECOVERY is armed
+case $(cat "$P/rt_mode") in
+ok) cp "$P/bright" "$P/recovery"; exit 0 ;;
+lie) exit 0 ;;
+restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
+back_on_trial_kernel) echo 6.12.0-crownlte > "$P/kernel"; echo "RECOVERY STILL ARMED: not on 4.9"; exit 3 ;;
+noreturn) rm -f "$P/online"; echo "RECOVERY STILL ARMED: phone not reachable over adb"; exit 3 ;;
+hang) [ -e "$P/in_recovery" ] && echo 6.12.0-crownlte > "$P/kernel"; touch "$P/rt_running"; sleep 60 & wait $! ;;
+esac
+EOF
+} > "$W/run-trial.sh"
+grep -v "RECOVERY STILL ARMED" "$W/run-trial.sh" > "$W/rt-no-verified-restore.sh"
+sed "s/^RESTORE=.*/RESTORE=$NVSHA/" "$W/run-trial.sh" > "$W/rt-other-image.sh"
+chmod 755 "$W/adb" "$W/run-trial.sh" "$W/rt-no-verified-restore.sh" "$W/rt-other-image.sh"
+
+# ---- a fake pack: 60 KiB of data and the zero 4 KiB tail -----------------------
+mkpack() { # dir
+	mkdir -p "$1"
+	head -c 61440 /dev/urandom > "$1/recovery.img"
+	head -c 4096 /dev/zero >> "$1/recovery.img"
+	echo '{}' > "$1/manifest.json"
+	(cd "$1" && sha256sum recovery.img manifest.json > SHA256SUMS)
+}
+mkpack "$W/pack"
+: > "$W/cap.ps1"
+
+# a fresh phone: online on 4.9, normal RECOVERY and bright image, stable NV
+mkphone() { # rt mode
+	n=$((n + 1)); P=$W/phone.$n; mkdir -p "$P"
+	touch "$P/online" "$P/calls.log"
+	echo 4.9.118-lineage > "$P/kernel"
+	echo $RESTORE > "$P/recovery"
+	echo $RESTORE > "$P/bright"
+	echo "1048576 $NVSHA" > "$P/nv"
+	echo "$1" > "$P/rt_mode"
+}
+PACK=$W/pack; RTF=$W/run-trial.sh; SAMPLE=0
+wenv() { echo PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE"; }
+runw() { # $1: extra env (M1_GO=1 or empty)
+	runs0=$(nruns)
+	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" 60 "$W/cap.ps1" > "$W/out" 2>&1
+	RC=$?
+}
+runw_kill() { # $1 env, $2 signal, $3 file that shows the moment has come
+	runs0=$(nruns)
+	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
+	env $(wenv) $1 bash "$WR" "$PACK" 60 "$W/cap.ps1" > "$W/out" 2>&1 &
+	local p=$! i
+	set +m
+	for i in $(seq 1 100); do [ -e "$3" ] && break; sleep 0.1; done
+	sleep 0.3
+	local t0=$SECONDS
+	kill -"$2" $p
+	wait $p
+	RC=$?
+	KILLSECS=$((SECONDS - t0))	# the wrapper must act at once, not after its child
+}
+nruns() { ls -d "$PACK"/run-* 2>/dev/null | wc -l; }
+patched_left() { ls "$PACK"/run-*/recovery.img >/dev/null 2>&1; }
+last() { tail -1 "$W/out"; }
+has() { grep -q -- "$1" "$W/out"; }
+ndd() { if [ -e "$P/dd.log" ]; then wc -l < "$P/dd.log"; else echo 0; fi; }
+started() { grep -q "^run-trial" "$P/calls.log"; }
+
+T=success; mkphone ok; runw M1_GO=1
+check '[ $RC = 0 ]' "rc $RC"
+check 'last | grep -q "RESULT: rc=0; RECOVERY not armed"' "result line: $(last)"
+check 'has "RECOVERY verified: the normal image"' "not verified"
+check '! patched_left' "patched copy left"
+check '[ $(nruns) = $((runs0 + 1)) ]' "run dir"
+check '[ -e "$P/trial_removed" ]' "staged trial image not removed on the phone"
+check '[ "$(ndd)" = 0 ]' "restore without need"
+check '! grep -q UNEXPECTED "$P/calls.log"' "unexpected adb call"
+check '! grep -q "$NVSHA" "$W/out"' "the NV hash was printed"
+
+T=restore-fails; mkphone restore_fail; runw M1_GO=1
+check '[ $RC = 3 ]' "rc $RC"
+check 'has "M1 run FAILED: run-trial.sh rc=3"' "failure not reported"
+check 'has "RECOVERY STILL ARMED: restore failed 3 times"' "armed not reported"
+check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '[ "$(ndd)" = 3 ]' "dd attempts $(ndd)"
+check '! patched_left' "patched copy left"
+
+T=restore-fails-wrapper-restores; mkphone restore_fail; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 3 ]' "run-trial status not propagated: rc $RC"
+check 'last | grep -q "RESULT: rc=3; RECOVERY not armed"' "result line: $(last)"
+check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
+
+T=never-returns; mkphone noreturn; runw M1_GO=1
+check '[ $RC = 3 ]' "rc $RC"
+check 'has "RECOVERY STILL ARMED: the phone is not reachable on 4.9"' "unreachable not reported"
+check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '! patched_left' "patched copy left"
+
+T=back-on-trial-kernel; mkphone back_on_trial_kernel; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 3 ]' "rc $RC"
+check '[ "$(ndd)" = 0 ]' "restored while not on 4.9"
+check 'last | grep -q "RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+
+T=run-trial-lies-restored; mkphone lie; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 0 ]' "rc $RC"
+check 'has "RECOVERY is not the normal image: restoring"' "no independent check"
+check 'last | grep -q "RESULT: rc=0; RECOVERY not armed"' "result line: $(last)"
+
+T=run-trial-lies-unrestorable; mkphone lie; runw M1_GO=1
+check '[ $RC = 3 ]' "rc 0 with RECOVERY armed: rc $RC"
+check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+
+T=bright-image-wrong; mkphone restore_fail; echo 0000 > "$P/bright"; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 3 ]' "rc $RC"
+check '[ "$(ndd)" = 0 ]' "dd of a wrong bright image"
+check 'has "is not the normal image; not restoring"' "not reported"
+
+T=terminated-during-trial; mkphone hang; touch "$P/dd_works"
+runw_kill M1_GO=1 TERM "$P/rt_running"
+check 'has "terminated (TERM)"' "TERM not reported"
+check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
+check '[ $RC = 143 ]' "rc $RC"
+check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
+check '! patched_left' "patched copy left"
+check 'last | grep -q "RESULT: rc=143; RECOVERY not armed"' "result line: $(last)"
+check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
+
+T=interrupted-during-trial; mkphone hang; touch "$P/dd_works"
+runw_kill M1_GO=1 INT "$P/rt_running"
+check 'has "interrupted (INT)"' "INT not reported"
+check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
+check '[ $RC = 130 ]' "rc $RC"
+check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
+check '! patched_left' "patched copy left"
+check 'last | grep -q "RESULT: rc=130; RECOVERY not armed"' "result line: $(last)"
+
+T=terminated-phone-on-trial-kernel; mkphone hang; touch "$P/in_recovery" "$P/dd_works"
+runw_kill M1_GO=1 TERM "$P/rt_running"
+check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
+check '[ $RC = 143 ]' "rc $RC"
+check '[ "$(ndd)" = 0 ]' "restored while on the trial kernel"
+check 'last | grep -q "RESULT: rc=143; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '! patched_left' "patched copy left"
+
+T=terminated-before-arming; mkphone ok; SAMPLE=30
+runw_kill M1_GO=1 TERM "$P/nvreads"
+SAMPLE=0
+check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
+check '[ $RC = 143 ]' "rc $RC"
+check 'last | grep -q "RESULT: rc=143; RECOVERY not armed"' "result line: $(last)"
+check '! started' "run-trial.sh started"
+check '[ $(nruns) = $runs0 ]' "run dir created"
+
+T=no-go; mkphone ok; runw ""
+check '[ $RC = 1 ]' "rc $RC"
+check '[ ! -s "$P/calls.log" ]' "adb used without M1_GO"
+check 'has refused' "not refused"
+
+T=nv-unstable; mkphone ok; echo "1048576 2222222222222222222222222222222222222222222222222222222222222222" > "$P/nv2"; runw M1_GO=1
+check '[ $RC = 1 ]' "rc $RC"
+check '! started' "run-trial.sh started"
+check '[ $(nruns) = $runs0 ]' "run dir created"
+
+T=recovery-not-normal-before; mkphone ok; echo abcd > "$P/recovery"; runw M1_GO=1
+check '[ $RC = 1 ]' "rc $RC"
+check '! started' "run-trial.sh started"
+
+T=run-trial-without-verified-restore; mkphone ok; RTF=$W/rt-no-verified-restore.sh; runw M1_GO=1; RTF=$W/run-trial.sh
+check '[ $RC = 1 ]' "rc $RC"
+check 'has "has no verified restore"' "not refused"
+check '! started' "run-trial.sh started"
+
+T=run-trial-other-restore-image; mkphone ok; RTF=$W/rt-other-image.sh; runw M1_GO=1; RTF=$W/run-trial.sh
+check '[ $RC = 1 ]' "rc $RC"
+check '! started' "run-trial.sh started"
+
+T=pack-tampered; mkphone ok; mkpack "$W/pack-t"; printf x >> "$W/pack-t/manifest.json"; PACK=$W/pack-t; runw M1_GO=1; PACK=$W/pack
+check '[ $RC = 1 ]' "rc $RC"
+check '! started' "run-trial.sh started"
+
+T=pack-tail-not-zero; mkphone ok; mkpack "$W/pack-z"; printf x >> "$W/pack-z/recovery.img"; head -c 4095 /dev/zero >> "$W/pack-z/recovery.img"
+printf y | dd of="$W/pack-z/recovery.img" bs=1 seek=65000 conv=notrunc status=none
+(cd "$W/pack-z" && sha256sum recovery.img manifest.json > SHA256SUMS); PACK=$W/pack-z; runw M1_GO=1; PACK=$W/pack
+check '[ $RC = 1 ]' "rc $RC"
+check 'has "image tail is not zero padding"' "not refused"
+
+if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
+echo "modem-m1-run-test: PASS $checks checks"

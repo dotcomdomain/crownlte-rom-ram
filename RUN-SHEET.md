@@ -1078,7 +1078,11 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## modem: M0 (unattended) and M1 (2026-11-17, build-only; fix round 2)
+## modem: M0 (unattended) and M1 (2026-11-17, build-only; fix rounds 2 and 3)
+
+Round 3 (Sol R3 S10) changed only `modem-m1-run.sh` (sha256 `7271e002`) and this section: RECOVERY
+is verified after every M1 run, with a manual restore when it cannot be. The packs, kernel and
+ramdisks are those of round 2.
 
 Kernel `crownlte-modem-1` `e337bfc3f` (Documentation/crownlte/modem-1.md), Image `3943f87b`. It is
 the int16 kernel plus the 4.9 modem_v1 port with fix rounds 1 and 2 (Sol R1, R2):
@@ -1195,6 +1199,10 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
    - It checks the pack against `SHA256SUMS` and that the image tail is zero.
    - It reads the size and sha256 of `nv_data.bin` on 4.9 twice, 10 s apart.
    - It puts the reference record into the last 4 KiB of a copy of the image.
+   - It refuses unless `C:\Users\Patrick\tools\run-trial.sh` is the version with the verified
+     restore (EXIT trap, `RECOVERY STILL ARMED`, restore image `8763860c…`) and RECOVERY on the
+     phone is the normal image before the trial.
+   - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (round 3); the pack itself is unchanged.
 3. If it stops with `nv_data.bin changed within 10 s`, retry (airplane mode on first). Do not
    flash `modem-m1\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
    at `NV reference FAIL (no reference record ...)`.
@@ -1204,6 +1212,40 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
 5. Keep `kmsg-serial.txt`, the pstore tail and the dmesg grep of M0 step 4.
 6. An early return to Lineage with `modem-check[nv] FAIL ...` in kmsg is the NV watch ending M1:
    a FAIL to report.
+7. **The wrapper's last line decides whether RECOVERY is safe** (R3 S10). From the moment
+   `run-trial.sh` starts, RECOVERY counts as **armed**: it may hold the M1 image with a 4.9 NV
+   reference that a later recovery boot could reuse.
+   - On every exit path (a normal end, a `run-trial.sh` failure, Ctrl-C, SIGTERM), the wrapper
+     itself reads RECOVERY's sha256 over adb on the 4.9 phone. If RECOVERY is not the normal image
+     `8763860c…`, the wrapper restores it (after checking the phone's `bright-recovery.img`) and
+     reads it again, up to 3 times. It also deletes its patched image copy.
+   - `RESULT: rc=0; RECOVERY not armed`: M1 ran and RECOVERY is the normal image again.
+   - `RESULT: rc=<n>; RECOVERY not armed` with n ≠ 0: the M1 run **failed** (`run-trial.sh rc=<n>`,
+     or 130/143 when interrupted), but RECOVERY is verified normal. Report the failure.
+   - `RESULT: rc=<n>; RECOVERY MAY STILL BE ARMED`, or any `RECOVERY STILL ARMED` line (from the
+     wrapper or from `run-trial.sh`): **do not boot into recovery and do not start another trial.**
+     Restore RECOVERY by hand (below) before anything else.
+   - The wrapper's exit status is `run-trial.sh`'s whenever that failed; 3 when RECOVERY could not
+     be verified; 130/143 on INT/TERM; otherwise 0.
+
+### M1: if RECOVERY STILL ARMED appears (restore by hand)
+1. Get the phone to its normal 4.9 Lineage. If it hangs in the trial, force-restart it into the
+   normal boot as after any hang (`C:\Users\Patrick\tools\restore-after-hang.sh` waits for it and
+   restores RECOVERY as below; still verify step 4 yourself). Check `adb shell uname -r` = `4.9.*`.
+2. Check the restore image on the phone:
+   `adb shell "su -c 'sha256sum /data/local/tmp/bright-recovery.img'"` must print
+   `8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e`. If not, push the
+   known-good RECOVERY image (sha256 `8763860c…`) to `/data/local/tmp/bright-recovery.img`, check
+   it again, and only then continue.
+3. Restore it as root:
+   `adb shell "su -c 'dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync; sync'"`
+4. Verify: `adb shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'"` must print
+   `8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e`. Repeat steps 3-4 until
+   it does; never leave the phone with any other RECOVERY.
+5. Remove the staged trial image (it holds the NV reference):
+   `adb shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"`. On the PC, delete
+   `modem-m1\run-*\recovery.img` if one was left.
+6. Report it with the run's log. M1 counts as failed.
 
 ### M1: verdict
 Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
@@ -1222,7 +1264,10 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
   - no `modem-check[nv] FAIL`;
   - at the return reboot: `ss310ap_shutdown: +++`, `CP stopped: reset asserted and confirmed`,
     `--- CP stopped`.
+  - the wrapper's last line `RESULT: rc=0; RECOVERY not armed`.
 - **FAIL / stop:**
+  - a non-zero wrapper status, or `RECOVERY MAY STILL BE ARMED` / `RECOVERY STILL ARMED` (restore
+    by hand first, section above);
   - `modem: NV reference FAIL (<reason>)` or `modem: NV guard FAIL` (the stage ended; no CP boot);
   - `CP init failed (...): secure-boot SMC skipped`;
   - `CP stop FAILED` or `CP reset FAILED`;
