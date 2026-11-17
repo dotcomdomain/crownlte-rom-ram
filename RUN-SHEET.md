@@ -1511,3 +1511,27 @@ really been power cycled).
   latched power-off is a G-SD promotion blocker until understood.
 - **Shutdown during the run:** a `shutdown: pending SD power off ...` line appears only if a power-off
   was pending; `completed` is expected.
+
+### int15 fix round 6 (Sol R6, owner decision): replaces the fix round 5 SD additions
+
+The `int15-*` packs are now the fix-round-6 packs; the round-5 ones Sol R6 reviewed are kept as
+`int15-*-s6` (and `-s5`; SUPERSEDED.txt: do not run). **The fix round 5 int15-sd lines above no
+longer apply**: the power-off-pending latch was replaced by a simpler design (an unconfirmed card
+clock stop now powers the card off anyway, vqmmc then vmmc; a power-up waits for the minimum off
+time). The round-5 lines (`SD power off incomplete ...`, `SD power off retry ...`, `system suspend
+refused: SD power off pending ...`, `suspending with SD rails on ...`, `shutdown: pending SD power off
+...`) and the round-4 line `card clock stop not confirmed: rails left on ...` no longer exist.
+
+- **int15-sd, line to report if it appears** (it must not appear in a normal run):
+  `card clock stop not confirmed after a controller reset: powering off anyway, vqmmc then vmmc`.
+  Record it with the `Timeout sending command (cmd ...)` line(s) before it. The next lines must be
+  the `sd rail update reg=0x4a ... val=0000 mask=0xc0` (vqmmc off) then `reg=0x68 val=0000
+  mask=0xc0` (vmmc off) pair; `rail_regs` must then show `vmmc off` and `vqmmc off`; a re-inserted
+  card must come up as new (`mmc0: new ...`). This forced power-off rests on the hardware-unverified
+  assumption that with vqmmc (LDO2) off the SD pads cannot drive the card; report every occurrence.
+- **Also not in a normal run:** `previous power off incomplete: powering off before the power up` and
+  `card not power cycled: power up refused` (a rail change was refused). Report them with
+  `rail_regs` (both rails on is expected after the second).
+- **Pass criterion unchanged:** `rail_regs` never shows `vmmc off` together with `vqmmc on`.
+- **G-SD promotion criterion 6** reads: no `refused`, `not confirmed`, `powering off anyway` or I/O
+  error line outside the step-4 eject, and no kernel warning or oops.
