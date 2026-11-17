@@ -1131,7 +1131,7 @@ out:
 }
 
 
-#ifdef RR_TEE_T2
+#if defined(RR_TEE_T2) || defined(RR_MODEM_PROBE)
 /* Binary-safe copy for T2 payload files larger than rr_copy's 256 KiB text buffer.
  * Streams through rr_copy_fd, then re-hashes source and destination in full. */
 #define RR_T2_COPY_MAX (4ULL << 20)
@@ -1227,6 +1227,169 @@ done:
         return error;
 }
 #endif
+
+
+/* ----------------------------------------------------------------- MODEM */
+/*
+ * MODEM=m0|m1 builds (kernel Documentation/crownlte/modem-1.md, owner
+ * decisions D2-D4, 2026-11-17). Both stages:
+ *  - EFS: the whole partition (unique GPT PARTNAME "EFS", BLKROSET=1 as
+ *    every sd* node) is read once into a private 0700 tmpfs of this PID1
+ *    (outside the container root, never exposed), hashed, attached to a
+ *    READ-ONLY loop device, re-hashed through the loop and mounted ext4
+ *    ro,noload,nosuid,nodev,noexec on /mnt/vendor/efs. The vendor "on fs"
+ *    bind gives /efs the same mount. Every write fails EROFS (D3 M0-M1).
+ *    It holds nv_data.bin and factory.prop (D4); only its size and sha256
+ *    are logged, no byte leaves RAM.
+ *  - with an EFS_RO_DIR list: the listed files are only CHECKED against the
+ *    whole copy (sha256) and the kernel calibration feeds read from it; the
+ *    file bytes are not in the ramdisk and efs-ro.sh does not run.
+ * M1 only (RR_MODEM_RADIO):
+ *  - RADIO (CP firmware, D2): the same read-only RAM copy, exposed as the
+ *    container block node by-name/RADIO (0440 root:radio) on a read-only
+ *    loop device, the path cbd opens (-P platform/11120000.ufs/by-name/RADIO).
+ * Any failure ends the ROM stage (no Lineage, no cbd): the real EFS and
+ * RADIO are never mounted, exposed or written (UFS SCSI write guard too).
+ */
+#ifdef RR_MODEM
+#if defined(RR_TEE_T2)
+#error "MODEM builds cannot be combined with TEE_T2"
+#endif
+#include <linux/loop.h>
+
+#define RR_MODEM_DIR "/crownlte-modem"
+#define RR_MODEM_EFS_MAX (64ULL << 20)
+#define RR_MODEM_RADIO_MAX (128ULL << 20)
+#define RR_AID_RADIO 1001
+
+/*
+ * One partition into RAM, read-only: returns the loop device number.
+ * read 1: the real partition (BLKROGET 1) streamed into the image;
+ * read 2: the image hashed; read 3: the read-only loop hashed, must match.
+ */
+static int rr_modem_ram_copy(int nblk, const char *partname, unsigned long long max,
+			     const char *img, char hash[65], unsigned long long *bytes)
+{
+	const struct rr_blk *x = NULL;
+	char node[64], lnode[64], lhash[65];
+	unsigned long long n2 = 0, n3 = 0;
+	int in = -1, out = -1, ctl = -1, loop = -1, ro = 0, num = -1, error;
+	struct stat st;
+
+	for (int i = 0; i < nblk; i++)
+		if (rr_blocks[i].partition && !strcmp(rr_blocks[i].partname, partname)) {
+			if (x)
+				return -EEXIST;
+			x = &rr_blocks[i];
+		}
+	if (!x)
+		return -ENOENT;
+	snprintf(node, sizeof(node), "/dev/%s", x->name);
+	in = open(node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (in < 0)
+		return -errno;
+	if (fstat(in, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != makedev(x->major, x->minor) ||
+	    ioctl(in, BLKROGET, &ro) || ro != 1 || ioctl(in, BLKGETSIZE64, bytes)) {
+		error = -EXDEV;
+		goto done;
+	}
+	if (!*bytes || *bytes > max || *bytes % 512) {
+		error = -EFBIG;
+		goto done;
+	}
+	out = open(img, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (out < 0) { error = -errno; goto done; }
+	if ((error = rr_copy_fd(in, out, *bytes))) goto done;
+	close(in); in = -1;
+	if ((error = rr_sha_at0(out, hash, &n2))) goto done;
+	if (n2 != *bytes) { error = -EIO; goto done; }
+	close(out);
+	out = open(img, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (out < 0) { error = -errno; goto done; }
+	ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+	if (ctl < 0) { error = -errno; goto done; }
+	num = ioctl(ctl, LOOP_CTL_GET_FREE);
+	if (num < 0) { error = -errno; goto done; }
+	snprintf(lnode, sizeof(lnode), "/dev/loop%d", num);
+	for (int w = 0; w < 100 && access(lnode, F_OK); w++)
+		usleep(10000);
+	loop = open(lnode, O_RDONLY | O_CLOEXEC);
+	if (loop < 0) { error = -errno; goto done; }
+	{
+		struct loop_config cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.fd = out;
+		cfg.info.lo_flags = LO_FLAGS_READ_ONLY;
+		snprintf((char *)cfg.info.lo_file_name, sizeof(cfg.info.lo_file_name),
+			 "crownlte-%s-ram-copy", partname);
+		if (ioctl(loop, LOOP_CONFIGURE, &cfg)) { error = -errno; goto done; }
+	}
+	if (ioctl(loop, BLKROGET, &ro) || ro != 1) { error = -EROFS; goto done; }
+	if ((error = rr_sha_at0(loop, lhash, &n3))) goto done;
+	if (n3 != *bytes || strcmp(hash, lhash)) { error = -EBADMSG; goto done; }
+	error = num;
+done:
+	if (in >= 0) close(in);
+	if (out >= 0) close(out);
+	if (loop >= 0) close(loop);
+	if (ctl >= 0) close(ctl);
+	return error;
+}
+
+static int rr_modem_setup(int nblk)
+{
+	char hash[65], lnode[64];
+	unsigned long long bytes = 0;
+	int num, error;
+
+	if ((error = rr_mkdirs(RR_MODEM_DIR, 0700)))
+		return error;
+	if ((error = rr_mount("tmpfs", RR_MODEM_DIR, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+			      "mode=0700,size=200m")))
+		return error;
+
+	num = rr_modem_ram_copy(nblk, "EFS", RR_MODEM_EFS_MAX, RR_MODEM_DIR "/efs.img", hash, &bytes);
+	if (num < 0) {
+		rr_log("modem: EFS RAM copy failed errno=%d", -num);
+		return num;
+	}
+	snprintf(lnode, sizeof(lnode), "/dev/loop%d", num);
+	if ((error = rr_mkdirs(RR_EFS_DST, 0771)))
+		return error;
+	if ((error = rr_mount(lnode, RR_EFS_DST, "ext4",
+			      MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "noload")))
+		return error;
+	if ((error = rr_ro_mounted(RR_EFS_DST)))
+		return error;
+	rr_log("modem: EFS RAM copy on read-only loop%d, ext4 ro,noload at /mnt/vendor/efs: bytes=%llu sha256=%s (contents stay in RAM)",
+	       num, bytes, hash);
+
+#ifdef RR_MODEM_RADIO
+	num = rr_modem_ram_copy(nblk, "RADIO", RR_MODEM_RADIO_MAX, RR_MODEM_DIR "/radio.img", hash, &bytes);
+	if (num < 0) {
+		rr_log("modem: RADIO RAM copy failed errno=%d", -num);
+		return num;
+	}
+	{
+		char dst[RR_PATH];
+
+		if ((error = rr_mkdirs(RR_FRP_BYNAME, 0755)))
+			return error;
+		snprintf(dst, sizeof(dst), "%s/RADIO", RR_FRP_BYNAME);
+		if (mknod(dst, S_IFBLK | 0440, makedev(7, num)))
+			return -errno;
+		if (chown(dst, 0, RR_AID_RADIO) || chmod(dst, 0440))
+			return -errno;
+	}
+	rr_log("modem: RADIO RAM copy on read-only loop%d, container by-name/RADIO (0440 root:radio): bytes=%llu sha256=%s",
+	       num, bytes, hash);
+#else
+	rr_log("modem: M0 build: RADIO not provided (cbd cannot load CP firmware)");
+#endif
+	return 0;
+}
+#endif /* RR_MODEM */
 
 static int romram_child(void *unused)
 {
@@ -1447,6 +1610,12 @@ static int romram_child(void *unused)
         RR_DO("payload-rc", rr_copy(RR_PAYLOAD "/init.diag.rc", RR_ROOT "/dev/crownlte/init.diag.rc", 0644));
         RR_DO("payload-probe", rr_copy(RR_PAYLOAD "/probe.sh", RR_ROOT "/dev/crownlte/probe.sh", 0755));
         RR_DO("payload-user0", rr_copy(RR_PAYLOAD "/init_user0.sh", RR_ROOT "/dev/crownlte/init_user0.sh", 0755));
+#ifdef RR_MODEM
+        RR_DO("payload-modem-check", rr_copy(RR_PAYLOAD "/modem-check.sh", RR_ROOT "/dev/crownlte/modem-check.sh", 0755));
+#endif
+#ifdef RR_MODEM_PROBE
+        RR_DO("payload-modem-probe", rr_t2_copy_bin(RR_PAYLOAD "/modem-m0-probe", RR_ROOT "/dev/crownlte/modem-m0-probe", 0755));
+#endif
         if (!access(RR_PAYLOAD "/bypass_enabled", F_OK))
                 RR_DO("payload-bypass", rr_write(RR_ROOT "/dev/crownlte/bypass_enabled", "1\n", 2, 0644));
 #ifdef RR_ADB
@@ -1521,6 +1690,22 @@ static int romram_child(void *unused)
          * EFS_RO "on fs" action in init.diag.rc runs first: exec_start of
          * efs-ro.sh (rw -> restorecon -> ro, then ro is required; any
          * failure is a namespace reboot via reboot_on_failure). */
+#ifdef RR_MODEM
+        /* 5e-modem: whole-EFS read-only RAM copy (and RADIO for M1), above. */
+        RR_DO("modem-efs-radio", rr_modem_setup(nblk));
+        if (!access(RR_EFS_LIST, F_OK)) {
+                unsigned efs_n = 0;
+                /* the build-time list is only checked: the whole copy is the
+                 * phone's own EFS and stays authoritative (non-fatal) */
+                error = rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, 1, &efs_n);
+                if (error)
+                        rr_log("modem: efs-ro list check against the whole-EFS copy: errno=%d after %u files (copy kept, list not used)", -error, efs_n);
+                else
+                        rr_log("modem: efs-ro list: %u files match the whole-EFS copy (sha ok)", efs_n);
+                error = 0;
+                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
+        }
+#else
         if (!access(RR_EFS_LIST, F_OK)) {
                 unsigned efs_n = 0;
 #ifdef RR_TEE_T2
@@ -1538,6 +1723,7 @@ static int romram_child(void *unused)
                 rr_log("efs-ro: %u files, sha ok", efs_n);
                 rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
         }
+#endif /* RR_MODEM */
 
 #ifdef RR_TEE_T2
         RR_DO("tee-t2-efs-alias", rr_mkdirs(RR_ROOT "/mnt/vendor/efs", 0755));

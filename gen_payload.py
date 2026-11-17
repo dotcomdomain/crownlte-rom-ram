@@ -49,6 +49,18 @@ if ADB_ROOT and not ADB:
 # An optional <label> must be what file_contexts gives /mnt/vendor/efs/<path>.
 # File bytes are never printed.
 EFS_RO_DIR = os.environ.get('EFS_RO_DIR', '')
+# MODEM=m0|m1 (kernel Documentation/crownlte/modem-1.md, owner D2-D4): PID1
+# copies the phone's own EFS (whole partition) into RAM, read-only loop,
+# ext4 ro,noload on /mnt/vendor/efs; m1 also RADIO (CP firmware) as the
+# container by-name/RADIO. An EFS_RO_DIR list is then only checked against
+# that copy and feeds the kernel calibration; its file bytes are not packed.
+MODEM = os.environ.get('MODEM', '')
+if MODEM not in ('', 'm0', 'm1'):
+    raise SystemExit('MODEM must be m0 or m1')
+if MODEM and TEE_T2:
+    raise SystemExit('MODEM cannot be combined with TEE_T2')
+if MODEM and DEADLINE != '600':
+    raise SystemExit('MODEM requires DEADLINE=600')
 if EFS_RO_DIR and TEE_T2:
     raise SystemExit('EFS_RO_DIR cannot be combined with TEE_T2 (T2 mounts a real EFS copy there)')
 EFS_AIDS = {'root': 0, 'system': 1000, 'radio': 1001, 'bluetooth': 1002, 'audio': 1005, 'wifi': 1010,
@@ -665,6 +677,7 @@ service crownlte_adb /system/bin/sh /dev/crownlte/adb.sh
         (pay / 'efs-ro' / 'list').write_text(efs_list)
         for pname, data in efs_files.items():
             (pay / 'efs-ro' / pname).write_bytes(data)
+    if efs and not MODEM:
         (pay / 'efs-ro.sh').write_bytes((TEMPLATES / 'efs-ro.sh').read_bytes())
         with (pay / 'init.diag.rc').open('a') as f:
             f.write('''
@@ -693,6 +706,42 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     oneshot
     reboot_on_failure reboot,crownlte-efs-ro
 ''')
+    if MODEM:
+        (pay / 'modem').write_text(MODEM + '\n')
+        (pay / 'modem-check.sh').write_bytes((TEMPLATES / 'modem-check.sh').read_bytes())
+        probe_svc = ('''
+service crownlte_modem_probe /dev/crownlte/modem-m0-probe
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+''' if MODEM == 'm0' else '')
+        with (pay / 'init.diag.rc').open('a') as f:
+            f.write(f'''
+# MODEM={MODEM}: modem trial (kernel Documentation/crownlte/modem-1.md). PID1
+# mounted the phone's own EFS as a read-only RAM copy on /mnt/vendor/efs
+# {"and exposed the RADIO RAM copy as by-name/RADIO" if MODEM == 'm1' else "(no RADIO: G-CP is closed in M0)"}.
+# modem-check.sh logs metadata only (mount flags, sizes, states).
+on property:sys.boot_completed=1
+    start crownlte_modem_check
+    start crownlte_modem_check_late
+{"    start crownlte_modem_probe" if MODEM == 'm0' else ""}
+
+service crownlte_modem_check /system/bin/sh /dev/crownlte/modem-check.sh boot
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+
+service crownlte_modem_check_late /system/bin/sh -c "sleep 300; /system/bin/sh /dev/crownlte/modem-check.sh late"
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+{probe_svc}''')
     if shub_pins:
         (pay / 'shub-pins').write_text(shub_pins)
     extra = (' androidboot.crownlte_showcase=1' if SHOWCASE else '') + (' androidboot.crownlte_adb=1' if ADB else '')
@@ -703,6 +752,7 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     adb_id = (f'; adb 1 key sha256 {sha((ADB_KEY + chr(10)).encode())} root {int(ADB_ROOT)}' if ADB else '')
     efs_id = (f'; efs-ro {len(efs[1])} files list sha256 {sha(efs[0].encode())}' if efs else '')
     efs_id += (f'; shub-s2 pins sha256 {sha(shub_pins.encode())}' if shub_pins else '')
+    efs_id += (f'; modem {MODEM} (whole-EFS read-only RAM copy' + (', RADIO RAM copy' if MODEM == 'm1' else '') + '; efs-ro list check only)' if MODEM else '')
     (pay / 'payload-id').write_text(
         f'crownlte-rom-ram payload; manifest sha256 {sha(manifest)}; deadline {DEADLINE}s; '
         f'bypass enabled; showcase {int(SHOWCASE)}; rc replacements {sorted(repls)}; empties {sorted(EMPTY)}'

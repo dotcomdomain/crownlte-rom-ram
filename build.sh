@@ -28,6 +28,8 @@ cp "$SRC"/init.c "$SRC"/romram.h "$SRC"/romram-host-test.c "$SRC"/gen_payload.py
 cp "$SRC"/romram-handshake.h "$SRC"/romram-cache.h "$SRC"/romram-handshake-test.c "$SRC"/romram-handshake-mutants.sh .
 cp -r "$SRC"/templates .
 if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture.c .; fi
+# MODEM=m0|m1: kernel Documentation/crownlte/modem-1.md (gen_payload.py checks the value)
+if [ -n "${MODEM:-}" ]; then cp "$SRC"/modem-m0-probe.c .; echo "MODEM=$MODEM"; fi
 
 # 1. Composite read-only root from the partition backups (as the phone mounts them).
 if ! mountpoint -q "$TR"; then
@@ -100,6 +102,12 @@ if [ "${TEE_T2:-0}" = 1 ]; then
   T2_CFLAGS=(-DRR_TEE_T2)
 fi
 if [ "${ADB:-0}" = 1 ]; then T2_CFLAGS+=(-DRR_ADB); fi
+case "${MODEM:-}" in
+  m0) T2_CFLAGS+=(-DRR_MODEM -DRR_MODEM_PROBE) ;;
+  m1) T2_CFLAGS+=(-DRR_MODEM -DRR_MODEM_RADIO) ;;
+  "") ;;
+  *) echo "MODEM=$MODEM"; exit 1 ;;
+esac
 aarch64-linux-gnu-gcc "${T2_CFLAGS[@]}" -static -std=gnu11 -Os -Wall -Wextra -Werror -Wno-format-truncation init.c -o init
 aarch64-linux-gnu-readelf -h -l init > init-readelf.txt
 if grep -q INTERP init-readelf.txt; then echo "init is dynamic"; exit 1; fi
@@ -114,8 +122,20 @@ if [ "${TEE_T2:-0}" = 1 ]; then
   aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror tee-t2-run.c -o tee-t2-run
   cp tee-t2-run rootfs/crownlte/tee-t2-run
 fi
+if [ "${MODEM:-}" = m0 ]; then
+  aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror modem-m0-probe.c -o modem-m0-probe
+  cp modem-m0-probe rootfs/crownlte/modem-m0-probe
+fi
+if [ -n "${MODEM:-}" ] && [ -d rootfs/crownlte/efs-ro ]; then
+  # MODEM: the efs-ro list stays (checked against the phone's own EFS copy);
+  # the EFS file bytes are not packed (owner D4: EFS stays on the phone)
+  find rootfs/crownlte/efs-ro -maxdepth 1 -type f -name "f*" -delete
+  test -z "$(find rootfs/crownlte/efs-ro -type f ! -name list)"
+fi
 chmod 0644 rootfs/crownlte/* rootfs/crownlte/sanitized/*
 chmod 0755 rootfs/crownlte/probe.sh rootfs/crownlte/init_user0.sh rootfs/crownlte rootfs/crownlte/sanitized
+if [ -n "${MODEM:-}" ]; then chmod 0755 rootfs/crownlte/modem-check.sh; fi
+if [ "${MODEM:-}" = m0 ]; then chmod 0755 rootfs/crownlte/modem-m0-probe; fi
 chmod 0444 rootfs/crownlte/empty
 if [ -d rootfs/crownlte/efs-ro ]; then
   chmod 0700 rootfs/crownlte/efs-ro; chmod 0400 rootfs/crownlte/efs-ro/*
