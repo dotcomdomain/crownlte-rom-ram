@@ -1649,3 +1649,143 @@ Run only after the single packs passed. In one boot:
 
 The gates share the MAX77705 and the charger, so a new failure that the single packs did not show
 is reported with the single-pack logs.
+
+## int16-sleepu: unattended sleep test, phone on the PC cable the whole time (2026-11-17)
+
+Owner decision 2026-11-17: no attended sleep session; only the Power-key wake is left for daily use.
+This replaces the attended `int14-sleep-rtc-deep-r6` session above. One boot proves:
+- (a) s2idle entry and exit;
+- (b) a deep sleep longer than 60 s with the CL0 watchdog kept armed (60 s), no watchdog reset,
+  resumed in the same boot;
+- (c) an S-RTC alarm wakes the phone from s2idle and from deep.
+
+That decides S-RTC for the daily (owner gate).
+
+**Pack:** `int16-sleepu` (PC: `trial-romram-20261104\int16-sleepu`):
+- kernel `crownlte-integration-16` `6f8054904`, Image `6ad02f3f`;
+- DTB `romram-v23a-int16-sleepu` `e32b147d`: the int14 r6 rtc-deep trial (S-RTC open for testing,
+  deep the default mem_sleep, G-CHG-RESTART open) plus three TEST-ONLY switches
+  (integration-16.md section 9);
+- ramdisk **build-47** (SLEEP_OK, ADB root, 420 s deadline, deadline evidence lines; unchanged).
+
+**What runs by itself:**
+- the PC helper turns the screen off after `sys.boot_completed`, then disconnects adb;
+- Android suspends;
+- the kernel's trial plan runs **step 1**: s2idle with an S-RTC alarm at 45 s;
+- Android suspends again; **step 2**: deep with an S-RTC alarm at 120 s, twice the watchdog's 60 s;
+- Android suspends a third time (deep): PID1's deadline alarm at 420 s wakes the phone, and PID1
+  restarts it into Lineage.
+
+While the phone sleeps:
+- **The USB link drops:** the PC sounds a disconnect, and a connect after each wake. That is
+  expected. `romram-capture.ps1` reopens the COM port by itself.
+- **Charging stops** about 80 s into the deep sleep (the charger watchdog), and G-CHG-RESTART
+  restarts it at the first poll after the wake.
+
+### Exact PC steps
+1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
+   either is fine.
+2. Git Bash:
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   - 470 s of capture covers the 420 s deadline plus the boot.
+   - `RETURN_SECS=600` gives the restarted phone 10 min to come back.
+3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
+   `powershell -ExecutionPolicy Bypass -File C:\Users\Patrick\tools\trial-romram-20261104\romram-sleepu.ps1`
+   It:
+   - waits up to 420 s for adb over NCM, then for `sys.boot_completed=1`, then 5 s;
+   - as the **non-root adb shell**, sets `stay_on_while_plugged_in` to 0 if it is on (RAM /data);
+   - sends `input keyevent 223` (KEYCODE_SLEEP: screen off, never on), and only if Android is
+     still Awake, `input keyevent 26` once;
+   - logs `mWakefulness`, the sleep platform status and the wake locks;
+   - runs `adb disconnect`.
+
+   It must end with `PASS screen off (mWakefulness=Asleep)` (or `=Dozing`). Its log is
+   `trial-romram-20261104\sleepu-<date>.log`.
+4. Do not touch the phone or the cable until `run-trial.sh` prints `RECOVERY restored`, about
+   8-10 min after step 2.
+5. Keep from the trial dir:
+   - `serial-ready.bin` (capture);
+   - `first-return-pmsg.bin` (the trial's last ~16 KB of console, read back on Lineage);
+   - `reset-reason.txt`;
+   - `capture.log`;
+   - the helper log.
+
+If the helper fails (no adb, screen still on): the plan still starts when the screen times out by
+itself. Leave the run alone and report the helper log with the result.
+
+### Greps (Git Bash, in the trial dir)
+- Identification (serial):
+  `grep -a "TRIAL ONLY" serial-ready.bin`
+  - three lines: `trial-deep-on-usb-host`, `trial-sleep-plan): 2 steps: s2idle 45 s, then deep 120 s;
+    default mem_sleep deep; wake alarm RTC present`, `trial-suspend-on-charger`.
+- The plan (serial; the summary is also repeated near the end of the pmsg):
+  `grep -a "trial plan:" serial-ready.bin; grep -a "trial plan: done" first-return-pmsg.bin | tail -1`
+- PID1's deadline cycle (the third sleep: deep, the deadline alarm):
+  `grep -a "sleep_ok evidence" first-return-pmsg.bin`
+- Mode, watchdog, charger:
+  `grep -aE "PM: suspend (entry|exit)|deep request:|kept armed|resume: armed|resume: found WTCON|deep cycle:|CPU_SUSPEND|G-CHG-RESTART|charger wdt kick" serial-ready.bin`
+- Reset cause: `cat reset-reason.txt`.
+
+### Verdicts
+Each attempt prints one line:
+
+`trial plan: step N/2 attempt K: want s2idle|deep S s: s2idle+a slept+b early+c aborted+d refused+e suspended X ms back +Y ms from the alarm (fired F) wake irq I NAME wdt armed|not armed T s: PASS|RETRY|INCONCLUSIVE|FAIL[: reason]`
+
+When the plan is done:
+
+`trial plan: done: verdict=V: step1 s2idle 45s R1[:why], step2 deep 120s R2[:why] (cycles without a platform outcome n)`
+
+**PASS (all of a, b, c)** needs all of:
+- the summary `verdict=PASS`:
+  - **step 1:** `s2idle+1`, suspended >= 40000 ms, back within -2000..+10000 ms of the alarm, wake
+    irq `s2mps18-irq`;
+  - **step 2:** `slept+1` (the platform completed deep), suspended >= 115000 ms, back within the
+    same window, wake irq `s2mps18-irq`, `wdt armed 60 s`. A sleep longer than the 60 s the
+    watchdog was armed for, resumed in the same boot, means no watchdog reset.
+- the serial shows, for step 2:
+  - `PM: suspend entry (deep)`, `s3c2410-wdt ...: suspend: kept armed, timeout 60 s`,
+    `sleep: deep: CPU_SUSPEND ...`;
+  - after the wake, `deep cycle: slept ... N ms` with N >= 115000, then
+    `resume: armed, timeout 30 s` (or `resume: found WTCON ...; restarting`, also fine), then
+    `PM: suspend exit`;
+  - for step 1, `PM: suspend entry (s2idle)` and `PM: suspend exit`.
+- line 1 of `sleep_ok evidence` has `verdict=PASS`: the third sleep was deep, the deadline alarm
+  woke it, `reason=deadline` (the existing build-47 criteria in the SLEEP_OK section above).
+  `older=` on line 2 should show the two plan sleeps (`single/s2idle ...`, `single/deep-slept ...`).
+- Charging came back: after step 2,
+  `G-CHG-RESTART: charger restarted after CHG_DTLS b (4.9 set_charger_state off/on), restarts=N`,
+  or `charger wdt kick: resumed`, and no `kick_dead`-type stop:
+  - no `charger wdt kick: stopped: CNFG_06 bits 7:2 changed since probe`;
+  - no `... CHGPROT locked ...`.
+  Such a stop is safe (charging just stops for the boot) but must be reported: it would mean the
+  charger watchdog expiry changed CNFG_06.
+
+**INCONCLUSIVE** (report; no verdict on that item; rerun the same pack):
+- **Summary `verdict=INCONCLUSIVE`.** The step's reason names the gap:
+  - `suspended-time-short`: s2idle did not suspend timekeeping, or the sleep was cut;
+  - `wake-irq-not-s2mps18`;
+  - `watchdog-not-tested`: the watchdog was not armed in deep, or the sleep was not longer than its
+    timeout;
+  - `deep-demoted-to-s2idle`: the `deep request: s2idle instead, vetoes ...` line names the veto;
+    `usb-host` must not appear;
+  - `deep-refused`: the `deep cycle: refused: <check>` line names it, e.g.
+    `usb-phy-not-isolated`;
+  - `woken-before-the-alarm`: another wake source, three times;
+  - `not-run`: the deadline came first.
+- **The summary is missing** from the serial capture and the pmsg, with no reset in between:
+  Android did not suspend. Report the helper log; its `wake locks held` shows the holder.
+- **PID1's `verdict=INCONCLUSIVE:<reason>`**: its own criteria.
+
+**FAIL** (report at once):
+- **A step `FAIL: alarm-did-not-wake`:** the phone slept past its alarm by more than 10 s. The S-RTC
+  did not wake it from that mode: S-RTC is not ready for the daily.
+- **Watchdog reset in deep (F5, a daily blocker).** The signs:
+  - the serial and the pmsg end after `sleep: deep: CPU_SUSPEND ...` of step 2, with no
+    `deep cycle: slept` and no `trial plan: done`;
+  - no `sleep_ok evidence` lines in `first-return-pmsg.bin`;
+  - the phone came back to Lineage about 60-70 s after the deep entry (shim bounce), not at the
+    deadline;
+  - `reset-reason.txt` shows the watchdog reset.
+- **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
+  or not back at all within `RETURN_SECS` (then boot it with Power and restore by hand, as for
+  int16-poweroff).
