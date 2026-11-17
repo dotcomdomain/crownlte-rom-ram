@@ -1080,9 +1080,13 @@ With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only lo
 
 ## modem: M0 (unattended) and M1 (2026-11-17, build-only; fix rounds 2 and 3)
 
-Round 3 (Sol R3 S10) changed only `modem-m1-run.sh` (sha256 `7271e002`) and this section: RECOVERY
-is verified after every M1 run, with a manual restore when it cannot be. The packs, kernel and
-ramdisks are those of round 2.
+Rounds 3 and 4 (Sol R3 S10, R4 S11) changed only `modem-m1-run.sh` (sha256 `2a54a9ba`) and this
+section.
+- RECOVERY is verified after every M1 run, with a manual restore when it cannot be.
+- "not armed" is printed only after a verification in that invocation.
+- The packs, kernel and ramdisks are those of round 2.
+- Sol R4: M1 is approved once this is fixed. It runs only with the owner present, after an M0
+  PASS that includes `modem: NV guard (M0, log only): nv_data.bin passes rild's NV check (valid)`.
 
 Kernel `crownlte-modem-1` `e337bfc3f` (Documentation/crownlte/modem-1.md), Image `3943f87b`. It is
 the int16 kernel plus the 4.9 modem_v1 port with fix rounds 1 and 2 (Sol R1, R2):
@@ -1219,12 +1223,27 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
      itself reads RECOVERY's sha256 over adb on the 4.9 phone. If RECOVERY is not the normal image
      `8763860c…`, the wrapper restores it (after checking the phone's `bright-recovery.img`) and
      reads it again, up to 3 times. It also deletes its patched image copy.
-   - `RESULT: rc=0; RECOVERY not armed`: M1 ran and RECOVERY is the normal image again.
-   - `RESULT: rc=<n>; RECOVERY not armed` with n ≠ 0: the M1 run **failed** (`run-trial.sh rc=<n>`,
-     or 130/143 when interrupted), but RECOVERY is verified normal. Report the failure.
-   - `RESULT: rc=<n>; RECOVERY MAY STILL BE ARMED`, or any `RECOVERY STILL ARMED` line (from the
-     wrapper or from `run-trial.sh`): **do not boot into recovery and do not start another trial.**
-     Restore RECOVERY by hand (below) before anything else.
+   - The wrapper prints `RECOVERY not armed (verified normal in this run)` **only** after it has
+     itself read RECOVERY = `8763860c…` in that invocation, after its own trial if it started one
+     (R4 S11). Every other ending says `RECOVERY MAY STILL BE ARMED`.
+   - `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`: M1 ran and RECOVERY is the
+     normal image again.
+   - `RESULT: rc=<n>; RECOVERY not armed (verified normal in this run)` with n ≠ 0: the M1 run
+     **failed** or was refused, but RECOVERY is verified normal. Examples: `run-trial.sh rc=<n>`,
+     130/143 when interrupted, or a refusal after the RECOVERY check such as an unstable NV. Report
+     it.
+   - `RESULT: rc=<n>; RECOVERY MAY STILL BE ARMED (M1 image + NV reference)`, or any
+     `RECOVERY STILL ARMED` line (from the wrapper or from `run-trial.sh`): **do not boot into
+     recovery and do not start another trial.** Restore RECOVERY by hand (below) before anything
+     else.
+   - `RESULT: rc=<n>; RECOVERY MAY STILL BE ARMED (not verified in this run ...)`: the wrapper
+     stopped before it checked RECOVERY and wrote nothing. Causes: no `M1_GO`, a pack or
+     `run-trial.sh` check, phone not on 4.9, or an interruption.
+     - It only means "not checked". Treat RECOVERY as possibly armed until its sha256 is checked
+       (steps 2 and 4 below; step 3 only on a mismatch).
+     - `RECOVERY is not the normal image before the trial: refusing (nothing written ...)` means
+       RECOVERY really is not the normal image, possibly an earlier interrupted M1. Restore it by
+       hand (below).
    - The wrapper's exit status is `run-trial.sh`'s whenever that failed; 3 when RECOVERY could not
      be verified; 130/143 on INT/TERM; otherwise 0.
 
@@ -1264,7 +1283,7 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
   - no `modem-check[nv] FAIL`;
   - at the return reboot: `ss310ap_shutdown: +++`, `CP stopped: reset asserted and confirmed`,
     `--- CP stopped`.
-  - the wrapper's last line `RESULT: rc=0; RECOVERY not armed`.
+  - the wrapper's last line `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`.
 - **FAIL / stop:**
   - a non-zero wrapper status, or `RECOVERY MAY STILL BE ARMED` / `RECOVERY STILL ARMED` (restore
     by hand first, section above);

@@ -231,9 +231,17 @@ check("\ntrap on_exit EXIT\n" in wrc and "exit 130' INT" in wrc and "exit 143' T
 check(wrc.find("\nARMED=1\n") >= 0 and wrc.find("\nARMED=1\n") < wrc.find('"$RT" "$RUN"'),
       "V12 RECOVERY is not marked armed before run-trial.sh")
 check(re.search(r'\nexit "\$rc"\t# on_exit', wrc) is not None, "V12 run-trial.sh's status is not propagated")
-check(wrc.find('[ "$(recovery_sha)" = "$RESTORE" ] ||') >= 0 and
-      wrc.find('[ "$(recovery_sha)" = "$RESTORE" ] ||') < wrc.find("\nARMED=1\n"),
-      "V12 RECOVERY not checked normal before the trial")
+pre = re.search(r'\nif \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then\n\tVERIFIED=1\nelse[^\n]*\n(.*?)\nfi\n', wrc, re.S)
+check(pre is not None and wrc.find(pre.group(0)) < wrc.find("\nARMED=1\n") and "exit 1" in pre.group(1) and
+      not re.search(r"\$A |verify_recovery|\bdd\b", pre.group(1)),
+      "V12 RECOVERY not checked normal before the trial, or the refusal writes")
+# R4 S11: "not armed" only after a hash verification in this invocation
+check("\nVERIFIED=0\t" in wrc and wrc.count("VERIFIED=1") == 2 and wrc.count("RECOVERY not armed") == 1 and
+      ox is not None and re.search(r'\tif \[ "\$VERIFIED" = 1 \] && \[ "\$ARMED" = 0 \]; then\n\t\tlog "RESULT: rc=\$rc; '
+                                   r'RECOVERY not armed', ox.group(1)) is not None and
+      vr is not None and "\t\t\tARMED=0\n\t\t\tVERIFIED=1\n" in vr.group(1) and
+      "\nVERIFIED=0\t# from here RECOVERY may change" in wrc,
+      "V12 the RESULT line can say not armed without a verification (R4 S11)")
 
 # V9 gen_payload.py
 for want, msg in (("/dev/crownlte/modem-check.sh boot {MODEM}", "boot stage arg"),

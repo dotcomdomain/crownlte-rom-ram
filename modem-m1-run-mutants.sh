@@ -33,11 +33,15 @@ MUT=(
 'armed-reported-as-clean|s/RESULT: rc=\$rc; RECOVERY MAY STILL BE ARMED/RESULT: rc=\$rc; RECOVERY not armed/'
 'run-trial-unchecked|s/\ngrep -q "RECOVERY STILL ARMED" "\$RT" \|\|[^\n]*//'
 'restore-image-unchecked|s/\ngrep -q "\^RESTORE=\$RESTORE\\\$" "\$RT" \|\|[^\n]*//'
-'recovery-not-checked-before|s/\n\[ "\$\(recovery_sha\)" = "\$RESTORE" \] \|\|[^\n]*//'
+'recovery-not-checked-before|s/if \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then\n\tVERIFIED=1/if true; then\n\tVERIFIED=1/'
+'r4-result-from-armed-only|s/\tif \[ "\$VERIFIED" = 1 \] && \[ "\$ARMED" = 0 \]; then/\tif [ "\$ARMED" = 0 ]; then/'
+'r4-verified-from-start|s/\nVERIFIED=0\t# 1: this/\nVERIFIED=1\t# 1: this/'
+'r4-preflight-auto-restore|s/\tlog "RECOVERY is not the normal image before the trial: refusing/\tverify_recovery\n\tlog "RECOVERY is not the normal image before the trial: refusing/'
+'r4-verify-success-not-recorded|s/\t\t\tARMED=0\n\t\t\tVERIFIED=1\n/\t\t\tARMED=0\n/'
 'single-nv-sample|s/\[ "\$R1" = "\$R2" \] \|\|/[ "\$R1" = "\$R1" ] ||/'
 'go-gate-dropped|s/\n\[ "\$\{M1_GO:-\}" = 1 \] \|\|[^\n]*//'
 'record-not-written|s/\ndd if="\$RUN\/nvref.rec" of="\$PATCHED"[^\n]*//'
-'clean-exit-stays-armed-quiet|s/\t\t\tARMED=0\n\t\t\tlog "RECOVERY verified/\t\t\tlog "RECOVERY verified/'
+'clean-exit-stays-armed-quiet|s/\t\t\tARMED=0\n\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/'
 'hash-printed|s/sha256 kept out of logs\)"/sha256 \$NVSHA)"/'
 )
 n=0; c=0

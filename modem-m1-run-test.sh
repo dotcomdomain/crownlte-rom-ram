@@ -29,7 +29,10 @@ shell)
 	*nv_data.bin*)
 		k=$(cat "$P/nvreads" 2>/dev/null || echo 0); echo $((k + 1)) > "$P/nvreads"
 		if [ "$k" -ge 1 ] && [ -e "$P/nv2" ]; then cat "$P/nv2"; else cat "$P/nv"; fi ;;
-	*"sha256sum /dev/block/by-name/RECOVERY"*) echo "$(cat "$P/recovery")  /dev/block/by-name/RECOVERY" ;;
+	*"sha256sum /dev/block/by-name/RECOVERY"*)
+		# slow_recovery_read: a read that takes 2 s and then fails (interrupt it)
+		if [ -e "$P/slow_recovery_read" ]; then touch "$P/reading_recovery"; sleep 2; exit 1; fi
+		echo "$(cat "$P/recovery")  /dev/block/by-name/RECOVERY" ;;
 	*"sha256sum /data/local/tmp/bright-recovery.img"*) echo "$(cat "$P/bright")  /data/local/tmp/bright-recovery.img" ;;
 	*"dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY"*)
 		echo dd >> "$P/dd.log"
@@ -193,47 +196,96 @@ check '[ "$(ndd)" = 0 ]' "restored while on the trial kernel"
 check 'last | grep -q "RESULT: rc=143; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
 check '! patched_left' "patched copy left"
 
-T=terminated-before-arming; mkphone ok; SAMPLE=30
+# ---- before arming (R4 S11): the RESULT line says "not armed" only after this
+# invocation read RECOVERY = 8763860c; a refusal never writes to the phone
+UNVERIFIED='RECOVERY MAY STILL BE ARMED (not verified in this run'
+VERIFIED_OK='RECOVERY not armed (verified normal in this run)'
+nowrite() { ! grep -qE "dd if=|rm -f" "$P/calls.log"; }
+
+T=terminated-before-arming-after-verify; mkphone ok; SAMPLE=30
 runw_kill M1_GO=1 TERM "$P/nvreads"
 SAMPLE=0
 check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
 check '[ $RC = 143 ]' "rc $RC"
-check 'last | grep -q "RESULT: rc=143; RECOVERY not armed"' "result line: $(last)"
+check 'last | grep -qF "RESULT: rc=143; $VERIFIED_OK"' "result line: $(last)"
 check '! started' "run-trial.sh started"
 check '[ $(nruns) = $runs0 ]' "run dir created"
+check 'nowrite' "wrote to the phone"
+
+T=terminated-before-verify; mkphone ok; touch "$P/slow_recovery_read"
+runw_kill M1_GO=1 TERM "$P/reading_recovery"
+check '[ $KILLSECS -le 10 ]' "reacted after $KILLSECS s"
+check '[ $RC = 143 ]' "rc $RC"
+check 'last | grep -qF "RESULT: rc=143; $UNVERIFIED"' "result line: $(last)"
+check '! started' "run-trial.sh started"
+check 'nowrite' "wrote to the phone"
+
+T=interrupted-before-verify; mkphone ok; touch "$P/slow_recovery_read"
+runw_kill M1_GO=1 INT "$P/reading_recovery"
+check '[ $RC = 130 ]' "rc $RC"
+check 'last | grep -qF "RESULT: rc=130; $UNVERIFIED"' "result line: $(last)"
+check 'nowrite' "wrote to the phone"
 
 T=no-go; mkphone ok; runw ""
 check '[ $RC = 1 ]' "rc $RC"
 check '[ ! -s "$P/calls.log" ]' "adb used without M1_GO"
 check 'has refused' "not refused"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
 T=nv-unstable; mkphone ok; echo "1048576 2222222222222222222222222222222222222222222222222222222222222222" > "$P/nv2"; runw M1_GO=1
 check '[ $RC = 1 ]' "rc $RC"
 check '! started' "run-trial.sh started"
 check '[ $(nruns) = $runs0 ]' "run dir created"
+check 'last | grep -qF "RESULT: rc=1; $VERIFIED_OK"' "result line: $(last)"
+check 'nowrite' "wrote to the phone"
 
-T=recovery-not-normal-before; mkphone ok; echo abcd > "$P/recovery"; runw M1_GO=1
+T=recovery-not-normal-before; mkphone ok; echo abcd > "$P/recovery"; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 1 ]' "rc $RC"
 check '! started' "run-trial.sh started"
+check 'has "RECOVERY is not the normal image before the trial: refusing"' "not refused"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check '[ "$(ndd)" = 0 ] && nowrite' "preflight refusal wrote to the phone"
+check '[ "$(cat $P/recovery)" = abcd ]' "RECOVERY changed"
+
+T=phone-unreachable-before; mkphone ok; rm -f "$P/online"; runw M1_GO=1
+check '[ $RC = 1 ]' "rc $RC"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check 'nowrite' "wrote to the phone"
+
+T=phone-not-on-4.9-before; mkphone ok; echo 6.12.0-crownlte > "$P/kernel"; runw M1_GO=1
+check '[ $RC = 1 ]' "rc $RC"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check '! grep -q "by-name/RECOVERY" "$P/calls.log" && nowrite' "touched RECOVERY off 4.9"
 
 T=run-trial-without-verified-restore; mkphone ok; RTF=$W/rt-no-verified-restore.sh; runw M1_GO=1; RTF=$W/run-trial.sh
 check '[ $RC = 1 ]' "rc $RC"
 check 'has "has no verified restore"' "not refused"
 check '! started' "run-trial.sh started"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
 T=run-trial-other-restore-image; mkphone ok; RTF=$W/rt-other-image.sh; runw M1_GO=1; RTF=$W/run-trial.sh
 check '[ $RC = 1 ]' "rc $RC"
 check '! started' "run-trial.sh started"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
 T=pack-tampered; mkphone ok; mkpack "$W/pack-t"; printf x >> "$W/pack-t/manifest.json"; PACK=$W/pack-t; runw M1_GO=1; PACK=$W/pack
 check '[ $RC = 1 ]' "rc $RC"
 check '! started' "run-trial.sh started"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
 T=pack-tail-not-zero; mkphone ok; mkpack "$W/pack-z"; printf x >> "$W/pack-z/recovery.img"; head -c 4095 /dev/zero >> "$W/pack-z/recovery.img"
-printf y | dd of="$W/pack-z/recovery.img" bs=1 seek=65000 conv=notrunc status=none
 (cd "$W/pack-z" && sha256sum recovery.img manifest.json > SHA256SUMS); PACK=$W/pack-z; runw M1_GO=1; PACK=$W/pack
 check '[ $RC = 1 ]' "rc $RC"
 check 'has "image tail is not zero padding"' "not refused"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+
+T=capture-script-missing; mkphone ok; CAPSAVE=1; mv "$W/cap.ps1" "$W/cap.ps1.away"; runw M1_GO=1; mv "$W/cap.ps1.away" "$W/cap.ps1"
+check '[ $RC = 1 ]' "rc $RC"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+
+# after a trial the RESULT line keeps its meaning
+T=success-result-text; mkphone ok; runw M1_GO=1
+check 'last | grep -qF "RESULT: rc=0; $VERIFIED_OK"' "result line: $(last)"
 
 if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
 echo "modem-m1-run-test: PASS $checks checks"

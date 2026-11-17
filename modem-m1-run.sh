@@ -28,7 +28,12 @@
 #    copy and runs step 4 if RECOVERY may be armed. The exit status is
 #    run-trial.sh's when it failed (any non-zero status: the M1 run failed),
 #    3 when RECOVERY could not be verified, 130/143 on INT/TERM, else 0.
-#    The last line is always "RESULT: ..." with the RECOVERY state.
+#    The last line is always "RESULT: ..." with the RECOVERY state:
+#    "RECOVERY not armed" only if this invocation read RECOVERY's sha256
+#    and found the normal image, after its own trial if it started one
+#    (R4 S11); otherwise "RECOVERY MAY STILL BE ARMED", including every
+#    refusal before that check (an earlier, interrupted M1 may have left its
+#    image). A preflight refusal never writes anything.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL and CROWNLTE_M1_SAMPLE_SECS exist
 # for the host test (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
@@ -60,7 +65,8 @@ if [ "${1:-}" = --make-record ]; then
 fi
 
 # ---- RECOVERY state -------------------------------------------------------
-ARMED=0		# 1: RECOVERY may hold the M1 image and its NV reference
+ARMED=0		# 1: this invocation started a trial and has not verified RECOVERY since
+VERIFIED=0	# 1: this invocation read RECOVERY = RESTORE (and flashed nothing since)
 PATCHED=	# the patched image copy on the PC (holds the reference)
 CHILD=		# run-trial.sh while it runs
 on_49() { # the phone answers adb and runs the 4.9 kernel
@@ -80,6 +86,7 @@ verify_recovery() {
 		if [ "$rh" = "$RESTORE" ]; then
 			$A shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
 			ARMED=0
+			VERIFIED=1
 			log "RECOVERY verified: the normal image (${RESTORE:0:8}); not armed"
 			return 0
 		fi
@@ -106,10 +113,13 @@ on_exit() {
 	if [ "$ARMED" = 1 ]; then
 		verify_recovery || { [ "$rc" = 0 ] && rc=3; }
 	fi
-	if [ "$ARMED" = 1 ]; then
+	# "not armed" only on a hash verification in this invocation (R4 S11)
+	if [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; then
+		log "RESULT: rc=$rc; RECOVERY not armed (verified normal in this run)"
+	elif [ "$ARMED" = 1 ]; then
 		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (M1 image + NV reference); restore it by hand (RUN-SHEET)"
 	else
-		log "RESULT: rc=$rc; RECOVERY not armed"
+		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (not verified in this run: an earlier M1 may have left its image); check it (RUN-SHEET)"
 	fi
 	exit "$rc"
 }
@@ -131,7 +141,12 @@ grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8
 grep -q "RECOVERY STILL ARMED" "$RT" || { log "$RT has no verified restore (EXIT trap): refusing"; exit 1; }
 
 on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
-[ "$(recovery_sha)" = "$RESTORE" ] || { log "RECOVERY is not the normal image before the trial: refusing"; exit 1; }
+if [ "$(recovery_sha)" = "$RESTORE" ]; then
+	VERIFIED=1
+else	# refused without any write; possibly an earlier M1's image (RUN-SHEET: restore by hand)
+	log "RECOVERY is not the normal image before the trial: refusing (nothing written; restore it by hand)"
+	exit 1
+fi
 nvref() { # prints "<size> <sha256>" of the 4.9 nv_data.bin, or nothing
 	$A shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'" | tr -d '\r'
 }
@@ -156,6 +171,7 @@ rm -f "$RUN/nvref.rec"
 	{ log "patched image check failed"; exit 1; }
 
 log "running run-trial.sh on $RUN (image = pack + NV reference record); RECOVERY armed until verified"
+VERIFIED=0	# from here RECOVERY may change: only a new verification counts
 ARMED=1
 "$RT" "$RUN" "$SECS" "$CAP" &
 CHILD=$!
