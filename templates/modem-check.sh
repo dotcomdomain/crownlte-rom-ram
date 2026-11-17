@@ -17,7 +17,8 @@
 #   - m1: by-name/RADIO a read-only 0440 root:radio block node, modem_state
 #     ONLINE at "late";
 #   - both: no rild/cbd line of an NV restore, rebuild or default-NV path
-#     in logcat or kmsg (counted, never printed).
+#     in logcat or kmsg (counted, never printed; a failed or empty capture
+#     FAILs, R2 S7).
 P=/mnt/vendor/efs
 STAGE=${1:-boot}
 MODEM=${2:-}
@@ -28,10 +29,19 @@ bad() { log "FAIL $1"; fail=$((fail + 1)); }
 # rild (libsec-ril-impl.so Nv::*) and cbd (check_nv_file, create_empty_nv)
 # lines of the NV restore / rebuild / default-NV paths (modem-1.md section 10)
 NV_FALLBACK='Create default Nv data|Create Def Nv failed|Def Nv restored|Nv restored|NvBackup rebuilt|check sum NvDataPath invalid|Nv checksum fail|No valid backup data|RFS_NV_RESTORE|IMEI_CERT_FAIL|create default NV|default nv file create fail|create NV\(|create_empty_nv|ERR! NV\(|nv not exist|EFS filesystem error'
+# The captured text stays in shell variables and is only counted, never
+# printed. A capture that fails, or that lacks the lines every capture has
+# (logcat's "beginning of main" header, this script's own kmsg line), means
+# the check is blind: "blind-*" FAILs instead of counting as 0 (R2 S7).
 nv_hits() {
-  a=$(logcat -d -b all 2>/dev/null | grep -cE "$NV_FALLBACK")
-  k=$(dmesg 2>/dev/null | grep -cE "$NV_FALLBACK")
-  echo $((${a:-0} + ${k:-0}))
+  L=$(logcat -d -b all 2>/dev/null) || { echo blind-logcat; return; }
+  case "$L" in *"beginning of main"*) ;; *) echo blind-logcat; return ;; esac
+  K=$(dmesg 2>/dev/null) || { echo blind-kmsg; return; }
+  case "$K" in *"crownlte-romram: modem-check"*) ;; *) echo blind-kmsg; return ;; esac
+  a=$(printf '%s\n' "$L" | grep -cE "$NV_FALLBACK")
+  k=$(printf '%s\n' "$K" | grep -cE "$NV_FALLBACK")
+  [ -n "$a" ] && [ -n "$k" ] || { echo blind-grep; return; }
+  echo $((a + k))
 }
 
 case "$MODEM" in
@@ -40,14 +50,22 @@ case "$MODEM" in
 esac
 
 if [ "$STAGE" = nv ]; then
-  # M1 NV watch: every 30 s until the 600 s deadline
+  # M1 NV watch, every 30 s until the 600 s deadline. Detection only: it
+  # starts at boot_completed and cannot prevent a first transmission; the
+  # NV reference match in PID1 (romram-nvref.h) is the barrier.
+  log "nv watch started (secondary check)"
   i=0
   while [ $i -lt 18 ]; do
     n=$(nv_hits)
-    if [ "$n" != 0 ]; then
-      log "FAIL NV fallback path seen ($n lines): M1 stops now (modem-1.md section 10)"
-      exit 1
-    fi
+    case "$n" in
+      0) ;;
+      blind*)
+        log "FAIL NV watch is blind ($n): M1 stops now"
+        exit 1 ;;
+      *)
+        log "FAIL NV fallback path seen ($n lines): M1 stops now (modem-1.md section 10.1)"
+        exit 1 ;;
+    esac
     sleep 30
     i=$((i + 1))
   done
@@ -149,8 +167,11 @@ case "$MODEM" in
     ;;
 esac
 N=$(nv_hits)
-log "NV fallback lines in logcat/kmsg: $N"
-[ "$N" = 0 ] || bad "NV fallback path seen ($N lines)"
+case "$N" in
+  0) log "NV fallback lines in logcat/kmsg: 0" ;;
+  blind*) bad "NV fallback lines cannot be counted ($N)" ;;
+  *) bad "NV fallback path seen ($N lines)" ;;
+esac
 
 if [ $fail = 0 ]; then log "PASS"; else log "FAIL $fail"; fi
 exit 0

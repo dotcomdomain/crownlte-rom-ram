@@ -23,10 +23,18 @@ gen_payload.py next to it, and of built MODEM ramdisk directories.
     fail with EROFS on both, the RUN-SHEET values are enforced per stage
     (ds_detect 2, simslotcount 2, 8 rmnet; m0 RADIO absent + OFFLINE; m1
     RADIO 0440 root:radio ro + ONLINE late), the NV fallback lines are
-    counted and fail the check, the nv watch exits 1 on a hit; no EFS
-    content and no logcat text is printed;
+    counted and fail the check, the nv watch exits 1 on a hit; a failed or
+    empty logcat/kmsg capture FAILs (R2 S7); no EFS content and no logcat
+    text is printed;
  V9 gen_payload.py and the built rc pass the stage to modem-check.sh and
-    (m1 only) run the nv watch with reboot_on_failure.
+    (m1 only) run the nv watch with reboot_on_failure;
+ V10 (R2 S6) M1 only: the NV reference barrier (romram-nvref.h) reads the
+    record in the last 4 KiB of the RECOVERY partition and the EFS copy's
+    nv_data.bin read-only, compares size and sha256 of the whole file, logs
+    no hash or size, and a failure ends the stage before RADIO exists;
+ V11 (R2 S6) modem-m1-run.sh: M1_GO gate, pack checksum, zero image tail,
+    4.9 only, two equal size/sha256 samples (the only values leaving the
+    phone; never printed), run-trial.sh unchanged, patched copy deleted.
 usage: modem-vehicle-check.py <romram.h> [<build-dir> m0|m1]...
        (romram-nvcheck.h, templates/modem-check.sh and gen_payload.py are
        read from the directory of <romram.h>)
@@ -57,7 +65,9 @@ for o in opens:
     if "node" in o:      # the real partition
         check("O_RDONLY" in o and "O_RDWR" not in o and "O_WRONLY" not in o,
               "V1 partition open not read-only: " + o)
-check(re.search(r"ioctl\(in, BLKROGET, &ro\) \|\| ro != 1", code) is not None, "V1 BLKROGET on the source")
+copyfn = re.search(r"static int rr_modem_ram_copy\(.*?\n\}\n", code, re.S)
+check(copyfn is not None and re.search(r"ioctl\(in, BLKROGET, &ro\) \|\| ro != 1", copyfn.group(0)) is not None,
+      "V1 BLKROGET on the source")
 check(not re.search(r"\b(O_WRONLY|O_TRUNC|BLKROSET\s*,\s*&zero|pwrite|BLKDISCARD|BLKZEROOUT)\b", code),
       "V1 write-capable call in the modem block")
 check("LO_FLAGS_READ_ONLY" in code, "V2 loop not read-only")
@@ -82,7 +92,8 @@ g = re.search(r'nv = rr_nv_check_path\(RR_EFS_DST "/nv_data.bin"\);\n#ifdef RR_M
               code, re.S)
 check(g is not None, "V7 NV guard call on the EFS copy's nv_data.bin not found")
 if g:
-    check(re.search(r"\tif \(nv\) \{\n.*?\n\t\treturn -EBADMSG;\n\t\}", g.group(1), re.S) is not None,
+    check(re.search(r'\tif \(nv\) \{\n\t\trr_log\("modem: NV guard FAIL[^;]*;\n\t\treturn -EBADMSG;\n\t\}',
+                    g.group(1)) is not None,
           "V7 M1 NV guard failure does not end the stage")
     check("return" not in g.group(2), "V7 M0 NV guard must log only")
     check(code.find("rr_nv_check_path") < code.find('rr_modem_ram_copy(nblk, "RADIO"'),
@@ -118,7 +129,8 @@ for want, msg in (('[ "$DS" = 2 ] || bad', "ds_detect"), ('[ "$SC" = 2 ] || bad'
                   ('[ "$RO" = 1 ] || bad', "m1 RADIO read-only"),
                   ('bad "by-name/RADIO missing in M1"', "m1 RADIO present"),
                   ('[ "$STAGE" != late ] || [ "$MS" = ONLINE ] || bad', "m1 ONLINE late"),
-                  ('[ "$N" = 0 ] || bad "NV fallback path seen', "NV fallback fails the check")):
+                  ('  *) bad "NV fallback path seen ($N lines)" ;;', "NV fallback fails the check"),
+                  ('  blind*) bad "NV fallback lines cannot be counted ($N)" ;;', "blind capture fails the check")):
     check(want in t, "V8 %s not enforced" % msg)
 nvl = re.search(r"NV_FALLBACK='([^']*)'", t)
 check(nvl is not None, "V8 NV fallback list missing")
@@ -128,15 +140,68 @@ need = ("Create default Nv data", "Create Def Nv failed", "Def Nv restored", "Nv
         "EFS filesystem error")
 for s in need:
     check(nvl is not None and s in nvl.group(1).split("|"), "V8 NV fallback list lacks %r" % s)
-check(re.search(r'logcat -d -b all 2>/dev/null \| grep -cE "\$NV_FALLBACK"', t) is not None and
-      re.search(r'dmesg 2>/dev/null \| grep -cE "\$NV_FALLBACK"', t) is not None, "V8 NV lines not counted")
-# every logcat/dmesg command (not the words in log text) ends in a count
-cmds = [l for l in t.splitlines() if re.search(r"(?:^|\$\(|[;|&(]\s*)\s*(?:logcat|dmesg)\s", l)]
-check(len(cmds) == 2 and all(re.search(r"\|\s*grep -cE ", l) for l in cmds), "V8 logcat/kmsg text printed")
+# R2 S7: the captures are checked; their text is only counted, never printed
+cmds = [l.strip() for l in t.splitlines() if re.search(r"(?:^|\$\(|[;|&(]\s*)\s*(?:logcat|dmesg)\s", l)]
+check(cmds == ['L=$(logcat -d -b all 2>/dev/null) || { echo blind-logcat; return; }',
+               'K=$(dmesg 2>/dev/null) || { echo blind-kmsg; return; }'], "V8 logcat/kmsg capture unchecked")
+check('case "$L" in *"beginning of main"*) ;; *) echo blind-logcat; return ;; esac' in t and
+      'case "$K" in *"crownlte-romram: modem-check"*) ;; *) echo blind-kmsg; return ;; esac' in t,
+      "V8 an empty capture is not blindness")
+check("a=$(printf '%s\\n' \"$L\" | grep -cE \"$NV_FALLBACK\")" in t and
+      "k=$(printf '%s\\n' \"$K\" | grep -cE \"$NV_FALLBACK\")" in t and
+      '[ -n "$a" ] && [ -n "$k" ] || { echo blind-grep; return; }' in t, "V8 NV lines not counted")
+uses = re.findall(r'[^\n]*"\$[LK]"[^\n]*', t)
+check(len(uses) == 4 and all(re.search(r'^\s*(?:case "\$[LK]" in|[ak]=\$\(printf \'%s\\n\' "\$[LK]" \| grep -cE )', u)
+                             for u in uses), "V8 logcat/kmsg text printed")
+check(re.search(r'blind\*\)\n\s*log "FAIL NV watch is blind \(\$n\): M1 stops now"\n\s*exit 1 ;;', t) is not None,
+      "V8 a blind nv watch does not exit 1")
 check(re.search(r'log "FAIL NV fallback path seen[^\n]*\n\s*exit 1', t) is not None, "V8 nv watch does not exit 1")
 check(not re.search(r"\b(cat|od|xxd|hexdump|strings|head|tail|dd|md5sum|sha\w*sum|base64|cp)\b[^\n|;]*"
                     r"(\$P/|/efs/|/mnt/vendor/efs/)", t), "V8 EFS file content read")
 check(re.search(r"\b(sha\w*sum|md5sum|xxd|od|hexdump|base64)\b", t) is None, "V8 content digests/dumps")
+
+# V10 the NV reference barrier (R2 S6), M1 only
+nrh = open(os.path.join(D, "romram-nvref.h")).read()
+nrc = re.sub(r"/\*.*?\*/", "", nrh, flags=re.S)
+gm = g.group(1) if g else ""
+check(re.search(r'\tnv = rr_modem_nvref\(nblk\);\n\tif \(nv\) \{\n\t\trr_log\("modem: NV reference FAIL[^;]*;\n\t\treturn -EBADMSG;\n\t\}',
+                gm) is not None, "V10 an NV reference failure does not end the M1 stage")
+check(gm.find("rr_nv_check_path") < 0 and gm.find("rr_modem_nvref(nblk)") >= 0 and
+      code.find("rr_modem_nvref(nblk)") < code.find('rr_modem_ram_copy(nblk, "RADIO"'),
+      "V10 the NV reference runs after RADIO is exposed")
+rf = re.search(r"#ifdef RR_MODEM_RADIO\n#include \"romram-nvref.h\"\n(.*?)\n#endif", code, re.S)
+check(rf is not None and 'strcmp(rr_blocks[i].partname, "RECOVERY")' in rf.group(1) and
+      "in = open(node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);" in rf.group(1) and
+      "ioctl(in, BLKROGET, &ro) || ro != 1" in rf.group(1) and
+      'open(RR_EFS_DST "/nv_data.bin", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)' in rf.group(1),
+      "V10 RECOVERY/nv_data.bin not read read-only, or the reader not M1-only")
+check(not re.search(r"\b(O_RDWR|O_WRONLY|O_CREAT|O_TRUNC)\b|\b(write|pwrite|unlink|rename|ftruncate|fopen)\s*\(", nrc),
+      "V10 the NV reference code can write")
+check("#define RR_NVREF_BLOCK\t4096" in nrc and '#define RR_NVREF_MAGIC\t"CROWNLTE-NVREF-1\\n"' in nrc and
+      "(off_t)(refbytes - RR_NVREF_BLOCK)" in nrc, "V10 record location/magic")
+check(re.search(r"\tif \(n != ref.size\)\n\t\treturn RR_NVREF_SIZE;\n\treturn strcmp\(hex, ref.sha\) \? RR_NVREF_MISMATCH : RR_NVREF_OK;", nrc)
+      is not None, "V10 the whole file (size and sha256) is not compared")
+gm_args = re.sub(r'"(?:\\.|[^"\\])*"', '""', gm)   # the log text itself is not an argument
+check(not re.search(r'rr_log\([^;]*(ref\.sha|\bhex\b|\bbytes\b|\bsize\b)', gm_args),
+      "V10 a hash or size is logged")
+
+# V11 the PC wrapper modem-m1-run.sh (R2 S6)
+wr = open(os.path.join(D, "modem-m1-run.sh")).read()
+wrc = "\n".join(l for l in wr.splitlines() if not l.lstrip().startswith("#"))
+for want, msg in (('[ "${M1_GO:-}" = 1 ] || {', "M1_GO gate"),
+                  ("sha256sum -c --quiet SHA256SUMS", "pack checksum"),
+                  ("[ \"$(tail -c 4096 \"$D/recovery.img\" | tr -d '\\000' | wc -c)\" = 0 ]", "zero tail"),
+                  ('[ "$R1" = "$R2" ] ||', "two equal samples"),
+                  ("case \"$K\" in 4.9.*) ;;", "4.9 only"),
+                  ('"$RT" "$RUN" "$SECS" "$CAP"', "run-trial.sh unchanged"),
+                  ('rm -f "$RUN/recovery.img"\nlog "run-trial.sh rc=', "patched image deleted"),
+                  ('cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$RUN/recovery.img"', "only the tail patched")):
+    check(want in wrc, "V11 modem-m1-run.sh: %s" % msg)
+su = re.findall(r"su -c '([^']*)'", wrc)
+check(len(su) == 1 and not re.search(r"\b(cat|cp|dd|od|xxd|base64|head|tail|adb pull)\b", su[0]) and
+      "sha256sum" in su[0] and "stat -c %s" in su[0], "V11 the phone command reads more than size and hash")
+check(not re.search(r"(log|echo|printf)[^\n]*\$\{?(NVSHA|R1|R2)\b", wrc), "V11 the NV hash is printed")
+check("pull" not in wrc, "V11 something is pulled off the phone")
 
 # V9 gen_payload.py
 for want, msg in (("/dev/crownlte/modem-check.sh boot {MODEM}", "boot stage arg"),
@@ -158,6 +223,9 @@ for i in range(2, len(sys.argv) - 1, 2):
     init = open(os.path.join(b, "init"), "rb").read()
     check((b"RADIO RAM copy on read-only loop" in init) == (stage == "m1"), "V6 %s: RADIO path" % b)
     check(b"EFS RAM copy on read-only loop" in init, "V6 %s: EFS path" % b)
+    check((b"modem: NV reference FAIL" in init) == (stage == "m1") and
+          (b"NV reference ok: nv_data.bin equals the 4.9 reference" in init) == (stage == "m1"),
+          "V10 %s: NV reference barrier only in m1" % b)
     check((b"modem: NV guard FAIL" in init) == (stage == "m1") and
           (b"NV guard (M0, log only)" in init) == (stage == "m0"), "V7 %s: NV guard variant" % b)
     rc = open(os.path.join(root, "init.diag.rc")).read()

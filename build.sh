@@ -31,6 +31,7 @@ if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture
 # MODEM=m0|m1: kernel Documentation/crownlte/modem-1.md (gen_payload.py checks the value)
 if [ -n "${MODEM:-}" ]; then
   cp "$SRC"/modem-m0-probe.c "$SRC"/romram-nvcheck.h "$SRC"/modem-nvcheck-test.c "$SRC"/modem-nvcheck-mutants.sh .
+  cp "$SRC"/romram-nvref.h "$SRC"/modem-nvref-test.c "$SRC"/modem-nvref-mutants.sh "$SRC"/modem-m1-run.sh .
   echo "MODEM=$MODEM"
 fi
 
@@ -109,9 +110,23 @@ if [ -n "${MODEM:-}" ]; then
   tail -n 1 nvcheck-test.log
   bash modem-nvcheck-mutants.sh . "$NVT/mut" > nvcheck-mutants.log 2>&1 || { cat nvcheck-mutants.log; exit 1; }
   tail -n 1 nvcheck-mutants.log
+  # the M1 NV reference barrier (romram-nvref.h, R2 S6), fed a record made by
+  # the PC wrapper modem-m1-run.sh for a random hash, then its mutation check
+  NVH=$(head -c 4096 /dev/urandom | sha256sum | cut -c1-64)
+  bash modem-m1-run.sh --make-record "$NVH" 1048576 "$NVT/nvref.rec"
+  gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+      -fno-sanitize-recover=all -fno-omit-frame-pointer -I. modem-nvref-test.c -o modem-nvref-test
+  ./modem-nvref-test "$NVT/test" "$NVT/nvref.rec" "$NVH" 1048576 > nvref-test.log 2>&1 ||
+    { cat nvref-test.log; exit 1; }
+  tail -n 1 nvref-test.log
+  bash modem-nvref-mutants.sh . . "$NVT/nrm" > nvref-mutants.log 2>&1 || { cat nvref-mutants.log; exit 1; }
+  tail -n 1 nvref-mutants.log
   rm -f "$NVT/mut/inc/romram-nvcheck.h" "$NVT/mut/inc/modem-nvcheck-test.c" "$NVT/mut/t" \
-        "$NVT/mut/run.log" "$NVT/mut/cc.log" "$NVT/mut/tmp/nv_data.bin" "$NVT/test/nv_data.bin"
-  rmdir "$NVT/test" "$NVT/mut/inc" "$NVT/mut/tmp" "$NVT/mut" "$NVT"
+        "$NVT/mut/run.log" "$NVT/mut/cc.log" "$NVT/mut/tmp/nv_data.bin" "$NVT/test/nv_data.bin" \
+        "$NVT/nvref.rec" "$NVT/test/recovery.img" "$NVT/nrm/inc/romram-nvref.h" \
+        "$NVT/nrm/inc/romram-nvcheck.h" "$NVT/nrm/inc/modem-nvref-test.c" "$NVT/nrm/t" \
+        "$NVT/nrm/run.log" "$NVT/nrm/cc.log" "$NVT/nrm/tmp/recovery.img" "$NVT/nrm/tmp/nv_data.bin"
+  rmdir "$NVT/test" "$NVT/mut/inc" "$NVT/mut/tmp" "$NVT/mut" "$NVT/nrm/inc" "$NVT/nrm/tmp" "$NVT/nrm" "$NVT"
 fi
 
 # 4. Static PID1.
@@ -163,7 +178,7 @@ find rootfs -exec touch -h -d @0 {} +
 (cd rootfs; find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' | (echo .; cat) |
    cpio -o -H newc --reproducible --owner=0:0 2>/dev/null) | gzip -n -9 > diagnostic-initramfs.cpio.gz
 (cd rootfs; find . -type f | LC_ALL=C sort | xargs sha256sum) > rootfs-SHA256SUMS
-sha256sum init.c romram.h $(ls romram-nvcheck.h 2>/dev/null) romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
+sha256sum init.c romram.h $(ls romram-nvcheck.h romram-nvref.h modem-m1-run.sh 2>/dev/null) romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
   payload/crownlte/manifest.txt $(ls payload/crownlte/efs-ro/list 2>/dev/null) > SHA256SUMS
 cat SHA256SUMS
 echo BUILD-OK

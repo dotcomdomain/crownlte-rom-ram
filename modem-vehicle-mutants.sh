@@ -8,13 +8,13 @@ H=$1; W=$2; C=$(dirname "$0")/modem-vehicle-check.py
 S=$(dirname "$H")
 mkdir -p "$W/src/templates"
 fresh() {
-	cp "$S/romram.h" "$S/romram-nvcheck.h" "$S/gen_payload.py" "$W/src/"
+	cp "$S/romram.h" "$S/romram-nvcheck.h" "$S/romram-nvref.h" "$S/modem-m1-run.sh" "$S/gen_payload.py" "$W/src/"
 	cp "$S/templates/modem-check.sh" "$W/src/templates/"
 }
 fresh
 python3 -I "$C" "$W/src/romram.h" > "$W/base.log" || { cat "$W/base.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/base.log")"
-R=romram.h; N=romram-nvcheck.h; T=templates/modem-check.sh; G=gen_payload.py
+R=romram.h; N=romram-nvcheck.h; T=templates/modem-check.sh; G=gen_payload.py; F=romram-nvref.h; P=modem-m1-run.sh
 MUT=(
 "rdwr-source|$R|s/in = open\(node, O_RDONLY \| O_CLOEXEC \| O_NOFOLLOW\);/in = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW);/g"
 "no-blkroget|$R|s/ioctl\(in, BLKROGET, &ro\) \|\| ro != 1 \|\| //"
@@ -49,9 +49,29 @@ MUT=(
 "check-m1-online-free|$T|s/\[ \"\\\$STAGE\" != late \] \|\| \[ \"\\\$MS\" = ONLINE \] \|\| bad[^\n]*\n//"
 "check-m1-radio-mode-free|$T|s/\[ \"\\\$RS\" = \"440 root:radio\" \] \|\| bad[^\n]*\n//"
 "check-nv-list-short|$T|s/Def Nv restored\|//"
-"check-nv-hits-ignored|$T|s/\[ \"\\\$N\" = 0 \] \|\| bad[^\n]*\n//"
+"check-nv-hits-ignored|$T|s/  \*\) bad \"NV fallback path seen \(\\\$N lines\)\" ;;/  *) ;;/"
+"check-blind-ignored|$T|s/  blind\*\) bad \"NV fallback lines cannot be counted \(\\\$N\)\" ;;/  blind*) ;;/"
+"check-nv-watch-blind-continues|$T|s/(log \"FAIL NV watch is blind[^\n]*\n\s*)exit 1 ;;/\1;;/"
+"check-logcat-capture-unchecked|$T|s/L=\\\$\(logcat -d -b all 2>\/dev\/null\) \|\| \{ echo blind-logcat; return; \}/L=\\\$(logcat -d -b all 2>\/dev\/null)/"
+"check-kmsg-capture-unchecked|$T|s/K=\\\$\(dmesg 2>\/dev\/null\) \|\| \{ echo blind-kmsg; return; \}/K=\\\$(dmesg 2>\/dev\/null)/"
+"check-empty-capture-ok|$T|s/\*\) echo blind-logcat; return ;; esac/*) ;; esac/"
+"check-grep-failure-ok|$T|s/  \[ -n \"\\\$a\" \] && \[ -n \"\\\$k\" \] \|\| \{ echo blind-grep; return; \}\n//"
+"nvref-nonfatal|$R|s/rr_nvref_reason\(nv\)\);\n\t\treturn -EBADMSG;/rr_nvref_reason(nv));/"
+"nvref-skipped|$R|s/\tnv = rr_modem_nvref\(nblk\);/\tnv = 0;/"
+"nvref-no-roget|$R|s/ioctl\(in, BLKROGET, &ro\) \|\| ro != 1 \|\| ioctl\(in, BLKGETSIZE64, &bytes\)\) \{\n\t\tclose\(in\);\n\t\treturn RR_NVREF_READ;/ioctl(in, BLKGETSIZE64, \&bytes)) {\n\t\tclose(in);\n\t\treturn RR_NVREF_READ;/"
+"nvref-m0-too|$R|s/#ifdef RR_MODEM_RADIO\n#include \"romram-nvref.h\"/#include \"romram-nvref.h\"\n#ifdef RR_MODEM_RADIO/"
+"nvref-size-only|$F|s/\treturn strcmp\(hex, ref.sha\) \? RR_NVREF_MISMATCH : RR_NVREF_OK;/\treturn RR_NVREF_OK;/"
+"nvref-hash-logged|$R|s/RADIO withheld, M1 stops here \(no CP boot\)\",\n\t\t       rr_nvref_reason\(nv\)\);/RADIO withheld, M1 stops here (no CP boot) %s\",\n\t\t       rr_nvref_reason(nv), ref.sha);/"
+"nvref-writable|$F|s/#include <unistd.h>/#include <unistd.h>\n#define RR_NVREF_TOUCH(f) open(f, O_RDWR)/"
+"wrapper-no-go-gate|$P|s/\[ \"\\\$\{M1_GO:-\}\" = 1 \] \|\| \{[^\n]*\n//"
+"wrapper-single-sample|$P|s/\[ \"\\\$R1\" = \"\\\$R2\" \] \|\|[^\n]*\n//"
+"wrapper-tail-unchecked|$P|s/\[ \"\\\$\(tail -c 4096 [^\n]*\n//"
+"wrapper-hash-printed|$P|s/sha256 kept out of logs\)\"/sha256 \\\$NVSHA)\"/"
+"wrapper-image-kept|$P|s/rm -f \"\\\$RUN\/recovery.img\"\nlog \"run-trial.sh rc=/log \"run-trial.sh rc=/"
+"wrapper-pulls-file|$P|s/sha256sum \\\\\\\$f \| cut -c1-64/cat \\\\\\\$f/"
 "check-nv-watch-no-exit|$T|s/(log \"FAIL NV fallback path seen[^\n]*\n\s*)exit 1/\1exit 0/"
-"check-logcat-printed|$T|s/a=\\\$\(logcat -d -b all 2>\/dev\/null \| grep -cE \"\\\$NV_FALLBACK\"\)/a=\\\$(logcat -d -b all 2>\/dev\/null | grep -E \"\\\$NV_FALLBACK\")/"
+"check-logcat-printed|$T|s/a=\\\$\(printf '%s\\\\n' \"\\\$L\" \| grep -cE \"\\\$NV_FALLBACK\"\)/a=\\\$(printf '%s\\\\n' \"\\\$L\" | grep -E \"\\\$NV_FALLBACK\")/"
+"check-logcat-echoed|$T|s/(  a=\\\$\(printf)/  echo \"\\\$L\" > \/dev\/kmsg\n\1/"
 "check-efs-content-read|$T|s/(log \"ok \\\$P\/\\\$f present)/log \"\\\$(head -c 16 \\\$P\/\\\$f)\"\n    \1/"
 "gen-no-stage-arg|$G|s/modem-check.sh boot \{MODEM\}/modem-check.sh boot/"
 "gen-nv-watch-no-reboot|$G|s/    reboot_on_failure reboot,crownlte-modem-nv\n//"

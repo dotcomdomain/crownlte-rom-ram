@@ -1245,10 +1245,14 @@ done:
  *    whole copy (sha256) and the kernel calibration feeds read from it; the
  *    file bytes are not in the ramdisk and efs-ro.sh does not run.
  *  - the NV guard (romram-nvcheck.h): rild's own check of nv_data.bin on
- *    the copy. M1: a failure ends the ROM stage before RADIO exists, so the
- *    CP can only ever get the phone's own valid NV (a default or restored
- *    NV cannot be written to the read-only copy, and cbd would hand the CP
- *    an invalid file). M0: logged only, so that M0 shows the M1 verdict.
+ *    the copy, a RIL compatibility check only (an all-zero file passes it).
+ *    M1: a failure ends the ROM stage before RADIO exists. M0: logged only.
+ *  - M1 only, the NV reference barrier (romram-nvref.h, Sol R2 S6): the
+ *    copy's nv_data.bin must equal (size and sha256 of the whole file) the
+ *    reference modem-m1-run.sh took on the running 4.9 phone and put in the
+ *    last 4 KiB of the flashed RECOVERY image; otherwise the stage ends
+ *    before RADIO exists, so no CP is powered. The CP can therefore only get
+ *    the NV the 4.9 modem was running with.
  * M1 only (RR_MODEM_RADIO):
  *  - RADIO (CP firmware, D2): the same read-only RAM copy, exposed as the
  *    container block node by-name/RADIO (0440 root:radio) on a read-only
@@ -1343,6 +1347,52 @@ done:
 	return error;
 }
 
+#ifdef RR_MODEM_RADIO
+#include "romram-nvref.h"
+/*
+ * The NV reference barrier (romram-nvref.h, Sol R2 S6): the record in the
+ * last 4 KiB of this trial's own RECOVERY partition (unique GPT PARTNAME,
+ * BLKROGET 1, opened O_RDONLY), put there by modem-m1-run.sh from the
+ * running 4.9 phone, against the EFS RAM copy's nv_data.bin (whole file).
+ * Returns an RR_NVREF_* verdict; RR_NVREF_OK only on an exact match.
+ */
+static int rr_modem_nvref(int nblk)
+{
+	const struct rr_blk *x = NULL;
+	unsigned long long bytes = 0;
+	char node[64];
+	struct stat st;
+	int in, nvfd, ro = 0, v;
+
+	for (int i = 0; i < nblk; i++)
+		if (rr_blocks[i].partition && !strcmp(rr_blocks[i].partname, "RECOVERY")) {
+			if (x)
+				return RR_NVREF_READ;
+			x = &rr_blocks[i];
+		}
+	if (!x)
+		return RR_NVREF_READ;
+	snprintf(node, sizeof(node), "/dev/%s", x->name);
+	in = open(node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (in < 0)
+		return RR_NVREF_READ;
+	if (fstat(in, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != makedev(x->major, x->minor) ||
+	    ioctl(in, BLKROGET, &ro) || ro != 1 || ioctl(in, BLKGETSIZE64, &bytes)) {
+		close(in);
+		return RR_NVREF_READ;
+	}
+	nvfd = open(RR_EFS_DST "/nv_data.bin", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (nvfd < 0) {
+		close(in);
+		return RR_NVREF_READ;
+	}
+	v = rr_nvref_verify(in, bytes, nvfd);
+	close(nvfd);
+	close(in);
+	return v;
+}
+#endif
+
 static int rr_modem_setup(int nblk)
 {
 	char hash[65], lnode[64];
@@ -1379,7 +1429,15 @@ static int rr_modem_setup(int nblk)
 		       rr_nv_reason(nv));
 		return -EBADMSG;
 	}
-	rr_log("modem: NV guard ok: nv_data.bin passes rild's NV check (M1 may boot the CP)");
+	rr_log("modem: NV guard ok: nv_data.bin passes rild's NV check (RIL compatibility)");
+	/* the barrier: exactly the nv_data.bin the 4.9 modem was running with */
+	nv = rr_modem_nvref(nblk);
+	if (nv) {
+		rr_log("modem: NV reference FAIL (%s): RADIO withheld, M1 stops here (no CP boot)",
+		       rr_nvref_reason(nv));
+		return -EBADMSG;
+	}
+	rr_log("modem: NV reference ok: nv_data.bin equals the 4.9 reference (size and sha256); RADIO may be exposed");
 #else
 	rr_log("modem: NV guard (M0, log only): nv_data.bin %s rild's NV check (%s)",
 	       nv ? "FAILS" : "passes", rr_nv_reason(nv));
