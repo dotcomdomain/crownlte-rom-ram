@@ -1244,6 +1244,11 @@ done:
  *  - with an EFS_RO_DIR list: the listed files are only CHECKED against the
  *    whole copy (sha256) and the kernel calibration feeds read from it; the
  *    file bytes are not in the ramdisk and efs-ro.sh does not run.
+ *  - the NV guard (romram-nvcheck.h): rild's own check of nv_data.bin on
+ *    the copy. M1: a failure ends the ROM stage before RADIO exists, so the
+ *    CP can only ever get the phone's own valid NV (a default or restored
+ *    NV cannot be written to the read-only copy, and cbd would hand the CP
+ *    an invalid file). M0: logged only, so that M0 shows the M1 verdict.
  * M1 only (RR_MODEM_RADIO):
  *  - RADIO (CP firmware, D2): the same read-only RAM copy, exposed as the
  *    container block node by-name/RADIO (0440 root:radio) on a read-only
@@ -1256,6 +1261,7 @@ done:
 #error "MODEM builds cannot be combined with TEE_T2"
 #endif
 #include <linux/loop.h>
+#include "romram-nvcheck.h"
 
 #define RR_MODEM_DIR "/crownlte-modem"
 #define RR_MODEM_EFS_MAX (64ULL << 20)
@@ -1341,7 +1347,7 @@ static int rr_modem_setup(int nblk)
 {
 	char hash[65], lnode[64];
 	unsigned long long bytes = 0;
-	int num, error;
+	int num, error, nv;
 
 	if ((error = rr_mkdirs(RR_MODEM_DIR, 0700)))
 		return error;
@@ -1364,6 +1370,20 @@ static int rr_modem_setup(int nblk)
 		return error;
 	rr_log("modem: EFS RAM copy on read-only loop%d, ext4 ro,noload at /mnt/vendor/efs: bytes=%llu sha256=%s (contents stay in RAM)",
 	       num, bytes, hash);
+
+	/* the NV guard: verdict and reason class only, no length, sum or byte */
+	nv = rr_nv_check_path(RR_EFS_DST "/nv_data.bin");
+#ifdef RR_MODEM_RADIO
+	if (nv) {
+		rr_log("modem: NV guard FAIL: nv_data.bin fails rild's NV check (%s): RADIO withheld, M1 stops here (no CP boot)",
+		       rr_nv_reason(nv));
+		return -EBADMSG;
+	}
+	rr_log("modem: NV guard ok: nv_data.bin passes rild's NV check (M1 may boot the CP)");
+#else
+	rr_log("modem: NV guard (M0, log only): nv_data.bin %s rild's NV check (%s)",
+	       nv ? "FAILS" : "passes", rr_nv_reason(nv));
+#endif
 
 #ifdef RR_MODEM_RADIO
 	num = rr_modem_ram_copy(nblk, "RADIO", RR_MODEM_RADIO_MAX, RR_MODEM_DIR "/radio.img", hash, &bytes);

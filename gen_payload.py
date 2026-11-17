@@ -717,6 +717,17 @@ service crownlte_modem_probe /dev/crownlte/modem-m0-probe
     disabled
     oneshot
 ''' if MODEM == 'm0' else '')
+        # M1: the NV watch ends the stage (namespace reboot, then the usual
+        # return to 4.9) on any rild/cbd NV restore or default-NV line
+        nv_svc = ('''
+service crownlte_modem_nv_watch /system/bin/sh /dev/crownlte/modem-check.sh nv m1
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+    reboot_on_failure reboot,crownlte-modem-nv
+''' if MODEM == 'm1' else '')
         with (pay / 'init.diag.rc').open('a') as f:
             f.write(f'''
 # MODEM={MODEM}: modem trial (kernel Documentation/crownlte/modem-1.md). PID1
@@ -726,22 +737,22 @@ service crownlte_modem_probe /dev/crownlte/modem-m0-probe
 on property:sys.boot_completed=1
     start crownlte_modem_check
     start crownlte_modem_check_late
-{"    start crownlte_modem_probe" if MODEM == 'm0' else ""}
+{"    start crownlte_modem_probe" if MODEM == 'm0' else "    start crownlte_modem_nv_watch"}
 
-service crownlte_modem_check /system/bin/sh /dev/crownlte/modem-check.sh boot
+service crownlte_modem_check /system/bin/sh /dev/crownlte/modem-check.sh boot {MODEM}
     user root
     group root system radio log readproc
     seclabel u:r:su:s0
     disabled
     oneshot
 
-service crownlte_modem_check_late /system/bin/sh -c "sleep 300; /system/bin/sh /dev/crownlte/modem-check.sh late"
+service crownlte_modem_check_late /system/bin/sh -c "sleep 300; /system/bin/sh /dev/crownlte/modem-check.sh late {MODEM}"
     user root
     group root system radio log readproc
     seclabel u:r:su:s0
     disabled
     oneshot
-{probe_svc}''')
+{probe_svc}{nv_svc}''')
     if shub_pins:
         (pay / 'shub-pins').write_text(shub_pins)
     extra = (' androidboot.crownlte_showcase=1' if SHOWCASE else '') + (' androidboot.crownlte_adb=1' if ADB else '')

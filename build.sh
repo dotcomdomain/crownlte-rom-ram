@@ -29,7 +29,10 @@ cp "$SRC"/romram-handshake.h "$SRC"/romram-cache.h "$SRC"/romram-handshake-test.
 cp -r "$SRC"/templates .
 if [ "${TEE_T2:-0}" = 1 ]; then cp "$SRC"/tee-t2-run.c "$SRC"/t2-seccomp-fixture.c .; fi
 # MODEM=m0|m1: kernel Documentation/crownlte/modem-1.md (gen_payload.py checks the value)
-if [ -n "${MODEM:-}" ]; then cp "$SRC"/modem-m0-probe.c .; echo "MODEM=$MODEM"; fi
+if [ -n "${MODEM:-}" ]; then
+  cp "$SRC"/modem-m0-probe.c "$SRC"/romram-nvcheck.h "$SRC"/modem-nvcheck-test.c "$SRC"/modem-nvcheck-mutants.sh .
+  echo "MODEM=$MODEM"
+fi
 
 # 1. Composite read-only root from the partition backups (as the phone mounts them).
 if ! mountpoint -q "$TR"; then
@@ -95,6 +98,22 @@ if [ -f "$EL" ]; then rm -rf -- "$EFS_OK" "$EFS_BAD"; fi
 if [ $rc != 0 ]; then grep -v '^  log:' host-test.log; exit $rc; fi
 cat host-test.log | grep -v '^  log:'
 
+# 3c. MODEM: host test of the NV guard (romram-nvcheck.h), then its mutation
+# check; synthetic 1 MiB files in a RAM directory (no phone data).
+if [ -n "${MODEM:-}" ]; then
+  NVT=/dev/shm/crownlte-romram-nvcheck
+  mkdir "$NVT" "$NVT/test"
+  gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+      -fno-sanitize-recover=all -fno-omit-frame-pointer -I. modem-nvcheck-test.c -o modem-nvcheck-test
+  ./modem-nvcheck-test "$NVT/test" > nvcheck-test.log 2>&1 || { cat nvcheck-test.log; exit 1; }
+  tail -n 1 nvcheck-test.log
+  bash modem-nvcheck-mutants.sh . "$NVT/mut" > nvcheck-mutants.log 2>&1 || { cat nvcheck-mutants.log; exit 1; }
+  tail -n 1 nvcheck-mutants.log
+  rm -f "$NVT/mut/inc/romram-nvcheck.h" "$NVT/mut/inc/modem-nvcheck-test.c" "$NVT/mut/t" \
+        "$NVT/mut/run.log" "$NVT/mut/cc.log" "$NVT/mut/tmp/nv_data.bin" "$NVT/test/nv_data.bin"
+  rmdir "$NVT/test" "$NVT/mut/inc" "$NVT/mut/tmp" "$NVT/mut" "$NVT"
+fi
+
 # 4. Static PID1.
 T2_CFLAGS=()
 if [ "${TEE_T2:-0}" = 1 ]; then
@@ -144,7 +163,7 @@ find rootfs -exec touch -h -d @0 {} +
 (cd rootfs; find . -mindepth 1 | LC_ALL=C sort | sed 's|^\./||' | (echo .; cat) |
    cpio -o -H newc --reproducible --owner=0:0 2>/dev/null) | gzip -n -9 > diagnostic-initramfs.cpio.gz
 (cd rootfs; find . -type f | LC_ALL=C sort | xargs sha256sum) > rootfs-SHA256SUMS
-sha256sum init.c romram.h romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
+sha256sum init.c romram.h $(ls romram-nvcheck.h 2>/dev/null) romram-sha256.h romram-handshake.h romram-cache.h gen_payload.py templates/* init diagnostic-initramfs.cpio.gz \
   payload/crownlte/manifest.txt $(ls payload/crownlte/efs-ro/list 2>/dev/null) > SHA256SUMS
 cat SHA256SUMS
 echo BUILD-OK
