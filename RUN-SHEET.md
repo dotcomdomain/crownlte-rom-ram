@@ -1752,13 +1752,24 @@ When the plan is done:
 - line 1 of `sleep_ok evidence` has `verdict=PASS`: the third sleep was deep, the deadline alarm
   woke it, `reason=deadline` (the existing build-47 criteria in the SLEEP_OK section above).
   `older=` on line 2 should show the two plan sleeps (`single/s2idle ...`, `single/deep-slept ...`).
-- Charging came back: after step 2,
-  `G-CHG-RESTART: charger restarted after CHG_DTLS b (4.9 set_charger_state off/on), restarts=N`,
-  or `charger wdt kick: resumed`, and no `kick_dead`-type stop:
-  - no `charger wdt kick: stopped: CNFG_06 bits 7:2 changed since probe`;
-  - no `... CHGPROT locked ...`.
-  Such a stop is safe (charging just stops for the boot) but must be reported: it would mean the
-  charger watchdog expiry changed CNFG_06.
+- Charging came back (Sol sleepu R1 S1: a resumed kick alone is NOT enough), all of:
+  - after step 2's `PM: suspend exit`, a successful restart line:
+    `G-CHG-RESTART: charger restarted after CHG_DTLS ... restarts=N` or
+    `G-CHG-RESTART: CHG set again (...)`;
+  - after that restart line, a fresh sample confirming charging: a later
+    `healthd: battery ... st=2 ... chg=u` line (st=2 = charging, chg=u = USB);
+  - none of the restart-failure lines after step 2:
+    `G-CHG-RESTART: charger restart (CHG_DTLS ...) failed`,
+    `G-CHG-RESTART: setting CHG again (...) failed`.
+  `charger wdt kick: resumed` may appear but proves nothing on its own: it is printed before the
+  restart is attempted.
+- Report separately (each is safe, charging just stays off for the boot, but each is a finding and
+  makes the charging item FAIL, not the sleep items):
+  - a permanent kick fault: `CNFG_06 bits 7:2 changed since probe`, `CNFG_06 bits 7:2 changed by the
+    kick`, or `CNFG_06 CHGPROT locked` (would mean the charger watchdog expiry changed CNFG_06);
+  - a chg-49 safety stop: `chg-49: no safe charger state could be verified` or
+    `chg-49: ... during the recovery: no kick and no CHG-on for the rest of the boot`;
+  - a restart failure line from the list above.
 
 **INCONCLUSIVE** (report; no verdict on that item; rerun the same pack):
 - **Summary `verdict=INCONCLUSIVE`.** The step's reason names the gap:
