@@ -1610,10 +1610,15 @@ reboots about 30 s later). integration-16.md section 0 has the details.
      `reset into LPM (INFORM2 0)`;
    - the phone resets into the LPM charging screen (lpm.jpg, then the battery animation), not
      into Lineage and not into the trial.
-4. **Still charging after more than 2 min** (past the MAX77705 charger watchdog, 80 s):
-   - wait 3 min, then press Power once: the battery animation shows charging;
-   - after 10 min the percentage has risen;
-   - with a USB meter: current flows at 3 min.
+4. **Still charging after more than 2 min** (past the MAX77705 charger watchdog, 80 s).
+   Precondition: start P2 with the battery between 20 % and 85 % and the phone at room temperature
+   (not warm from a long run), so neither full-charge termination nor the 4.9 temperature policy
+   can legitimately stop charging. Two separate verdicts:
+   - **LPM operational:** wait 3 min, then press Power once: the LPM screen responds and shows the
+     battery animation (this alone does not prove current is flowing);
+   - **actively charging:** with a USB meter, current flows at 3 min and still at 10 min; without
+     a meter, the percentage has risen after 10 min. If the battery was outside 20-85 % or warm,
+     a flat percentage is inconclusive, not a FAIL.
 5. Optional 4.9 reference for P3: still in LPM, unplug. The charger UI powers off (4.9 PS_HOLD,
    REBOOT_MODE now 0). Plug back in: LPM charging should start. Note what happens.
 6. Long-press Power: Lineage boots. `run-trial.sh` restores RECOVERY.
