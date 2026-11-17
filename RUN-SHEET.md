@@ -1077,3 +1077,101 @@ Build: `ADB=1 ADB_ROOT=1 ADB_PUBKEY=rom-ram/adb-host-key/adbkey.pub
 EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`.
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
+
+## modem: M0 (unattended) and M1 (2026-11-17, build-only)
+
+Kernel `crownlte-modem-1` `9e56c5b06` (Documentation/crownlte/modem-1.md), Image `24348132`. It
+is the int16 kernel plus the 4.9 modem_v1 port; the trial base is the int16 one (int14 r6 trial).
+Ramdisks build-61 (MODEM=m0) and build-62 (MODEM=m1), from rom-ram `modem-m0m1` `b364669` (build-41
++ MODEM).
+
+| Pack (PC: `trial-romram-20261104\<name>`) | Gate | Run |
+|---|---|---|
+| `modem-m0` (recovery `5ea23b8f`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; no RADIO | **unattended**, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
+| `modem-m1` (recovery `b2177522`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy; EFS read-only RAM copy | **attended. Do not run until modem-m0 has PASSED and Sol has approved the M1 code** (owner D1) |
+
+Both packs: 600 s deadline, ADB over NCM (ADB=1, adb root), the usual return to 4.9 Lineage and the
+RECOVERY restore (`8763860c`). Nothing in M0 or M1 writes the phone's storage:
+- EFS and RADIO are RAM copies on read-only loop devices; the real partitions are only read (BLKROSET=1);
+- the UFS SCSI write guard stays armed.
+
+**Privacy rules for every capture and note:**
+- never copy EFS files, `nv_data.bin`, `factory.prop` contents, the IMEI or modem payload bytes
+  off the phone;
+- the kernel logs no payload, and `modem-check.sh` logs metadata only (mounts, sizes, states);
+- logcat may carry RIL text: grep it on the phone or on the PC for the listed strings only; do not
+  publish it.
+
+### M0: how to run (unattended)
+1. Pre-checks as for every ROM-RAM trial (adb `device`, screen off, no call, battery 30 % or more,
+   BOOT untouched).
+2. Flash `modem-m0\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly as
+   the int16 packs. No serial input is needed besides the usual `CROWNLTE-UFS-READY-1`.
+3. Let it run to the deadline (600 s) and return to Lineage. `run-trial.sh` restores RECOVERY.
+4. Keep `kmsg-serial.txt` and the pstore tail. If adb answered during the run, also keep:
+   `adb shell 'su -c "dmesg"' | grep -E "mif:|mcu_ipc|shm_ipc|modem|PMUCAL|SError|Internal error"`
+   and, on the phone, the logcat greps of M0 #16-#17 (cbd, rild).
+
+### M0: verdict
+Judge each line of modem-1.md section 9 "M0" (#1-#19).
+- **PASS** needs all of these:
+  - `discovery: CP_CTRL_NS ... status 0` and `CP_CTRL_S ... status 0`;
+  - `RESET_SEQUENCER_STATUS = 0x00000000` and `CP_STAT = 0x00000001`;
+  - the mailbox snapshot printed without a hang;
+  - `modem: EFS RAM copy on read-only loop... sha256=<h>`;
+  - `modem-check[boot] PASS` with `ds_detect=2`;
+  - `modem-m0-probe: PASS 41`, and the phone kept running after the CP_UPLOAD line (D5);
+  - no CP power-on line, no SError.
+- **FAIL:** any of these:
+  - `CP first Init!`, `PMUCAL: smc_write`, `AP2CP_CFG` or `CP_CPU will work`;
+  - an SError, abort or panic;
+  - a probe `FAIL`;
+  - EFS not on the read-only loop copy;
+  - the stage stopping at `modem-efs-radio`.
+- **Record:**
+  - the CP memory map variant (M0 #2);
+  - the `CP_CTRL_NS/S` values;
+  - the EFS copy sha256 (compare it across two M0 runs; it must not change);
+  - whether `modem: efs-ro list: 24 files match` or a mismatch line appeared.
+- A watchdog reset during discovery (an unclocked read) also returns to 4.9 by itself: report the
+  last `discovery:` line.
+
+### M1: before running
+- modem-m0 PASSED (two runs, equal EFS sha256) and Sol approved the M1 code. Owner present.
+- SIM in slot 1 (D11) or no SIM; no calls, no SMS, never dial emergency numbers. The CP may register
+  on the network (rild runs): that is expected.
+- The CP runs from the phone's own RADIO (RAM copy). EFS stays read-only, so rild's NV writes fail
+  with EROFS (`NvBackup backup failed` and similar are expected).
+
+### M1: how to run (attended)
+1. As M0 steps 1-3 with `modem-m1\recovery.img`. Watch the screen; Lineage boots as usual.
+2. During the run, keep `adb shell 'su -c "cat /sys/devices/platform/10000.mif_pdata/modem_state;
+   grep -E \"mcu_ipc|cp_fail|cp_wdt\" /proc/interrupts"'` once after boot and once after 5 min.
+3. Keep `kmsg-serial.txt`, the pstore tail and the dmesg grep of M0 step 4.
+4. On the phone, check logcat for the forbidden strings of modem-1.md M1 #16. Report only "found"
+   or "not found" per string, never the surrounding text.
+
+### M1: verdict
+Judge each line of modem-1.md section 9 "M1" (#1-#17) against LOG49.
+- **PASS:**
+  - TOC lines identical to LOG49:924-927;
+  - `return_value=0x0000000b(CP_NOT_WORKING)` then `0x00000000(CP_NO_ERROR)`;
+  - `AP2CP_CFG` 0 to 1, `cp_status=1`, `0xA00D` and `0xAF00`;
+  - `INIT_START`, `PIF_INIT_DONE`, `CP_START` and `state changed (BOOTING -> ONLINE)`;
+  - `Boot up process done!!!`;
+  - the MIF clock table with 8 levels, and `INIT_END` sent;
+  - 10 min stable (no `CP_FAIL`/`CP_WDOG`/`CRASH_*`/SError), `modem_state` ONLINE in
+    `modem-check[late]`;
+  - `ss310ap_shutdown` `+++`/`---` at the return reboot;
+  - none of the forbidden NV strings.
+- **FAIL / stop:**
+  - an SMC error code other than 0xb at mode 2;
+  - an SError (protected memory touched);
+  - a CP_FAIL during boot, or a CP crash loop;
+  - a mailbox interrupt storm (`/proc/interrupts` climbing by thousands per second while idle);
+  - any forbidden NV string.
+- The phone returns to 4.9 at the deadline in every case.
+- **Record:**
+  - the RADIO copy sha256 (equal on every run);
+  - the SMC return codes and their times;
+  - the time from BOOT_OFF to ONLINE.
