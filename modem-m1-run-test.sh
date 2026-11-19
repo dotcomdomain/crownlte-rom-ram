@@ -21,12 +21,29 @@ cat > "$W/adb" <<'EOF'
 P=$PHONE
 echo "adb $*" >> "$P/calls.log"
 echo "${ANDROID_SERIAL-unset}" >> "$P/serial.log"	# R11: every call pinned to the 4.9 phone
+J=/data/local/tmp/trial-journal
 case "$1" in
-get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo "error: no devices" >&2; exit 1 ;;
+get-state) [ -e "$P/hang_getstate" ] && sleep 100; [ -e "$P/online" ] && { echo device; exit 0; }; echo "error: no devices" >&2; exit 1 ;;
+push) src=${2//\\//}; sha256sum < "$src" | cut -c1-64 > "$P/opsha"; echo "1 file pushed" ;;
 shell)
 	[ -e "$P/online" ] || exit 1
 	[ "$2" = uname ] && { cat "$P/kernel"; exit 0; }
-	case "$2" in
+	c="${*:2}"
+	case "$c" in
+	"cat /proc/sys/kernel/random/boot_id") cat "$P/boot" ;;
+	*"tail -n 80 $J"*) touch "$P/journal"; tail -n 80 "$P/journal"; echo @rtj-end ;;
+	*"echo \""*"\" >> $J && sync"*) l=${c#*echo \"}; l=${l%%\" >> *}; echo "$l" >> "$P/journal" ;;
+	*"kill -0 "*"echo alive="*) p=${c#*kill -0 }; p=${p%% *}; kill -0 "$p" 2>/dev/null && echo alive=0 || echo alive=1 ;;
+	*"sha256sum /data/local/tmp/rt-op.sh"*) [ -e "$P/opsha" ] && echo "$(cat "$P/opsha")  /data/local/tmp/rt-op.sh" ;;
+	*"setsid sh /data/local/tmp/rt-op.sh restore "*)
+		a=${c#*rt-op.sh restore }; a=${a%% </dev/null*}; read -r id src sha <<< "$a"
+		echo dd >> "$P/dd.log"
+		( echo "$id restore start $BASHPID $(cat "$P/boot")" >> "$P/journal"; sleep 0.3
+		  if [ "$(cat "$P/bright")" = "$sha" ]; then
+			[ -e "$P/dd_works" ] && cp "$P/bright" "$P/recovery"
+			echo "$id restore done $(cat "$P/recovery")" >> "$P/journal"
+		  else echo "$id restore failed source-sha" >> "$P/journal"; fi ) > /dev/null 2>&1 < /dev/null &
+		exit 0 ;;
 	*nv_data.bin*)
 		k=$(cat "$P/nvreads" 2>/dev/null || echo 0); echo $((k + 1)) > "$P/nvreads"
 		if [ "$k" -ge 1 ] && [ -e "$P/nv2" ]; then cat "$P/nv2"; else cat "$P/nv"; fi ;;
@@ -36,9 +53,7 @@ shell)
 		echo "$(cat "$P/recovery")  /dev/block/by-name/RECOVERY" ;;
 	*"sha256sum /data/local/tmp/bright-recovery.img"*) echo "$(cat "$P/bright")  /data/local/tmp/bright-recovery.img" ;;
 	*"dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY"*)
-		echo dd >> "$P/dd.log"
-		[ -e "$P/dd_works" ] && cp "$P/bright" "$P/recovery"
-		echo "68149248 bytes copied" ;;
+		echo "UNEXPECTED direct dd (R14: only journaled writes)" >> "$P/calls.log"; exit 1 ;;
 	*"rm -f /data/local/tmp/trial-recovery.img"*) touch "$P/trial_removed" ;;
 	*) echo "UNEXPECTED $2" >> "$P/calls.log"; exit 1 ;;
 	esac ;;
@@ -62,8 +77,18 @@ tail -c 4096 "$D/recovery.img" | sed -n 2p | grep -q "^nv_sha256=$(cut -d' ' -f2
 sha256sum "$D/recovery.img" | cut -c1-64 > "$P/recovery"	# flashed: RECOVERY is armed
 case $(cat "$P/rt_mode") in
 ok) cp "$P/bright" "$P/recovery"; exit 0 ;;
-diesmidflash) echo "12:00:00 flash-start" >> "$D/trial-progress.log"; exit 143 ;;	# killed hard mid-write
-uncertain) printf '%s\n' "12:00:00 flash-start" "12:00:02 flash-uncertain" >> "$D/trial-progress.log"; exit 3 ;;
+diesmidflash)	# killed hard mid-write: the phone-side flash goes on for 3 s and finishes
+	echo "12:00:00 flash-start" >> "$D/trial-progress.log"
+	( sleep 3; echo "x-f flash done $(cat "$P/recovery")" >> "$P/journal" ) > /dev/null 2>&1 < /dev/null &
+	echo "x-f flash start $! $(cat "$P/boot")" >> "$P/journal"
+	exit 143 ;;
+uncertain)	# a flash whose writer never ends (within the test)
+	printf '%s\n' "12:00:00 flash-start" "12:00:02 flash-uncertain" >> "$D/trial-progress.log"
+	sleep 60 > /dev/null 2>&1 < /dev/null &
+	echo "x-f flash start $! $(cat "$P/boot")" >> "$P/journal"
+	exit 3 ;;
+pending)	# a reboot request that may still be pending on this boot
+	echo "x reboot pending $(cat "$P/boot")" >> "$P/journal"; exit 3 ;;
 indeterminate) cp "$P/bright" "$P/recovery"; exit 6 ;;	# restored; boot id unreadable
 nostart) cp "$P/bright" "$P/recovery"; exit 0 ;;	# restored, but no START in the capture
 noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did not change"; exit 4 ;;	# restored, did not run
@@ -80,6 +105,7 @@ grep -v "RECOVERY STILL ARMED" "$W/run-trial.sh" > "$W/rt-no-verified-restore.sh
 sed "s/^RESTORE=.*/RESTORE=$NVSHA/" "$W/run-trial.sh" > "$W/rt-other-image.sh"
 chmod 755 "$W/adb" "$W/run-trial.sh" "$W/rt-no-verified-restore.sh" "$W/rt-other-image.sh"
 
+printf '#!/bin/bash\n[ "$1" = -w ] && shift\necho "$1"\n' > "$W/cygpath"; chmod 755 "$W/cygpath"
 # ---- a fake pack: 60 KiB of data and the zero 4 KiB tail -----------------------
 mkpack() { # dir
 	mkdir -p "$1"
@@ -104,9 +130,10 @@ mkphone() { # rt mode
 	echo $RESTORE > "$P/bright"
 	echo "1048576 $NVSHA" > "$P/nv"
 	echo "$1" > "$P/rt_mode"
+	echo 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 > "$P/boot"; : > "$P/journal"
 }
 PACK=$W/pack; RTF=$W/run-trial.sh; SAMPLE=0
-wenv() { echo ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE" CROWNLTE_M1_CAPTURE="${CAPF:-$W/cap.ps1}" CROWNLTE_M1_CAPTURE_SHA256="$CAPSHA"; }
+wenv() { echo CROWNLTE_M1_TOOLS="$SRC" CROWNLTE_M1_CYGPATH="$W/cygpath" RTJ_OPWAIT=${TOPW:-10} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE" CROWNLTE_M1_CAPTURE="${CAPF:-$W/cap.ps1}" CROWNLTE_M1_CAPTURE_SHA256="$CAPSHA"; }
 runw() { # $1: extra env (M1_GO=1 or empty)
 	runs0=$(nruns)
 	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" "$CSECS" $XARG > "$W/out" 2>&1
@@ -182,7 +209,7 @@ check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line:
 T=bright-image-wrong; mkphone restore_fail; echo 0000 > "$P/bright"; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
 check '[ "$(ndd)" = 0 ]' "dd of a wrong bright image"
-check 'has "is not the normal image; not restoring"' "not reported"
+check 'has "is missing or not the normal image; not writing it"' "not reported"
 
 T=terminated-during-trial; mkphone hang; touch "$P/dd_works"
 runw_kill M1_GO=1 TERM "$P/rt_running"
@@ -322,12 +349,22 @@ check 'last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "result line: $(last)"
 check '! grep -q "RESULT: rc=0" "$W/out"' "rc 5: rc=0 printed"
 
 # R13 S53: a write in flight when run-trial.sh stopped: RECOVERY is not read, possibly armed
-T=dies-mid-flash; mkphone diesmidflash; runw M1_GO=1
-check '[ $RC = 143 ] && has "a RECOVERY write or the reboot may still be in flight"' "in-flight write not reported (rc $RC)"
-check 'last | grep -qF "RESULT: rc=143; RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight"' "result line: $(last)"
-check '! grep -q "sha256sum /dev/block/by-name/RECOVERY" <(sed -n "/^run-trial/,\$p" "$P/calls.log") && [ "$(ndd)" = 0 ]' "RECOVERY read or written after an in-flight write"
-T=write-uncertain; mkphone uncertain; runw M1_GO=1
-check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight"' "uncertain write (rc $RC): $(last)"
+# (R14) the phone journal decides: a flash still running when run-trial.sh died is waited for
+# (bounded), then RECOVERY is restored through a journaled write after it
+T=dies-mid-flash; mkphone diesmidflash; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 143 ] && last | grep -qF "RESULT: rc=143; $VERIFIED_OK"' "in-flight flash not awaited / not restored (rc $RC): $(last)"
+jl() { grep -n -- "$1" "$P/journal" | head -1 | cut -d: -f1; }
+check '[ "$(ndd)" = 1 ] && [ -n "$(jl " restore start ")" ] && [ "$(jl "x-f flash done")" -lt "$(jl " restore start ")" ]' "the restore did not follow the flash's end: $(tr "\n" "|" < "$P/journal")"
+T=write-uncertain; mkphone uncertain; TOPW=3 runw M1_GO=1
+check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (the phone journal shows a write in flight or unfinished, or a reboot pending)"' "uncertain write (rc $RC): $(last)"
+check '[ "$(ndd)" = 0 ] && has "is still running"' "written while a write ran"
+T=reboot-pending; mkphone pending; runw M1_GO=1
+check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (the phone journal shows" && [ "$(ndd)" = 0 ] && has "reboot x pending on this boot"' "pending reboot (rc $RC): $(last)"
+# (R14 S69) a hanging adb call is bounded (timeout -k): the wrapper ends, with its RESULT line
+T=adb-hangs; mkphone ok; touch "$P/hang_getstate"; t0=$SECONDS; runw M1_GO=1; DUR=$((SECONDS - t0))
+check '[ $RC = 1 ] && [ $DUR -lt 60 ] && last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "hanging adb not bounded (rc $RC, $DUR s): $(last)"
+T=no-library; mkphone ok; mkdir -p "$W/nolib"; runw "M1_GO=1 CROWNLTE_M1_TOOLS=$W/nolib"
+check '[ $RC = 1 ] && has "rt-journal.sh or rt-op.sh missing" && ! started' "missing journal library not refused (rc $RC)"
 T=indeterminate; mkphone indeterminate; runw M1_GO=1
 check '[ $RC = 6 ] && has "M1 INDETERMINATE: run-trial.sh rc=6" && last | grep -qF "RESULT: rc=6; $VERIFIED_OK"' "rc 6 (rc $RC): $(last)"
 T=no-start; mkphone nostart; runw M1_GO=1

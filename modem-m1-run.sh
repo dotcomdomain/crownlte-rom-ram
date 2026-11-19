@@ -64,8 +64,18 @@
 #    boot id after the return unreadable) is reported as M1 INDETERMINATE.
 #    After rc 0 the capture must show "PROBE + ROMRAM-START sent" (else
 #    rc 5: the container was not started).
+# 10. (R14, the owner's design) RECOVERY is verified and, if needed, restored
+#    only through the phone journal (C:\Users\Patrick\tools\rt-journal.sh
+#    and rt-op.sh, shared with run-trial.sh and restore-after-hang.sh): the
+#    write is one journaled phone-side operation, never trusted from an adb
+#    exit status; nothing is read as final or written while the journal shows
+#    a write in flight (it waits, bounded), an unfinished write from another
+#    boot, or a reboot pending on the current boot (then RECOVERY MAY STILL
+#    BE ARMED). The journal, not trial-progress.log, decides. Every adb call
+#    is bounded (timeout -k, S69). Missing library files refuse.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
-# CROWNLTE_M1_CAPTURE and CROWNLTE_M1_CAPTURE_SHA256 exist for the host test
+# CROWNLTE_M1_CAPTURE, CROWNLTE_M1_CAPTURE_SHA256, CROWNLTE_M1_TOOLS,
+# CROWNLTE_M1_CYGPATH, RTJ_OPWAIT and RTJ_POLL exist for the host test
 # (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
@@ -76,6 +86,11 @@ SAMPLE=${CROWNLTE_M1_SAMPLE_SECS:-10}
 RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 BRIGHT=/data/local/tmp/bright-recovery.img
 log() { echo "[$(date +%H:%M:%S)] modem-m1-run: $*"; }
+ba() { local t=$1; shift; timeout -k 5 "$t" "$A" "$@"; }	# one bounded adb call (R14 S69)
+TOOLS=${CROWNLTE_M1_TOOLS:-/c/Users/Patrick/tools}
+CYG=${CROWNLTE_M1_CYGPATH:-cygpath}
+RTLIB=0
+if [ -f "$TOOLS/rt-journal.sh" ] && [ -f "$TOOLS/rt-op.sh" ]; then . "$TOOLS/rt-journal.sh"; RTLIB=1; fi
 
 make_record() { # sha size out
 	[[ $1 =~ ^[0-9a-f]{64}$ ]] || { echo "bad sha256" >&2; return 1; }
@@ -105,36 +120,36 @@ RUN=		# this invocation's run directory
 # a RECOVERY write or the reboot may still be in flight (R13 S53): run-trial.sh's last step
 in_flight() { [ -n "$RUN" ] && [ -s "$RUN/trial-progress.log" ] && tail -1 "$RUN/trial-progress.log" | grep -Eq -- '-(start|uncertain)$'; }
 on_49() { # the phone answers adb and runs the 4.9 kernel
-	$A get-state 2>/dev/null | grep -q device || return 1
-	case "$($A shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
+	ba 20 get-state 2>/dev/null | grep -q device || return 1
+	case "$(ba 20 shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
 }
-recovery_sha() { $A shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'" 2>/dev/null | tr -d '\r' | cut -c1-64; }
-# 0: RECOVERY verified to be the normal image (restoring it if needed)
+recovery_sha() { ba 60 shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'" 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
+# 0: RECOVERY verified to be the normal image (restoring it if needed), through the phone journal
+# (R14). 3 otherwise; VFENCE=1 when the journal fences it (a write in flight or unfinished, a reboot
+# pending, or a write whose end is unknown): then nothing was read as final and nothing written.
 verify_recovery() {
-	local try rh bh
+	local cb rh rc
+	VFENCE=0
 	if ! on_49; then
 		log "RECOVERY STILL ARMED: the phone is not reachable on 4.9 Lineage, cannot verify (restore by hand: RUN-SHEET)"
 		return 3
 	fi
-	for try in 0 1 2 3; do
-		rh=$(recovery_sha)
-		if [ "$rh" = "$RESTORE" ]; then
-			$A shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
-			ARMED=0
-			VERIFIED=1
-			log "RECOVERY verified: the normal image (${RESTORE:0:8}); not armed"
-			return 0
-		fi
-		[ "$try" = 3 ] && break
-		bh=$($A shell "su -c 'sha256sum $BRIGHT'" 2>/dev/null | tr -d '\r' | cut -c1-64)
-		if [ "$bh" != "$RESTORE" ]; then
-			log "RECOVERY STILL ARMED: $BRIGHT on the phone is not the normal image; not restoring from here"
-			return 3
-		fi
-		log "RECOVERY is not the normal image: restoring (attempt $((try + 1)) of 3)"
-		$A shell "su -c 'dd if=$BRIGHT of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync 2>&1 | tail -1; sync'" >/dev/null 2>&1
-	done
-	log "RECOVERY STILL ARMED: restore failed 3 times (restore by hand: RUN-SHEET)"
+	[ "$RTLIB" = 1 ] || { log "RECOVERY STILL ARMED: rt-journal.sh / rt-op.sh missing in $TOOLS: cannot verify through the journal"; return 3; }
+	cb=$(rtj_boot)
+	[[ $cb =~ $RTJ_BOOTID_RE ]] || { VFENCE=1; log "RECOVERY STILL ARMED: the boot id is unreadable (a pending reboot cannot be ruled out)"; return 3; }
+	rh=$(recovery_sha)
+	[ "$rh" = "$RESTORE" ] || log "RECOVERY is not the normal image: restoring (through the phone journal)"
+	rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || log "rt-op.sh could not be placed on the phone (a needed write would fail)"
+	rtj_restore "m1w-$(date +%Y%m%d%H%M%S)-$$" "$cb"; rc=$?
+	if [ "$rc" = 0 ] && [ "$(recovery_sha)" = "$RESTORE" ]; then
+		ba 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
+		ARMED=0
+		VERIFIED=1
+		log "RECOVERY verified: the normal image (${RESTORE:0:8}); not armed"
+		return 0
+	fi
+	{ [ "${RTJ_FENCED:-0}" = 1 ] || [ "${RTJ_UNCERTAIN:-0}" = 1 ]; } && VFENCE=1
+	log "RECOVERY STILL ARMED: ${RTJ_WHY:-not verified} (restore by hand: RUN-SHEET)"
 	return 3
 }
 on_exit() {
@@ -145,17 +160,15 @@ on_exit() {
 		wait "$CHILD" 2>/dev/null
 	fi
 	[ -n "$PATCHED" ] && rm -f "$PATCHED"
-	INFLIGHT=0
-	if [ "$ARMED" = 1 ] && in_flight; then
-		INFLIGHT=1
-		log "run-trial.sh stopped with '$(tail -1 "$RUN/trial-progress.log" | cut -d' ' -f2-)' last: a RECOVERY write or the reboot may still be in flight; not reading RECOVERY now"
-		[ "$rc" = 0 ] && rc=3
-	elif [ "$ARMED" = 1 ]; then
+	INFLIGHT=0; VFENCE=0
+	if [ "$ARMED" = 1 ]; then
+		in_flight && log "run-trial.sh stopped with '$(tail -1 "$RUN/trial-progress.log" | cut -d' ' -f2-)' last: the phone journal decides"
 		verify_recovery || { [ "$rc" = 0 ] && rc=3; }
+		[ "$ARMED" = 1 ] && [ "$VFENCE" = 1 ] && INFLIGHT=1
 	fi
 	# "not armed" only on a hash verification in this invocation (R4 S11)
 	if [ "$INFLIGHT" = 1 ]; then
-		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight when run-trial.sh stopped); verify it once the phone is back (RUN-SHEET)"
+		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (the phone journal shows a write in flight or unfinished, or a reboot pending); verify it once the phone is back (RUN-SHEET)"
 	elif [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; then
 		log "RESULT: rc=$rc; RECOVERY not armed (verified normal in this run)"
 	elif [ "$ARMED" = 1 ]; then
@@ -181,6 +194,7 @@ SZ=$(stat -c %s "$D/recovery.img")
 [ $((SZ % 4096)) = 0 ] || { log "image size not 4 KiB aligned"; exit 1; }
 [ "$(tail -c 4096 "$D/recovery.img" | tr -d '\000' | wc -c)" = 0 ] || { log "image tail is not zero padding"; exit 1; }
 [ -f "$CAP" ] || { log "capture script $CAP missing"; exit 1; }
+[ "$RTLIB" = 1 ] || { log "refused: $TOOLS/rt-journal.sh or rt-op.sh missing (the RECOVERY journal, R14)"; exit 1; }
 [ "$(sha256sum < "$CAP" | cut -c1-64)" = "$CAPSHA" ] ||
 	{ log "capture script $CAP is not the M0-tested romram-capture.ps1 (sha256 ${CAPSHA:0:8}): refusing"; exit 1; }
 [[ $SECS =~ ^[0-9]+$ ]] && [ "$SECS" -ge 700 ] && [ "$SECS" -le 900 ] ||
@@ -196,7 +210,7 @@ else	# refused without any write; possibly an earlier M1's image (RUN-SHEET: res
 	exit 1
 fi
 nvref() { # prints "<size> <sha256>" of the 4.9 nv_data.bin, or nothing
-	$A shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'" | tr -d '\r'
+	ba 60 shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'" | tr -d '\r'
 }
 R1=$(nvref)
 sleep "$SAMPLE" &	# waited for, so INT/TERM act at once
@@ -238,7 +252,7 @@ case $rc in
 0) ;;
 4) log "M1 DID NOT RUN: run-trial.sh rc=4 (no reboot into the trial: the reboot request failed or the 4.9 boot id did not change); verifying RECOVERY" ;;
 5) log "M1 FAILED: run-trial.sh rc=5 (the capture failed or shows no launch evidence); verifying RECOVERY" ;;
-6) log "M1 INDETERMINATE: run-trial.sh rc=6 (the 4.9 boot id after the return was unreadable: whether the trial ran is unknown); verifying RECOVERY" ;;
+6) log "M1 INDETERMINATE: run-trial.sh rc=6 (the 4.9 boot id after the return was unreadable: whether the trial ran is unknown; RECOVERY was not restored); verifying RECOVERY through the journal" ;;
 *) log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified" ;;
 esac
 exit "$rc"	# on_exit verifies RECOVERY (ARMED=1) and prints the RESULT line
