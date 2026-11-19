@@ -1113,8 +1113,9 @@ no rebuild, no repack.** The r8 packs (`modem-m0-r8` `d8aca0f2`, `modem-m1-r8` `
     transition; C21 is anchored to PID1's timer;
   - each item has start and end markers, and a verified dump may extend kernel coverage;
   - C22 is bracketed by the teardown and `reboot: Restarting system`;
-  - **C20's logcat tail after the last forwarded frame is not observable with build-71**, stated
-    plainly: a healthy run ends INCONCLUSIVE on that item alone unless the owner decides otherwise.
+  - **C20's logcat tail after the last forwarded frame is not observable with build-71.** Owner
+    decision (R12): that tail is a recorded, bounded limitation, and C20-L PASSes when the tail is
+    2.0 s or less (see the note under the checklist).
   - Window 2 starts at the capture/reboot line, and no restorer runs while window 1 runs (S50,
     S51).
 
@@ -1727,7 +1728,7 @@ observations" below.
 | C17 | `modem-check[boot]` and `modem-check[late]` PASS lines with every sub-line: the RADIO node `by-name/RADIO: block node 7:N mode 440 root:radio ... ro=1`, EROFS on both aliases, `NV fallback lines ...: 0`, `modem_state` ONLINE at late | Ks/Kd | T_launch → T_td | - |
 | C18 | (R12 S48) **mailbox rate and ONLINE**, from Sm: (1) at least two usable samples with `modem_state=ONLINE`, the later at uptime 300 s or more (the five-minute sample); (2) each usable sample has an actual `mcu_ipc` row; (3) consecutive samples carry the same boot id (the identity check), increasing uptime and a nondecreasing mcu_ipc count (else `invalid pair`); (4) every interval between consecutive usable ONLINE samples counts, and every one of them is below 1000/s (any interval at 1000/s or more is a FAIL) | Sm | T_on → T_td (the samples' own uptimes) | - |
 | C19 | NV watch: `modem-check[nv] nv watch started` and numbered `nv poll <n>: NV fallback lines 0` lines, the last **within 60 s** before T_td; no `modem-check[nv] FAIL` | Ks/Kd | T_launch → T_td | - |
-| C20 | **NV scan** (R12 S46): zero NV fallback strings (section 10.1 list, the `NV_FALLBACK` list of `modem-check.sh`), counted and never printed. Scan every source: Ks, L, every Kd of every `m1-adb*` series, and Pt. **Any hit is a FAIL.** Coverage is proven separately for the two parts. **C20-K** (cbd's strings, kernel records): Ks/Kd/Pt rules over T_launch → T_reap. **C20-L** (rild's strings, logcat): L rules over T_launch → T_td. See the note below the table | Ks, Kd, L, Pt | **T_launch** (independent: before cbd or rild can run) → **T_td** (L) / **T_reap** (kernel) | DESIGN 3.1 |
+| C20 | **NV scan** (R12 S46): zero NV fallback strings (section 10.1 list, the `NV_FALLBACK` list of `modem-check.sh`), counted and never printed. Scan every source: Ks, L, every Kd of every `m1-adb*` series, and Pt. **Any hit is a FAIL.** Coverage is proven separately for the two parts. **C20-K** (cbd's strings, kernel records): Ks/Kd/Pt rules over T_launch → T_reap. **C20-L** (rild's strings, logcat) PASSes when (i) there is no fallback hit anywhere, (ii) logcat coverage is complete per the capture-loss rules from T_launch to the last forwarded `L;` frame, and (iii) that last frame is **within 2.0 s of T_td** (converted with the heartbeat offset); the measured tail is recorded. A tail over 2.0 s is INCONCLUSIVE. See the note below the table | Ks, Kd, L, Pt | **T_launch** (independent: before cbd or rild can run) → **T_td** (L) / **T_reap** (kernel) | DESIGN 3.1 |
 | C21 | **the scheduled teardown succeeded**, for the same `outer_pid=<p>`, in this order: T_launch, then T_td `... SIGKILL errno=0 ...`, then T_reap `... signaled=1 signal=9 ... namespace gone`. **T_td = T_pid1 + 575 s ± 1 s** (M0 r8: launch 36.024 s, teardown 577.190 s, T_pid1 2.19 s) | Ks/Kd/Pt | T_pid1 → the first `alive` heartbeat after T_reap | - |
 | C22 | **the CP stop at the return, ordered, in the same boot**: `mif: ss310ap_shutdown: +++`, then `CP stopped: reset asserted and confirmed`, then `--- CP stopped` (all `mif_err`, so on the console and in Pt), after T_td and before T_end. Ks, or Pt verified for the same boot. In M0 r8 the shutdown records reached only Pt. **A missing marker is INCONCLUSIVE unless the interval is independently bracketed**: a same-boot record at or before T_td and `reboot: Restarting system` (T_end) after it, both in the same source (Pt, or Ks). With those brackets present and the lines absent, it is an observed unmet requirement (FAIL) | Ks/Pt | T_td → T_end | 4.9 `modem_shutdown` |
 | C23 | window 1's **last** `RESULT:` line is `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`. A missing RESULT line means RECOVERY is possibly armed: restore it first | W | end of window 1 | - |
@@ -1738,11 +1739,18 @@ frame came 0.16 s before T_td; in M0 r7, 0.94 s before. No capture of build-71 o
 - Kd holds no logcat;
 - Pt holds only console kernel records;
 - the NV watch's last poll lies up to ~30 s before T_td.
-C20-L is therefore **INCONCLUSIVE in every build-71 run**, unless evidence covering the tail
-exists, and in this vehicle it does not. C20-K can pass. Under the order of decision, a healthy M1
-with this vehicle ends **INCONCLUSIVE, with the single reason "C20-L: logcat tail after the last
-forwarded frame not observed"**, unless every other item passes and the owner decides otherwise
-(modem-1.md section 10, item 13). Every fallback hit in any source remains a FAIL.
+**Owner decision (R12): for build-71 that tail is a recorded, bounded limitation, not an
+INCONCLUSIVE.** C20-L PASSes if all three hold:
+- (i) no fallback hit anywhere (any hit in any source is a FAIL);
+- (ii) logcat coverage is otherwise complete per the capture-loss rules, from the independent start
+  marker T_launch to the last forwarded `L;` frame;
+- (iii) the last forwarded `L;` frame is within **2.0 s** of T_td, converted with the heartbeat
+  offset. **Record the measured tail length in the verdict.** A tail over 2.0 s is INCONCLUSIVE.
+Rationale: the NV guard and the NV reference barrier protect `nv_data.bin` independently of this
+scan (the EFS copy is read-only, and RADIO is exposed only when the file equals the 4.9
+reference), and the observed tails were 0.16 s (M0 r8) and 0.94 s (M0 r7). C20-K is unaffected.
+The vehicle change that would remove the limitation, (b) in the R12 decision, is modem-1.md
+section 10, item 13, for the next ramdisk rebuild.
 
 **FAIL list** (confirmed failures; each found in any source, with Kd/Pt verified for the same
 boot):
@@ -1817,7 +1825,8 @@ start and end markers in the table. It is fully observed only when all of these 
 - `NV validation done` or `TIMEOUT` (cbd);
 - each `m1-adb*/summary.txt` (identity, stop reason, valid dumps, usable samples, valid and invalid
   intervals, highest rate, coverage gaps, `cache_dropped` leads);
-- C20-K's coverage, and C20-L's last forwarded frame against T_td;
+- C20-K's coverage, and C20-L's last forwarded frame against T_td: **the measured tail length**
+  (2.0 s at most for a PASS);
 - every INCONCLUSIVE item with its interval and the lost span.
 
 ### M1: recorded observations (R10; telephony, judged by a human after the run)
