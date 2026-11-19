@@ -109,6 +109,20 @@ int main(void)
 	int fd, r, i;
 
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	/*
+	 * R7 (M0 HW r6): once per boot. After a system_server restart the
+	 * framework sets sys.boot_completed=1 again and init re-runs the
+	 * action that starts this probe; the first run is the evidence, a
+	 * second start only says so (the marker is in the RAM /dev).
+	 */
+	if (mkdir("/dev/crownlte/.modem-m0-probe.ran", 0700)) {
+		if (errno == EEXIST) {
+			say("already ran in this boot: second start skipped (framework restart)");
+			return 0;
+		}
+		say("FAIL cannot record the first run (errno %d)", errno);
+		return 1;
+	}
 	say("start (M0: G-CP closed expected)");
 
 	for (i = 0; i < (int)(sizeof(nodes) / sizeof(nodes[0])); i++)

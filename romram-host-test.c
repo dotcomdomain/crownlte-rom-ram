@@ -150,6 +150,41 @@ static int efs_copy_check(const char *fx)
         if (chmod(dst, 0771))
                 return 1;
         fails += copy_case("restored", list, dst, RR_EFS_CHECK_COPY, 0, 3);
+        /*
+         * R7 (Sol R2 S13): only gyro_cal_data -> gyro_cal_data and
+         * baro_delta -> baro_delta are exempt from the content hash; any
+         * other K entry keeps full sha256 verification. gyro_cal_data still
+         * holds the rewritten byte 13 here.
+         */
+        {
+                static const char *const klines[][2] = {
+                        { "K FactoryApp/gyro_cal_data baro_delta\n", "live file fed to another slot" },
+                        { "K FactoryApp/gyro_cal_data calibration_data\n", "live file fed to an unexpected slot" },
+                        { "K maxim/rdc_cal gyro_cal_data\n", "another file fed to the gyro slot" },
+                };
+                char list2[600], t2[2048 + 64];
+                char *k = strstr(text, "K FactoryApp/gyro_cal_data gyro_cal_data\n");
+                if (!k)
+                        return fails + 1;
+                snprintf(list2, sizeof(list2), "%s/list2", fx);
+                for (size_t i = 0; i < sizeof(klines) / sizeof(klines[0]); i++) {
+                        snprintf(t2, sizeof(t2), "%.*s%s", (int)(k - text), text, klines[i][0]);
+                        if (fx_write(list2, t2, strlen(t2)))
+                                return fails + 1;
+                        fails += copy_case(klines[i][1], list2, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
+                }
+                /* the expected pair plus an extra K line for a changed plain file */
+                if (fx_poke(p_plain, 1, 'X'))
+                        return fails + 1;
+                snprintf(t2, sizeof(t2), "%sK FactoryApp/plain hw_offset\n", text);
+                if (fx_write(list2, t2, strlen(t2)))
+                        return fails + 1;
+                fails += copy_case("K line on a plain file (content still hashed)", list2, dst, RR_EFS_CHECK_COPY,
+                                   -EBADMSG, 2);
+                if (fx_poke(p_plain, 1, 'b'))
+                        return fails + 1;
+                fails += copy_case("restored, with the extra K line", list2, dst, RR_EFS_CHECK_COPY, 0, 3);
+        }
         return fails;
 }
 #endif
@@ -165,9 +200,14 @@ static int run(const char *manifest, const char *root, const char *repl)
 int main(int argc, char **argv)
 {
         int fails = 0, e;
-        if (argc != 7 && argc != 12 && argc != 13) {
+#ifdef RR_MODEM
+        /* R7 (Sol R2 S12): the copy-check fixture is the last argument, with or
+         * without the optional efs-ro list arguments (MODEM without EFS_RO_DIR) */
+        const char *fixture = argc == 8 || argc == 13 ? argv[--argc] : NULL;
+#endif
+        if (argc != 7 && argc != 12) {
                 fprintf(stderr, "usage: %s manifest root repl bad-sha bad-unknown bad-absent"
-                        " [efs-list efs-src efs-out efs-bad-list efs-bad-out [copy-fixture-dir]]\n", argv[0]);
+                        " [efs-list efs-src efs-out efs-bad-list efs-bad-out] [copy-fixture-dir (MODEM)]\n", argv[0]);
                 return 2;
         }
         e = run(argv[1], argv[2], argv[3]);
@@ -179,7 +219,7 @@ int main(int argc, char **argv)
                 printf("negative %s: errno=%d (%s)\n", argv[i], -e, e ? "rejected, ok" : "ACCEPTED, FAIL");
                 if (!e) fails++;
         }
-        if (argc >= 12) {
+        if (argc == 12) {
                 unsigned n = 0, n2 = 0;
                 e = rr_efs_apply(argv[7], argv[8], argv[9], 0, &n);
                 if (!e)
@@ -191,11 +231,11 @@ int main(int argc, char **argv)
                 if (!e) fails++;
         }
 #ifdef RR_MODEM
-        if (argc != 13) {
+        if (!fixture) {
                 printf("efs-ro copy check: no fixture directory: FAIL\n");
                 fails++;
         } else {
-                fails += efs_copy_check(argv[12]);
+                fails += efs_copy_check(fixture);
         }
 #endif
         printf("result: %s\n", fails ? "FAIL" : "PASS");

@@ -633,14 +633,26 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
                 return -EOVERFLOW;
         text[used] = 0;
 #ifdef RR_MODEM
-        /* R6: the K lines name the live calibration files (rr_efs_is_live) */
+        /*
+         * R6: the K lines name the live calibration files (rr_efs_is_live).
+         * R7 (Sol R2 S13): only the two files 4.9 rewrites, each fed to its
+         * own slot; any other K entry keeps full sha256 verification.
+         */
         rr_efs_nlive = 0;
         if (check == RR_EFS_CHECK_COPY) {
+                static const char *const live[][2] = {
+                        { "FactoryApp/gyro_cal_data", "gyro_cal_data" },
+                        { "FactoryApp/baro_delta", "baro_delta" },
+                };
                 for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
                         char rel[256], slot[32];
-                        if (l[0] == 'K' && rr_efs_nlive < RR_EFS_KCAL_MAX &&
-                            sscanf(l, "K %255s %31s", rel, slot) == 2)
-                                memcpy(rr_efs_live[rr_efs_nlive++], rel, sizeof(rel));
+                        if (l[0] != 'K' || rr_efs_nlive >= RR_EFS_KCAL_MAX ||
+                            sscanf(l, "K %255s %31s", rel, slot) != 2)
+                                continue;
+                        for (size_t j = 0; j < sizeof(live) / sizeof(live[0]); j++)
+                                if (!strcmp(rel, live[j][0]) && !strcmp(slot, live[j][1]) &&
+                                    !rr_efs_is_live(rel))
+                                        memcpy(rr_efs_live[rr_efs_nlive++], rel, sizeof(rel));
                 }
         }
 #endif

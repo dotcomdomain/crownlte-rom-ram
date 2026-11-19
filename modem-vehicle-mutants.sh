@@ -8,18 +8,24 @@ H=$1; W=$2; C=$(dirname "$0")/modem-vehicle-check.py
 S=$(dirname "$H")
 mkdir -p "$W/src/templates"
 fresh() {
-	cp "$S/romram.h" "$S/romram-nvcheck.h" "$S/romram-nvref.h" "$S/modem-m1-run.sh" "$S/gen_payload.py" "$W/src/"
+	cp "$S/romram.h" "$S/romram-nvcheck.h" "$S/romram-nvref.h" "$S/modem-m1-run.sh" "$S/gen_payload.py" \
+	   "$S/modem-m0-probe.c" "$W/src/"
 	cp "$S/templates/modem-check.sh" "$W/src/templates/"
 }
 fresh
 python3 -I "$C" "$W/src/romram.h" > "$W/base.log" || { cat "$W/base.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/base.log")"
 R=romram.h; N=romram-nvcheck.h; T=templates/modem-check.sh; G=gen_payload.py; F=romram-nvref.h; P=modem-m1-run.sh
+Q=modem-m0-probe.c
 MUT=(
 "kcal-always|$R|s/ {24}rr_efs_kcal\(RR_EFS_LIST, RR_EFS_DST\);\n {16}\}\n {16}error = 0;/                }\n                error = 0;\n                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);/"
 "kcal-on-failure|$R|s/\(copy kept, list not used, no calibration import\)\", -error, efs_n\);\n/(copy kept, list not used, no calibration import)\", -error, efs_n);\n                        rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);\n/"
 "live-in-every-check|$R|s/error = check == RR_EFS_CHECK_COPY && rr_efs_is_live\(rel\) \?/error = rr_efs_is_live(rel) ?/"
-"live-not-from-k|$R|s/if \(l\[0\] == 'K' && rr_efs_nlive/if ((l[0] == 'K' || l[0] == 'F') \&\& rr_efs_nlive/"
+"live-not-from-k|$R|s/if \(l\[0\] != 'K' \|\| rr_efs_nlive/if ((l[0] != 'K' \&\& l[0] != 'F') || rr_efs_nlive/"
+"live-any-slot|$R|s/if \(!strcmp\(rel, live\[j\]\[0\]\) && !strcmp\(slot, live\[j\]\[1\]\) &&/if (!strcmp(rel, live[j][0]) \&\&/"
+"live-extra-pair|$R|s/\{ \"FactoryApp\/baro_delta\", \"baro_delta\" \},/{ \"FactoryApp\/baro_delta\", \"baro_delta\" },\n                        { \"maxim\/rdc_cal\", \"hw_offset\" },/"
+"check-runs-twice|$T|s/if \[ -e \"\\\$RAN\" \]; then\n  log \"already ran in this boot: second start skipped \(framework restart\)\"\n  exit 0\nfi\n//"
+"probe-runs-twice|$Q|s/\t\tif \(errno == EEXIST\) \{\n\t\t\tsay\(\"already ran in this boot: second start skipped \(framework restart\)\"\);\n\t\t\treturn 0;\n\t\t\}\n//"
 "rdwr-source|$R|s/in = open\(node, O_RDONLY \| O_CLOEXEC \| O_NOFOLLOW\);/in = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW);/g"
 "no-blkroget|$R|s/ioctl\(in, BLKROGET, &ro\) \|\| ro != 1 \|\| //"
 "loop-rw|$R|s/cfg.info.lo_flags = LO_FLAGS_READ_ONLY;/cfg.info.lo_flags = 0;/g"

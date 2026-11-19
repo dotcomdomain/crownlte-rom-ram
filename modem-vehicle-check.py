@@ -265,8 +265,35 @@ check(mpart.count("rr_efs_kcal(") == 1, "V13 more than one calibration import in
 check("error = check == RR_EFS_CHECK_COPY && rr_efs_is_live(rel) ? rr_efs_size_is(fd, size)" in src,
       "V13 the live-calibration rule is not limited to the copy check")
 check(re.search(r"rr_efs_nlive = 0;\n\s*if \(check == RR_EFS_CHECK_COPY\) \{", src) is not None and
-      re.search(r"if \(l\[0\] == 'K' && rr_efs_nlive < RR_EFS_KCAL_MAX &&", src) is not None,
+      re.search(r"if \(l\[0\] != 'K' \|\| rr_efs_nlive >= RR_EFS_KCAL_MAX \|\|", src) is not None,
       "V13 live files not taken from the K lines of the copy check only")
+# R7 (Sol R2 S13): exactly the two path/slot pairs, both compared
+live_tab = re.search(r"static const char \*const live\[\]\[2\] = \{\n(.*?)\n\s*\};", src, re.S)
+check(live_tab is not None and
+      re.findall(r'\{ "([^"]+)", "([^"]+)" \}', live_tab.group(1)) ==
+      [("FactoryApp/gyro_cal_data", "gyro_cal_data"), ("FactoryApp/baro_delta", "baro_delta")],
+      "V13 the live-calibration pairs are not exactly gyro_cal_data and baro_delta")
+check("if (!strcmp(rel, live[j][0]) && !strcmp(slot, live[j][1]) &&" in src,
+      "V13 the live rule does not compare both the path and the slot")
+
+# V14 (R7, M0 HW r6): the boot-time checks and the M0 probe run once per boot;
+# a second start after a framework restart only says so and exits.
+check(re.search(r'RAN=/dev/crownlte/\.modem-check-\$STAGE\.ran\nif \[ -e "\$RAN" \]; then\n'
+                r'  log "already ran in this boot: second start skipped \(framework restart\)"\n  exit 0\nfi\n'
+                r'mkdir "\$RAN" 2>/dev/null \|\| \{ log "FAIL cannot record the first run"; exit 1; \}\n', tpl)
+      is not None, "V14 modem-check.sh can run twice in one boot")
+check(tpl.find('RAN=/dev/crownlte/') < tpl.find('if [ "$STAGE" = nv ]; then'),
+      "V14 the once-per-boot guard is not before the first check")
+probe_c = os.path.join(D, "modem-m0-probe.c")
+if os.path.exists(probe_c):
+    pc = open(probe_c).read()
+    check(re.search(r'if \(mkdir\("/dev/crownlte/\.modem-m0-probe\.ran", 0700\)\) \{\n\t\tif \(errno == EEXIST\) \{\n'
+                    r'\t\t\tsay\("already ran in this boot: second start skipped \(framework restart\)"\);\n'
+                    r'\t\t\treturn 0;\n\t\t\}', pc) is not None and
+          pc.find('.modem-m0-probe.ran') < pc.find('say("start (M0'),
+          "V14 modem-m0-probe can run twice in one boot")
+else:
+    check(False, "V14 modem-m0-probe.c not found next to romram.h")
 
 for i in range(2, len(sys.argv) - 1, 2):
     b, stage = sys.argv[i], sys.argv[i + 1]

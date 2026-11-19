@@ -49,6 +49,17 @@ case "$MODEM" in
   *) log "FAIL unknown modem stage '$MODEM'"; exit 1 ;;
 esac
 
+# R7 (M0 HW r6): once per boot and stage. After a system_server restart the
+# framework sets sys.boot_completed=1 again and init re-runs the action that
+# starts these services; the first run is the evidence, a second start only
+# says so. The marker is a directory in the RAM /dev (mkdir is atomic).
+RAN=/dev/crownlte/.modem-check-$STAGE.ran
+if [ -e "$RAN" ]; then
+  log "already ran in this boot: second start skipped (framework restart)"
+  exit 0
+fi
+mkdir "$RAN" 2>/dev/null || { log "FAIL cannot record the first run"; exit 1; }
+
 if [ "$STAGE" = nv ]; then
   # M1 NV watch, every 30 s until the 600 s deadline. Detection only: it
   # starts at boot_completed and cannot prevent a first transmission; the
