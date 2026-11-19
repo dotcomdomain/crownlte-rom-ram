@@ -70,8 +70,9 @@ bash romram-handshake-mutants.sh > handshake-mutants.log 2>&1 || { cat handshake
 tail -n 1 handshake-mutants.log
 
 # 3b. Host test of the manifest verifier against the real images (+ negatives).
+# MODEM: also the whole-EFS copy check (RR_EFS_CHECK_COPY, M0 HW 2026-11-19)
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
-    -fno-omit-frame-pointer romram-host-test.c -o romram-host-test
+    -fno-omit-frame-pointer ${MODEM:+-DRR_MODEM} romram-host-test.c -o romram-host-test
 M=payload/crownlte/manifest.txt
 python3 - "$M" <<'EOF'
 import sys

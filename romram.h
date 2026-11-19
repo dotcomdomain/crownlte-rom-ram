@@ -354,7 +354,8 @@ static int rr_verify(struct rr_manifest *m, const char *root, const char *repl_d
  * dst itself), with the listed owner/group/mode, checking size + sha256 of
  * the payload before and of the copy after writing. check=1: re-verify type,
  * owner, group, mode, size and sha256 in dst (src unused). File bytes and
- * hashes are never logged.
+ * hashes are never logged. MODEM builds: check=2 (RR_EFS_CHECK_COPY) checks
+ * the phone's whole-EFS copy, whose root owner is not compared (see there).
  *   K <relpath of an F entry> <slot>   (sensor hub S2, skipped here; see
  *   rr_efs_kcal(): the verified read-only copy goes once into the kernel's
  *   write-once calibration import, never back to any file)
@@ -421,6 +422,31 @@ static int rr_efs_attrs(int fd, int want_dir, unsigned uid, unsigned gid, unsign
         return 0;
 }
 
+#ifdef RR_MODEM
+/*
+ * MODEM builds check the list against the phone's own EFS (the whole-EFS
+ * read-only RAM copy), check = RR_EFS_CHECK_COPY. Its root directory is not
+ * one the list made: the vendor rc sets it at every boot, twice
+ * (init.samsungexynos9810.rc:814-815 "chown radio system" + 0771 at fs,
+ * init.samsung.rc:94-95 "chown system radio /efs" + 0771 at post-fs-data;
+ * /efs is the same mount), so on the phone it is system:radio 0771 while
+ * "D ." describes the tmpfs root of the EFS_RO builds (radio:system 0771;
+ * M0 HW 2026-11-19: list line 2 rejected, EBADMSG). For the copy's root
+ * only the type and the mode are compared; every other entry as before.
+ */
+#define RR_EFS_CHECK_COPY 2
+
+static int rr_efs_root_copy_attrs(int fd, unsigned mode)
+{
+        struct stat st;
+        if (fstat(fd, &st))
+                return -errno;
+        if (!S_ISDIR(st.st_mode) || (st.st_mode & 07777) != mode)
+                return -EBADMSG;
+        return 0;
+}
+#endif
+
 static int rr_efs_entry(char *line, const char *src, const char *dst, int check, unsigned *nfiles, int *root_seen)
 {
         char rel[256], sha[65] = "", name[16] = "", path[RR_PATH * 2], buf[RR_EFS_FILE_MAX];
@@ -458,8 +484,14 @@ static int rr_efs_entry(char *line, const char *src, const char *dst, int check,
                         return -errno;
                 if (!check && (fchown(fd, uid, gid) || fchmod(fd, mode)))
                         error = -errno;
+#ifdef RR_MODEM
+                if (!error)
+                        error = is_root && check == RR_EFS_CHECK_COPY ? rr_efs_root_copy_attrs(fd, mode)
+                                                                      : rr_efs_attrs(fd, 1, uid, gid, mode);
+#else
                 if (!error)
                         error = rr_efs_attrs(fd, 1, uid, gid, mode);
+#endif
                 close(fd);
                 return error;
         }
@@ -1775,7 +1807,7 @@ static int romram_child(void *unused)
                 unsigned efs_n = 0;
                 /* the build-time list is only checked: the whole copy is the
                  * phone's own EFS and stays authoritative (non-fatal) */
-                error = rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, 1, &efs_n);
+                error = rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, RR_EFS_CHECK_COPY, &efs_n);
                 if (error)
                         rr_log("modem: efs-ro list check against the whole-EFS copy: errno=%d after %u files (copy kept, list not used)", -error, efs_n);
                 else
