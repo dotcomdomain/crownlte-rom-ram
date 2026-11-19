@@ -1078,7 +1078,27 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## modem: M0 (unattended) and M1 (2026-11-17; M0 r2, r5, r6 ran 2026-11-19; round 7 packs)
+## modem: M0 (unattended) and M1 (2026-11-17; M0 r2, r5, r6, r7 ran 2026-11-19; round 8 packs)
+
+**M0 r7 hardware run, 2026-11-19 05:35-05:47 (`modem-m0-r7`, recovery `eccba0fd`): warm PASS** on
+every line of the M0 verdict below (modem-1.md "M0 r7 hardware run and fix round 8"). Four kmsg
+lines (`... CP memory map table found (warm)`, `CP_STAT = 0x00000001`, `mailbox writes refused so
+far: 0`, `--- G-CP closed, read-only discovery (M0)`) were missing from the serial kmsg stream and
+are in the logcat kernel buffer (any capture counts). F1 happened again, later: the weak global
+table overflowed at 10:44:55.4 (about 2.7 s before the 577.2 s teardown), on 86,624 failed
+`ALLOW_DATA` replies; crash_dump was still running at the teardown, so no zygote exit and no second
+start of the checks followed. A recorded finding under the F1 rule; the verdict is PASS. The kernel
+changed in round 8 (S24), so this PASS does not qualify M1 (below).
+
+**Round 8 (Sol 6.2 R3 of round 7), 2026-11-19:** kernel `crownlte-modem-1` `bcc34d087` (Image
+`57b67241`, DTBs unchanged): DL zero-copy rings need at least 2 slots (S24). Ramdisks build-70 (m0)
+and build-71 (m1) from rom-ram `modem-m0m1` `fd71519`: the M1 NV watch polls until the teardown and
+logs every poll (S22); the live-calibration exemption needs every K use of the file to target its
+own slot (S23). This sheet: one qualification rule for M1 (S19), the precedence between failure and
+framework-restart rules (S20), and timestamped telephony evidence for M1 (S21). Packs
+`modem-m0-r8` (recovery `d8aca0f2`) and `modem-m1-r8` (recovery `e1929131`); r7 superseded.
+**M1 now needs a warm PASS of `modem-m0-r8` with the NV guard passing**, and Sol's approval of
+round 8.
 
 **M0 r6 hardware run, 2026-11-19 04:37-04:48 (`modem-m0-r6`, recovery `3b432419`): warm PASS** on
 every line of the r6 M0 verdict (modem-1.md "M0 r6 hardware run and fix round 7"). Two of the
@@ -1101,15 +1121,23 @@ then `Exit zygote because system server ... has terminated`. r5 had the same sto
 fewer requests) and ended before overflowing. It is neither the modem driver (no kernel modem
 line changes; the abort is in Java on the AP) nor the RAM vehicle (the audio and camera noise is
 equal in r5 and r6 and not in the abort path); it is the telephony framework's reaction to a
-radio that M0 keeps unavailable by design. Rules (both stages):
-- **M0:** a system_server restart whose abort shows exactly this signature (the overflow line and
-  the `PowerManagerService ... addFrozenStateChangeCallback` stack) during the
-  `RADIO_NOT_AVAILABLE` storm is a recorded finding, not a FAIL; the verdict uses the first-boot
-  lines. Any other system_server or zygote restart in M0: INCONCLUSIVE (report its abort lines).
-- **M1:** after ONLINE the radio is available and the storm must stop (record the number of
-  `RADIO_NOT_AVAILABLE` replies after ONLINE). Any system_server or zygote restart between ONLINE
-  and the scheduled return makes M1 not a PASS: INCONCLUSIVE if the kernel-side stability below
-  held, FAIL if it did not.
+radio that M0 keeps unavailable by design. r7 overflowed too, at about 574 s, on fewer failed
+requests (86,624): F1 is expected in most 600 s M0 runs.
+
+**Precedence (R8, Sol R3 S20), in this order, for M0 and M1:**
+1. **A confirmed independent failure wins:** any line of the stage's FAIL list (a kernel abort or
+   oops (`Internal error`, `Unable to handle`), an SError, a kernel panic, a CP_FAIL/CP_WDOG/CRASH,
+   a CP init or stop failure, an NV guard/reference FAIL, a `modem-check[...] FAIL`, a probe FAIL,
+   ...) makes the run a FAIL, whatever framework restart happened.
+2. **Otherwise, M0:** a system_server abort with exactly the F1 signature (the `weak global
+   reference table overflow (max=51200)` line and an aborting thread whose stack has
+   `PowerManagerService.addFrozenStateChangeCallbacksLocked` / `acquireWakeLockInternal`) during the
+   `RADIO_NOT_AVAILABLE` storm is a recorded finding: the verdict uses the first-boot lines. Any
+   other system_server or zygote restart in M0 is INCONCLUSIVE (report its abort lines).
+3. **Otherwise, M1:** any system_server or zygote restart between ONLINE and the scheduled return,
+   F1 or not, makes M1 INCONCLUSIVE (never a PASS).
+"Abort" in the stability and FAIL rules means a kernel abort; a Java/ART abort in userspace
+(system_server, an app) is a framework restart and falls under rules 2-3.
 - **Repeated boot-time lines:** the framework sets `sys.boot_completed=1` again after such a
   restart and init re-runs the actions that start `modem-check` and `modem-m0-probe`. From round 7
   each runs once per boot: a second start logs only `already ran in this boot: second start
@@ -1123,9 +1151,8 @@ must fit 16 bits and DL zero-copy slots hold 8 bytes (S16); strict gate/framing 
 Ramdisks build-68 (m0) and build-69 (m1) from rom-ram `modem-m0m1` `e4ce623`: the live-calibration
 exemption is limited to `gyro_cal_data`/`baro_delta` on their own slots (S13), MODEM builds without
 EFS_RO_DIR build again (S12), and the checks and the probe run once per boot. Packs `modem-m0-r7`
-(recovery `eccba0fd`) and `modem-m1-r7` (recovery `ebf5e474`); r6 superseded. The kernel's probe-time
-checks changed, so M1 needs a warm M0 PASS with `modem-m0-r7` (unattended) and Sol's approval of
-round 7.
+(recovery `eccba0fd`) and `modem-m1-r7` (recovery `ebf5e474`); r6 superseded. (Round 7 packs:
+superseded by round 8, above.)
 
 **M0 r5 hardware run, 2026-11-19 03:24-03:37 (`modem-m0-r5`, recovery `81152619`): every kernel
 and safety line PASS; one vehicle finding, fixed in round 6.** Nothing was powered or written.
@@ -1194,26 +1221,29 @@ section.
 - Sol R4: M1 is approved once this is fixed. It runs only with the owner present, after an M0
   PASS that includes `modem: NV guard (M0, log only): nv_data.bin passes rild's NV check (valid)`.
 
-Kernel `crownlte-modem-1` `7fa4ca6f0` (Documentation/crownlte/modem-1.md), Image `d0fd3f37` (round
-6: `b34f9b49e`, `a32242fa`; round 5: `7ad610baa`, `f53199ca`; round 2: `e337bfc3f`, `3943f87b`). It is the int16 kernel plus the 4.9
-modem_v1 port with fix rounds 1, 2 (Sol R1, R2), 5 (the CP memory map check), 6 (the IPC/SBD
-layout bounds, shared window checks) and 7 (ZMB after IPC, page-aligned reservations, ring limits):
+Kernel `crownlte-modem-1` `bcc34d087` (Documentation/crownlte/modem-1.md), Image `57b67241` (round
+7: `7fa4ca6f0`, `d0fd3f37`; round 6: `b34f9b49e`, `a32242fa`; round 5: `7ad610baa`, `f53199ca`;
+round 2: `e337bfc3f`, `3943f87b`). It is the int16 kernel plus the 4.9 modem_v1 port with fix
+rounds 1, 2 (Sol R1, R2), 5 (the CP memory map check), 6 (the IPC/SBD layout bounds, shared window
+checks), 7 (ZMB after IPC, page-aligned reservations, ring limits) and 8 (2-slot zero-copy rings):
 - no CP or userspace text in kmsg, task names included;
 - a failed mailbox arm leaves the mailbox disarmed;
 - probe failures unwind the CP interrupts and the mailbox callbacks;
 - a failed CP init skips the secure-boot SMC;
 - CP stops are confirmed or reported as failed.
 
-The trial base is the int16 one (int14 r6 trial). Ramdisks build-68 (MODEM=m0, `6afc61d5`) and
-build-69 (MODEM=m1, `19c182d7`), from rom-ram `modem-m0m1` `e4ce623`: build-41 + MODEM, the NV guard, the M1 NV
+The trial base is the int16 one (int14 r6 trial). Ramdisks build-70 (MODEM=m0, `321a1961`) and
+build-71 (MODEM=m1, `50ac1e90`), from rom-ram `modem-m0m1` `fd71519`: build-41 + MODEM, the NV guard, the M1 NV
 reference barrier, the `modem-check.sh` stage asserts, (round 5) the EFS root check and (round 6)
 the live calibration rule and the import only after a passing check, (round 7) the two exact
-live pairs and the once-per-boot checks.
+live pairs and the once-per-boot checks, (round 8) the NV watch until the teardown and the
+canonical-slot rule.
 
 | Pack (PC: `trial-romram-20261104\<name>`) | Gate | Run |
 |---|---|---|
-| `modem-m0-r7` (recovery `eccba0fd`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
-| `modem-m1-r7` (recovery `ebf5e474`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy, **only if the EFS copy's `nv_data.bin` equals the 4.9 reference**; EFS read-only RAM copy | **attended, only through `modem-m1-run.sh`. Do not run until modem-m0-r7 has PASSED (warm variant) and Sol has approved the M1 code including round 7** (owner D1) |
+| `modem-m0-r8` (recovery `d8aca0f2`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
+| `modem-m1-r8` (recovery `e1929131`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy, **only if the EFS copy's `nv_data.bin` equals the 4.9 reference**; EFS read-only RAM copy | **attended, only through `modem-m1-run.sh`. Do not run until modem-m0-r8 has PASSED (warm variant, NV guard passing) and Sol has approved the M1 code including round 8** (owner D1) |
+| `modem-m0-r7` (ran once: warm PASS, F1 at ~574 s), `modem-m1-r7` (round 7) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0-r6` (ran once: warm PASS, F1 finding), `modem-m1-r6` (round 6) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0-r5` (ran once: PASS except the line-25 finding), `modem-m1-r5` (round 5) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0` (round 2, ran once: FAIL, safe), `modem-m1` (round 2) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
@@ -1247,7 +1277,7 @@ flashes anyway. The full RECOVERY restore erases it.
 M0 does not use the M1 NV reference flow.
 1. Pre-checks as for every ROM-RAM trial: adb `device`, screen off, no call, battery 30 % or more,
    BOOT untouched.
-2. Flash `modem-m0-r7\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly
+2. Flash `modem-m0-r8\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly
    as with the int16 packs. No serial input is needed besides the usual `CROWNLTE-UFS-READY-1`.
 3. Let it run to the deadline (600 s) and return to Lineage. `run-trial.sh` restores RECOVERY.
 4. Keep `kmsg-serial.txt` and the pstore tail. If adb answered during the run, also keep:
@@ -1258,7 +1288,9 @@ M0 does not use the M1 NV reference flow.
 Judge each line of modem-1.md section 9 "M0" (#1-#21). Three outcomes: **PASS**, **FAIL**, and
 **INCONCLUSIVE** (a required line is missing without any FAIL line, for example a capture gap, a
 truncated serial or pstore, or the run ending before `modem-check[late]`: rerun; it is neither a
-PASS nor a FAIL and does not count for M1).
+PASS nor a FAIL and does not count for M1). A framework restart is judged by the precedence rules
+at the top of this section (a confirmed FAIL line wins; exact F1 is a recorded finding; any other
+framework restart in M0 is INCONCLUSIVE).
 
 **Common requirements (both variants):**
 - `shm_ipc: modem_if reserved: paddr=0xf0000000 size=0x9200000 no-map`;
@@ -1296,12 +1328,12 @@ PASS nor a FAIL and does not count for M1).
   sizes)`. No `verification`, `table_id_ver`, `bin_count` or bin lines.
 - A mix (for example the warm lines with `absent (DT sizes)`) is a FAIL.
 
-**M1 qualification:** only a **warm** M0 PASS with `modem-m0-r6` qualifies for M1 (M1 starts by a
-warm reboot from 4.9 and uses the table). A cold PASS shows the DT fallback works; it is recorded,
-and a warm PASS is still needed. Also record, for M1, `modem: NV guard (M0, log only): nv_data.bin
-passes rild's NV check (valid)` (a RIL compatibility check; the M1 barrier is the NV reference).
-If it says `FAILS (<reason>)`, M0 can still pass but M1 stays blocked; report the reason class
-only.
+**M1 qualification (R8, Sol R3 S19; the only rule, also in "M1: before running"):** a **warm** M0
+PASS of **`modem-m0-r8`** (the kernel and vehicle M1 runs) whose NV guard line is `modem: NV guard
+(M0, log only): nv_data.bin passes rild's NV check (valid)`. No other run qualifies: not a cold
+PASS (it shows the DT fallback works; recorded, but M1 starts by a warm reboot from 4.9 and uses
+the table), not an INCONCLUSIVE run, and not any r2, r5, r6 or r7 run (older kernels). If the NV
+guard says `FAILS (<reason>)`, M0 can still pass but M1 stays blocked; report the reason class only.
 
 **FAIL:** any of these:
 - `CP memory map verification: FAIL!`, any `CP memory map: bin ...` line, `windows outside the
@@ -1310,7 +1342,8 @@ only.
   layout`, `SBD layout does not fit the IPC window`, or `waiting for mcu_ipc/shm_ipc` without a
   later probe (report the line: it names the bin, window or check);
 - `CP first Init!`, `PMUCAL: smc_write`, `AP2CP_CFG` or `CP_CPU will work`;
-- an SError, abort or panic;
+- an SError, a kernel abort or oops (`Internal error`, `Unable to handle`) or a kernel panic (a
+  userspace/ART abort is a framework restart: precedence rules above);
 - a probe `FAIL`;
 - any `modem-check[...] FAIL` line;
 - EFS not on the read-only loop copy;
@@ -1336,10 +1369,10 @@ A watchdog reset during discovery (an unclocked read) also returns to 4.9 by its
 last `discovery:` line.
 
 ### M1: before running
-- modem-m0-r7 PASSED in the **warm** variant (M0 verdict above), with the NV guard `passes`, and
-  Sol approved the M1 code including round 7. Owner present. (The r2, r5 and r6 M0 runs of
-  2026-11-19 do not count for M1: r2 failed shm_ipc, r5 missed the list match, and r6 (warm PASS)
-  ran the round-6 kernel, whose probe-time checks round 7 changed.)
+- The M1 qualification of the M0 verdict holds: a **warm** PASS of **`modem-m0-r8`** with the NV
+  guard `passes (valid)`; and Sol approved the M1 code including round 8. Owner present. (No r2,
+  r5, r6 or r7 M0 run counts: r2 failed shm_ipc, r5 missed the list match, r6 and r7 (warm PASS)
+  ran older kernels; round 8 changed the zero-copy ring check.)
 - With the MEM table, cbd's mode-0 secure-boot SMC gets `mode | 0xF0000000` as on 4.9; the
   `mode=0, size=0x1e40, addr=0x2410ec0` line prints the mode before that, as 4.9 did.
 - The phone runs 4.9 Lineage with root adb (as for every trial).
@@ -1352,7 +1385,8 @@ last `discovery:` line.
 - EFS stays read-only, so rild's NV writes fail with EROFS (`NvBackup backup failed` and similar
   are expected).
 - **The NV watch is detection only.** It starts at boot_completed, after cbd has booted the CP,
-  and polls every 30 s. It cannot prevent a first transmission (LTE random access precedes
+  and polls every 30 s until the namespace teardown kills it (R8 S22), logging `nv poll <n>: NV
+  fallback lines 0` each time. It cannot prevent a first transmission (LTE random access precedes
   registration). It ends M1 early on any rild/cbd NV restore or default-NV line, or if it is
   blind.
 - Open question (modem-1.md 10.1): whether this CP transmits only after a specific RIL command.
@@ -1360,9 +1394,9 @@ last `discovery:` line.
 ### M1: how to run (attended)
 1. Pre-checks as M0 step 1.
 2. On the PC (Git Bash), from the trial folder:
-   `M1_GO=1 bash modem-m1-r7/modem-m1-run.sh modem-m1-r7 600 /c/Users/Patrick/tools/ready-capture-auto.ps1`.
+   `M1_GO=1 bash modem-m1-r8/modem-m1-run.sh modem-m1-r8 600 /c/Users/Patrick/tools/ready-capture-auto.ps1`.
    The wrapper does the following, then runs `run-trial.sh` unchanged on a new
-   `modem-m1-r7\run-<time>\` folder. The results stay there, and the patched image is deleted
+   `modem-m1-r8\run-<time>\` folder. The results stay there, and the patched image is deleted
    afterwards.
    - It checks the pack against `SHA256SUMS` and that the image tail is zero.
    - It reads the size and sha256 of `nv_data.bin` on 4.9 twice, 10 s apart.
@@ -1371,15 +1405,20 @@ last `discovery:` line.
      restore (EXIT trap, `RECOVERY STILL ARMED`, restore image `8763860c…`) and RECOVERY on the
      phone is the normal image before the trial.
    - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (round 4, `2a54a9ba`; unchanged in rounds 5,
-     6 and 7).
+     6, 7 and 8).
 3. If it stops with `nv_data.bin changed within 10 s`, retry (airplane mode on first). Do not
-   flash `modem-m1-r7\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
+   flash `modem-m1-r8\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
    at `NV reference FAIL (no reference record ...)`.
 4. During the run, keep this output once after boot and once after 5 min (the 5-min sample is
    one of the two ONLINE samples of the stability criterion; the other is `modem-check[late]`):
    `adb shell 'su -c "cat /sys/devices/platform/10000.mif_pdata/modem_state;
    grep -E \"mcu_ipc|cp_fail|cp_wdt\" /proc/interrupts"'`
-5. Keep `kmsg-serial.txt`, the pstore tail and the dmesg grep of M0 step 4.
+5. Keep `kmsg-serial.txt` (the serial capture, `serial-ready.bin`), the pstore tail and the dmesg
+   grep of M0 step 4. (R8, Sol R3 S21) The serial capture already carries what the telephony
+   evidence below needs, checked on the M0 r6/r7 captures: logcat of all buffers as `L;` frames
+   with wall-clock times, including the radio buffer (`RILJ`, `PhoneSwitcher`, `radioState=`) and
+   the kernel buffer (`mif :` lines, so the kernel's ONLINE line has a wall-clock time on the same
+   clock); and kmsg with the `ROMRAM deadline teardown` line. Keep the whole file; do not trim it.
 6. An early return to Lineage with `modem-check[nv] FAIL ...` in kmsg is the NV watch ending M1:
    a FAIL to report.
 7. **The wrapper's last line decides whether RECOVERY is safe** (R3 S10). From the moment
@@ -1429,7 +1468,7 @@ last `discovery:` line.
    it does; never leave the phone with any other RECOVERY.
 5. Remove the staged trial image (it holds the NV reference):
    `adb shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"`. On the PC, delete
-   `modem-m1-r7\run-*\recovery.img` if one was left.
+   `modem-m1-r8\run-*\recovery.img` if one was left.
 6. Report it with the run's log. M1 counts as failed.
 
 ### M1: verdict
@@ -1447,14 +1486,41 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
     timer starts at PID1, before Android, and the container is torn down at 575 s (`ROMRAM
     deadline teardown`), so ONLINE lasts about 8-9 minutes, not 10. Required, all of them:
     - from `state changed (BOOTING -> ONLINE)` until the teardown line, no `CP_FAIL`, `CP_WDOG`,
-      `CRASH_*`, SError, abort or other `state changed` line in kmsg;
+      `CRASH_*`, SError, kernel abort/oops, kernel panic or other `state changed` line in kmsg;
     - `modem_state` ONLINE in the 5-min sample (step 4) and in `modem-check[late]`;
-    - no system_server or zygote restart in that window (F1 above: a restart makes M1 INCONCLUSIVE
-      if everything else here held, FAIL otherwise);
+    - no system_server or zygote restart in that window (precedence rules at the top: with no
+      confirmed FAIL line, any such restart makes M1 INCONCLUSIVE);
     - the CP stop lines at the return reboot (below);
+  - (R8, Sol R3 S21) **telephony evidence, timestamped, from ONLINE through the teardown**, from
+    the `L;` frames of the serial capture (logcat wall-clock times):
+    - T_online = the time of the kernel-buffer copy of `state changed (BOOTING -> ONLINE)` (an
+      `L; ... mif :` line). T_end = the time of the last `L;` line (logd dies at the teardown).
+    - T_avail = the first `radioState=0` or `radioState=1` line (the radio is no longer
+      unavailable) after T_online. It must come within **60 s** of T_online (on 4.9 rild sends
+      INIT_END about 0.1 s after ONLINE, LOG49:1472-1580; 60 s leaves room for rild's own
+      initialisation and SIM start, and still leaves about 7 minutes observed).
+    - Grace for requests already in flight: `ALLOW_DATA ... RADIO_NOT_AVAILABLE` replies up to
+      **T_avail + 5 s** are not counted. The M0 r7 storm had 200 request/reply pairs measured at
+      0.3 ms mean, 2 ms maximum, so 5 s covers in-flight replies by a factor of over 1,000
+      without hiding a renewed storm.
+    - After T_avail + 5 s: **no** `ALLOW_DATA ... RADIO_NOT_AVAILABLE` reply and no `radioState=2`
+      line until T_end. One such reply is not a PASS (INCONCLUSIVE, report it); two or more, or a
+      return to `radioState=2`, is a FAIL (the radio dropped while the CP was ONLINE).
+    - No T_avail within 60 s of T_online: FAIL (the CP is ONLINE but the radio never became
+      available to telephony).
+    - Capture gaps: the `L;` stream must have no gap over **30 s** between T_online and T_end, and
+      T_end must be within 30 s before the teardown kmsg line. A larger gap, a missing
+      kernel-buffer ONLINE line or no `RILJ` lines after T_online prevents judgement:
+      INCONCLUSIVE (the M0 r7 capture's largest gap was 27.7 s, at boot, before any RIL traffic).
+    - Record T_online, T_avail, the counts before and after the grace window, and the largest gap.
+  - (R8, Sol R3 S22) **NV watch evidence:** `modem-check[nv] nv watch started` and numbered `nv
+    poll <n>: NV fallback lines 0` lines, the last one within **60 s** before the teardown kmsg
+    line (polls every 30 s plus the poll's own logcat dump). A missing start line, a missing or
+    stale last poll (more than 60 s before the teardown) is INCONCLUSIVE; any `modem-check[nv]
+    FAIL` line is a FAIL.
   - `modem-check[boot]` and `[late]` PASS (`modem_state` ONLINE at late, RADIO 0440 root:radio
     ro=1, EROFS, `NV fallback lines ...: 0` from working captures);
-  - no `modem-check[nv] FAIL`;
+  - no `modem-check[nv] FAIL` (and the positive NV watch evidence above);
   - at the return reboot: `ss310ap_shutdown: +++`, `CP stopped: reset asserted and confirmed`,
     `--- CP stopped`.
   - the wrapper's last line `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`.
@@ -1465,8 +1531,10 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
   - `CP init failed (...): secure-boot SMC skipped`;
   - `CP stop FAILED` or `CP reset FAILED`;
   - an SMC error code other than 0xb at mode 2;
-  - an SError (protected memory touched);
+  - an SError (protected memory touched), a kernel abort/oops or a kernel panic;
   - a CP_FAIL during boot, or a CP crash loop;
+  - (R8 S21) no T_avail within 60 s of ONLINE, or repeated `ALLOW_DATA ... RADIO_NOT_AVAILABLE`
+    replies (or `radioState=2`) after the grace window;
   - a mailbox interrupt storm (`/proc/interrupts` climbing by thousands per second while idle);
   - any NV fallback line, or a blind NV watch.
 - The phone returns to 4.9 at the deadline (or earlier through the NV watch) in every case.
