@@ -1699,20 +1699,39 @@ an EINTR from the freezer; SLEEP_OK section above).
 On its 2026-11-19 run the timer fix held (`reason=deadline`, `timer_eintr=4`), but all four suspend
 attempts (114, 204, 295, 385 s) aborted while freezing user space: `suspend_success=0
 suspend_fail=4 last_failed_errno=-16 last_failed_step=freeze`, because the firmware cache's Wi-Fi
-requests fell back to a uevent (SLEEP_OK section above). Run `int16-sleepu-r3`.
+requests fell back to a uevent (SLEEP_OK section above).
 
-**Pack:** `int16-sleepu-r3` (PC: `trial-romram-20261104\int16-sleepu-r3`, recovery.img `14e90fe0`,
-68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r3`). It is `int16-sleepu-r2` with the DTB
-and the ramdisk replaced (Image, shim and parent identical; checked by unpacking and by rebuilding the
-shim, PROVENANCE.txt):
-- kernel `crownlte-integration-16` `0158130bf` (DT only on top of `6f8054904`), Image `6ad02f3f`
-  (unchanged);
-- DTB `romram-v23a-int16-sleepu` `5d2f63d9` = r2's `e32b147d` with only `/chosen/bootargs` changed to
-  `panic=30 ro sched_verbose no_console_suspend firmware_class.path=/vendor/firmware`: the int14 r6
-  rtc-deep trial (S-RTC open for testing, deep the default mem_sleep, G-CHG-RESTART open) plus three
-  TEST-ONLY switches (integration-16.md sections 9 and 10);
-- ramdisk **build-60** `2ff23fe1` (build-54 + PID1 sets `firmware_class.path` for the container's
-  `/vendor/firmware`; SLEEP_OK, ADB root, 420 s deadline, deadline evidence lines, EINTR retry).
+**Do not run `int16-sleepu-r3`** (recovery `14e90fe0`) any more either: it cannot suspend. On its
+2026-11-19 run (04:01-04:09) the firmware fix held (PID1's `firmware_class.path := ... match`, no
+fallback in the three suspend windows, freezing completed in 0.011-0.014 s), but all three attempts
+failed in device suspend: the UFS read-only guard rejected sd's SYNCHRONIZE CACHE(10)
+(`diagnostic rejects SCSI opcode 35` four times, `scsi_bus_suspend returns -5`,
+`last_failed_dev=0:0:0:0`, errno -5, step suspend), and each time `PM: Pending Wakeup Sources:
+NETLINK` appeared about 10 ms after dwc3's `crownlte system suspend entry` (cable in, gadget
+configured). Run `int16-sleepu-r4`.
+
+**Pack:** `int16-sleepu-r4` (PC: `trial-romram-20261104\int16-sleepu-r4`, recovery.img `492003cf`,
+68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r4`). It is `int16-sleepu-r3` with the kernel
+Image and the DTB replaced (ramdisk, shim and parent identical; checked by unpacking and by rebuilding
+the shim, PROVENANCE.txt):
+- kernel `crownlte-integration-16` `0e751c999`, Image `4357fabd`:
+  - `970a82adb`: the UFS read-only guard completes SYNCHRONIZE CACHE(10) 0x35 and (16) 0x91, in exactly
+    sd's form (all bytes after the opcode 0, no data), locally with GOOD; they are never sent. Nothing
+    else in the guard changed;
+  - `0e751c999`: TEST-ONLY diagnostic (CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES; acts only with the DT
+    property below): epoll wakeup sources are named after the task that registered them, and netlink
+    deliveries during a suspend's device phases are logged. The NETLINK source is **not** silenced:
+    r4 is the run that names it;
+- DTB `romram-v23a-int16-sleepu` `09d59e45` = r3's `5d2f63d9` plus one TEST-ONLY property,
+  `/chosen crownlte,trial-wakeup-names`: the int14 r6 rtc-deep trial (S-RTC open for testing, deep the
+  default mem_sleep, G-CHG-RESTART open), the three TEST-ONLY sleep switches and the firmware bootargs
+  (integration-16.md sections 9-11);
+- ramdisk **build-60** `2ff23fe1` (as r3).
+
+**New in r4, never run on hardware before:** with the SYNCHRONIZE CACHE completed, a suspend now goes
+on to the UFS device suspend (SSU POWERDOWN, link off, PHY isolation) and, at resume, a full UFS reset
+and init (spm_lvl 5, as 4.9). If UFS does not come back, Android's SYSTEM/VENDOR reads fail (it runs from
+UFS, read-only): expect a crash or a hang until PID1's deadline restart. Report it (greps below).
 
 **What runs by itself:**
 - the PC helper turns the screen off after `sys.boot_completed`, then disconnects adb;
@@ -1732,7 +1751,7 @@ While the phone sleeps:
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
 2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r3 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r4 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
@@ -1790,7 +1809,36 @@ itself. Leave the run alone and report the helper log with the result.
 - Mode, watchdog, charger:
   `grep -aE "PM: suspend (entry|exit)|deep request:|kept armed|resume: armed|resume: found WTCON|deep cycle:|CPU_SUSPEND|G-CHG-RESTART|charger wdt kick" serial-ready.bin`
 - Reset cause: `cat reset-reason.txt`.
-- **The firmware fix held (r3)**, all of:
+- **The UFS fix held (r4)**, all of (kernel frames, deduplicated as in the firmware item below):
+  - the local completion line, at least once per suspend attempt that reached device suspend:
+    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | grep -a "diagnostic completes SCSI opcode"`
+    shows `exynos9810-ufs 11120000.ufs: diagnostic completes SCSI opcode 35 locally with GOOD, not
+    sent to the device (no host write reached it: nothing to flush) #N` (`91` instead of `35` is
+    also fine; N counts up; the line is rate-limited, so a missing line next to an increasing N is
+    not a finding);
+  - no sd suspend failure and no SYNCHRONIZE CACHE reject:
+    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | grep -a -c -E 'scsi_bus_suspend returns|Synchronize Cache\(10\) failed|diagnostic rejects SCSI opcode (35|91)'`
+    prints 0;
+  - the UFS suspend SSU passed and UFS came back: no `diagnostic rejects SCSI opcode 1b`, and
+    `grep -aE "diagnostic rejects SCSI opcode|exynos9810-ufs.*(fail|error|timeout)|ufshcd.*(fail|error|timeout)|I/O error, dev sd|EXT4-fs error|failed to suspend|failed to resume" serial-ready.bin`
+    shows nothing after the first `PM: suspend entry`. After each `PM: suspend exit` that followed a
+    completed device suspend, the UFS re-init lines (`device reset done`, `power mode: ...`) are
+    expected (full init at resume).
+  Any of these failing is a finding: report the lines and the `suspend_stats` of evidence line 2.
+- **Wakeup source names (r4 diagnostic; information for the next step, no verdict):**
+  - on: `grep -a "crownlte trial: epoll wakeup sources named" serial-ready.bin` (one boot line);
+  - the full names on every abort:
+    `grep -aE "Pending Wakeup Sources:|Last active Wakeup Source:|Abort:" serial-ready.bin`
+    Names read `<name>[-<netlink protocol>]:<comm>:<tgid>[/<global tgid>]`, e.g.
+    `NETLINK-15:healthd:412/1735` (protocol 15 = NETLINK_KOBJECT_UEVENT, uevents; 0 = NETLINK_ROUTE,
+    link and address changes), or `eventpoll:<comm>:<tgid>` for an epoll set's own source. The tgid
+    is the one the process sees (logcat and Android init use it); `/<n>` is the global one;
+  - the netlink deliveries while devices suspend:
+    `grep -a "crownlte trial: netlink during suspend" serial-ready.bin`
+    each with the receiving protocol and portid, the sender, and a uevent's `action@devpath` or the
+    nlmsg type (for RTM_NEWLINK/RTM_DELLINK also the interface and its flags, e.g. `crownadb0`);
+  - report all three with the result. If the sleep steps now PASS, NETLINK did not abort on its own.
+- **The firmware fix held (r3, checked again in r4)**, all of:
   - PID1 set the path: `grep -a "firmware_class.path :=" serial-ready.bin` shows
     `firmware_class.path := /vendor/firmware,/proc/<pid>/root/vendor/firmware errno=0; reads
     /vendor/firmware,/proc/<pid>/root/vendor/firmware: match` (the same pid twice);
@@ -1917,7 +1965,7 @@ sleep verdict is unaffected), any of:
   though line 1 says `verdict=INCONCLUSIVE:not-the-deadline`: the timer still ended the trial early.
   Report with `timer_eintr=`, and the errno from `independent timer event=2 reason=5 errno=N` if it
   was captured (PID1 may not print it before the restart; then the errno is unknown). The fix did
-  not hold, or the wrong pack ran: check `recovery.img` is `14e90fe0`.
+  not hold, or the wrong pack ran: check `recovery.img` is `492003cf`.
 - **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
   or not back at all within `RETURN_SECS` (then boot it with Power and restore by hand, as for
   int16-poweroff).
