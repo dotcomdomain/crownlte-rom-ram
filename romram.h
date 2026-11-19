@@ -355,7 +355,9 @@ static int rr_verify(struct rr_manifest *m, const char *root, const char *repl_d
  * the payload before and of the copy after writing. check=1: re-verify type,
  * owner, group, mode, size and sha256 in dst (src unused). File bytes and
  * hashes are never logged. MODEM builds: check=2 (RR_EFS_CHECK_COPY) checks
- * the phone's whole-EFS copy, whose root owner is not compared (see there).
+ * the phone's whole-EFS copy, whose root owner and the content of its live
+ * calibration files (K lines) are not compared (see there); it names every
+ * rejected entry with a reason class before it fails.
  *   K <relpath of an F entry> <slot>   (sensor hub S2, skipped here; see
  *   rr_efs_kcal(): the verified read-only copy goes once into the kernel's
  *   write-once calibration import, never back to any file)
@@ -445,6 +447,67 @@ static int rr_efs_root_copy_attrs(int fd, unsigned mode)
                 return -EBADMSG;
         return 0;
 }
+
+/*
+ * R6 (M0 HW 2026-11-19 r5: list line 25 rejected): the files the list feeds
+ * to the sensor hub calibration import (its K lines) are live calibration.
+ * On 4.9 the sensor hub driver rewrites FactoryApp/gyro_cal_data in place
+ * at runtime, keeping its size, owner and mode: bytes 0-11 on
+ * MSG2AP_INST_GYRO_CAL (save_gyro_caldata, K49 drivers/sensorhub/brcm/
+ * factory/gyro_lsm6dsl.c:125-133), bytes 12-24 on MSG2AP_INST_MAG_CAL
+ * (save_magnetic_cal_param_to_nvm, magnetic_common.c:939-952; ssp_data.c:
+ * 798-813). baro_delta is rewritten by its factory calibration
+ * (pressure_bmp182.c). So a build-time sha256 of them is stale by design.
+ * In the copy check their type, owner, group, mode and size are compared,
+ * not their content; every other file in full.
+ */
+static char rr_efs_live[RR_EFS_KCAL_MAX][256];
+static int rr_efs_nlive;
+
+static int rr_efs_is_live(const char *rel)
+{
+        for (int i = 0; i < rr_efs_nlive; i++)
+                if (!strcmp(rel, rr_efs_live[i]))
+                        return 1;
+        return 0;
+}
+
+static int rr_efs_size_is(int fd, unsigned long long size)
+{
+        struct stat st;
+        if (fstat(fd, &st))
+                return -errno;
+        return (unsigned long long)st.st_size == size ? 0 : -EBADMSG;
+}
+
+/* Why the copy check rejected an entry: a class, never a value or a byte. */
+static const char *rr_efs_reason(const char *line, const char *dst)
+{
+        char rel[256], path[RR_PATH * 2];
+        unsigned uid, gid, mode;
+        unsigned long long size = 0;
+        struct stat st;
+        int is_dir = line[0] == 'D', is_root;
+        if (is_dir ? sscanf(line, "D %255s %u %u %o", rel, &uid, &gid, &mode) != 4
+                   : sscanf(line, "F %255s %u %u %o %llu", rel, &uid, &gid, &mode, &size) != 5)
+                return "unparsed";
+        is_root = is_dir && !strcmp(rel, ".");
+        if ((size_t)snprintf(path, sizeof(path), is_root ? "%s" : "%s/%s", dst, rel) >= sizeof(path))
+                return "path too long";
+        if (lstat(path, &st))
+                return "missing";
+        if (is_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
+                return "type";
+        if (!is_root && (st.st_uid != uid || st.st_gid != gid))
+                return "owner/group";
+        if ((st.st_mode & 07777) != mode)
+                return "mode";
+        if (!is_dir && (unsigned long long)st.st_size != size)
+                return "size";
+        if (!is_dir && !rr_efs_is_live(rel))
+                return "content (sha256)";
+        return "other";
+}
 #endif
 
 static int rr_efs_entry(char *line, const char *src, const char *dst, int check, unsigned *nfiles, int *root_seen)
@@ -533,8 +596,14 @@ static int rr_efs_entry(char *line, const char *src, const char *dst, int check,
         if (fd < 0)
                 return -errno;
         error = rr_efs_attrs(fd, 0, uid, gid, mode);
+#ifdef RR_MODEM
+        if (!error)
+                error = check == RR_EFS_CHECK_COPY && rr_efs_is_live(rel) ? rr_efs_size_is(fd, size)
+                                                                         : rr_efs_match(fd, size, sha);
+#else
         if (!error)
                 error = rr_efs_match(fd, size, sha);
+#endif
         close(fd);
         if (!error)
                 (*nfiles)++;
@@ -549,6 +618,9 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
         ssize_t n;
         int fd = open(list, O_RDONLY | O_NOFOLLOW | O_CLOEXEC), entries = 0, root_seen = 0, no = 0, error = 0;
         int kentries = 0;
+#ifdef RR_MODEM
+        int first = 0, rejected = 0;
+#endif
         *nfiles = 0;
         if (fd < 0)
                 return -errno;
@@ -560,6 +632,18 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
         if (used >= sizeof(text) - 1)
                 return -EOVERFLOW;
         text[used] = 0;
+#ifdef RR_MODEM
+        /* R6: the K lines name the live calibration files (rr_efs_is_live) */
+        rr_efs_nlive = 0;
+        if (check == RR_EFS_CHECK_COPY) {
+                for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+                        char rel[256], slot[32];
+                        if (l[0] == 'K' && rr_efs_nlive < RR_EFS_KCAL_MAX &&
+                            sscanf(l, "K %255s %31s", rel, slot) == 2)
+                                memcpy(rr_efs_live[rr_efs_nlive++], rel, sizeof(rel));
+                }
+        }
+#endif
         for (line = text; line && *line; line = next) {
                 next = strchr(line, '\n');
                 if (next)
@@ -578,9 +662,28 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
                         error = -E2BIG;
                         break;
                 }
-                if ((error = rr_efs_entry(line, src, dst, check, nfiles, &root_seen)))
+                if ((error = rr_efs_entry(line, src, dst, check, nfiles, &root_seen))) {
+#ifdef RR_MODEM
+                        /* R6: the copy check names every mismatching entry, then fails */
+                        if (check == RR_EFS_CHECK_COPY && (error == -EBADMSG || error == -ENOENT)) {
+                                rr_log("efs-ro: list line %d rejected errno=%d (copy check: %s)", no, -error,
+                                       rr_efs_reason(line, dst));
+                                if (!first)
+                                        first = error;
+                                rejected++;
+                                error = 0;
+                                continue;
+                        }
+#endif
                         break;
+                }
         }
+#ifdef RR_MODEM
+        if (!error && first) {
+                rr_log("efs-ro: copy check: %d list entries rejected, %u files match", rejected, *nfiles);
+                return first;
+        }
+#endif
         if (error) {
                 rr_log("efs-ro: list line %d rejected errno=%d (%s)", no, -error, check ? "check" : "populate");
                 return error;
@@ -1808,12 +1911,16 @@ static int romram_child(void *unused)
                 /* the build-time list is only checked: the whole copy is the
                  * phone's own EFS and stays authoritative (non-fatal) */
                 error = rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, RR_EFS_CHECK_COPY, &efs_n);
-                if (error)
-                        rr_log("modem: efs-ro list check against the whole-EFS copy: errno=%d after %u files (copy kept, list not used)", -error, efs_n);
-                else
-                        rr_log("modem: efs-ro list: %u files match the whole-EFS copy (sha ok)", efs_n);
+                if (error) {
+                        rr_log("modem: efs-ro list check against the whole-EFS copy: errno=%d after %u files (copy kept, list not used, no calibration import)", -error, efs_n);
+                } else {
+                        rr_log("modem: efs-ro list: %u files match the whole-EFS copy (sha ok; %d live calibration files by type, owner, mode and size)",
+                               efs_n, rr_efs_nlive);
+                        /* R6 (Sol R1 S4): only a passing check, which verified the
+                         * K files' own entries, feeds the calibration import */
+                        rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
+                }
                 error = 0;
-                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
         }
 #else
         if (!access(RR_EFS_LIST, F_OK)) {

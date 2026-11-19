@@ -251,6 +251,23 @@ for want, msg in (("/dev/crownlte/modem-check.sh boot {MODEM}", "boot stage arg"
                   ("\"    start crownlte_modem_nv_watch\"", "nv watch start")):
     check(want in gen, "V9 gen_payload.py: %s" % msg)
 
+# V13 (R6, Sol R1 S4): the calibration import runs only after a passing list
+# check of the whole-EFS copy; the live-calibration rule (content of the K
+# files not compared) applies only to that copy check.
+mstart = src.find("/* 5e-modem: whole-EFS read-only RAM copy")
+mpart = src[mstart:src.find("#else", mstart)] if mstart >= 0 else ""
+check(re.search(r"error = rr_efs_apply\(RR_EFS_LIST, NULL, RR_EFS_DST, RR_EFS_CHECK_COPY, &efs_n\);\n"
+                r"\s*if \(error\) \{\n\s*rr_log\([^\n]*\);\n\s*\} else \{\n"
+                r"(?:\s*rr_log\([^\n]*\n[^\n]*\);\n|\s*/\*.*?\*/\n)*?"
+                r"\s*rr_efs_kcal\(RR_EFS_LIST, RR_EFS_DST\);\n\s*\}\n", mpart, re.S) is not None,
+      "V13 the calibration import is not confined to a passing list check")
+check(mpart.count("rr_efs_kcal(") == 1, "V13 more than one calibration import in the modem path")
+check("error = check == RR_EFS_CHECK_COPY && rr_efs_is_live(rel) ? rr_efs_size_is(fd, size)" in src,
+      "V13 the live-calibration rule is not limited to the copy check")
+check(re.search(r"rr_efs_nlive = 0;\n\s*if \(check == RR_EFS_CHECK_COPY\) \{", src) is not None and
+      re.search(r"if \(l\[0\] == 'K' && rr_efs_nlive < RR_EFS_KCAL_MAX &&", src) is not None,
+      "V13 live files not taken from the K lines of the copy check only")
+
 for i in range(2, len(sys.argv) - 1, 2):
     b, stage = sys.argv[i], sys.argv[i + 1]
     root = os.path.join(b, "rootfs", "crownlte")

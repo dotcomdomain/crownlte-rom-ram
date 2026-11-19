@@ -16,6 +16,10 @@ python3 -I "$C" "$W/src/romram.h" > "$W/base.log" || { cat "$W/base.log"; exit 1
 echo "baseline: $(tail -1 "$W/base.log")"
 R=romram.h; N=romram-nvcheck.h; T=templates/modem-check.sh; G=gen_payload.py; F=romram-nvref.h; P=modem-m1-run.sh
 MUT=(
+"kcal-always|$R|s/ {24}rr_efs_kcal\(RR_EFS_LIST, RR_EFS_DST\);\n {16}\}\n {16}error = 0;/                }\n                error = 0;\n                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);/"
+"kcal-on-failure|$R|s/\(copy kept, list not used, no calibration import\)\", -error, efs_n\);\n/(copy kept, list not used, no calibration import)\", -error, efs_n);\n                        rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);\n/"
+"live-in-every-check|$R|s/error = check == RR_EFS_CHECK_COPY && rr_efs_is_live\(rel\) \?/error = rr_efs_is_live(rel) ?/"
+"live-not-from-k|$R|s/if \(l\[0\] == 'K' && rr_efs_nlive/if ((l[0] == 'K' || l[0] == 'F') \&\& rr_efs_nlive/"
 "rdwr-source|$R|s/in = open\(node, O_RDONLY \| O_CLOEXEC \| O_NOFOLLOW\);/in = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW);/g"
 "no-blkroget|$R|s/ioctl\(in, BLKROGET, &ro\) \|\| ro != 1 \|\| //"
 "loop-rw|$R|s/cfg.info.lo_flags = LO_FLAGS_READ_ONLY;/cfg.info.lo_flags = 0;/g"

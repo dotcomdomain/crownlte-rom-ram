@@ -3,11 +3,8 @@
  * read-only loop-mounted partition backups, plus negative cases.
  * EFS_RO_DIR builds add: efs-ro list populate + check into an empty
  * directory, and a list with a wrong sha256 that must be refused.
- * MODEM builds (-DRR_MODEM) add the whole-EFS copy check (RR_EFS_CHECK_COPY):
- * the populated directory's root made system:radio 0771 as the vendor rc
- * leaves the phone's EFS root, which the plain check refuses (M0 HW
- * 2026-11-19) and the copy check accepts; a changed root mode and a
- * changed owner of a listed file stay refused. */
+ * MODEM builds (-DRR_MODEM) add the whole-EFS copy check (RR_EFS_CHECK_COPY)
+ * on its own fixture (R6, efs_copy_check()). */
 #define _GNU_SOURCE
 #define ROMRAM_HOST_TEST
 #include <stdarg.h>
@@ -34,55 +31,125 @@ static void rr_log(const char *fmt, ...)
 static struct rr_manifest m;
 
 #ifdef RR_MODEM
-/* the vendor rc's EFS root on the phone: system:radio 0771 */
-#define EFS_ROOT_UID 1000
-#define EFS_ROOT_GID 1001
+/*
+ * R6 (Sol R1 S9): a dedicated fixture instead of the build's manifest. The
+ * copy check (RR_EFS_CHECK_COPY) against what the phone does to its EFS:
+ * the vendor rc's root owner (M0 HW r2, line 2) and 4.9 rewriting a live
+ * calibration file in place (M0 HW r5, line 25); and what must still fail.
+ */
+static int fx_write(const char *path, const char *data, size_t n)
+{
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        ssize_t w;
+        if (fd < 0)
+                return -1;
+        w = write(fd, data, n);
+        close(fd);
+        return w == (ssize_t)n ? 0 : -1;
+}
 
-static int copy_case(const char *name, const char *list, const char *dir, int check, int want_ok, unsigned want_n)
+static int fx_sha(const char *path, char *hex)
+{
+        unsigned long long got;
+        int fd = open(path, O_RDONLY | O_CLOEXEC), e;
+        if (fd < 0)
+                return -1;
+        e = rr_sha_fd(fd, hex, &got);
+        close(fd);
+        return e;
+}
+
+static int fx_poke(const char *path, off_t at, char c)
+{
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        ssize_t w;
+        if (fd < 0)
+                return -1;
+        w = pwrite(fd, &c, 1, at);
+        close(fd);
+        return w == 1 ? 0 : -1;
+}
+
+static int copy_case(const char *name, const char *list, const char *dir, int check, int want_err, unsigned want_n)
 {
         unsigned n = 0;
         int e = rr_efs_apply(list, NULL, dir, check, &n);
-        int ok = want_ok ? !e && n == want_n : e == -EBADMSG;
+        int ok = e == want_err && n == want_n;
         printf("efs-ro copy check %s: errno=%d files=%u (%s)\n", name, -e, n, ok ? "ok" : "FAIL");
         return !ok;
 }
 
-static int efs_copy_check(const char *list, const char *dir, unsigned files)
+static int efs_copy_check(const char *fx)
 {
-        char text[8192], rel[256], path[4096];
-        struct stat st;
-        int fails = 0, fd, k = -1;
-        ssize_t got;
-        if ((fd = open(list, O_RDONLY | O_CLOEXEC)) < 0)
+        static const char plain[] = "abc\n", live[] = "0123456789abcdefghijklmno", rdc[] = "ABCDEFGHIJKL";
+        char src[512], dst[512], list[512], f[3][600], h[3][65], text[2048], p_plain[700], p_live[700], p_rdc[700],
+             p_moved[700];
+        unsigned n = 0;
+        int fails = 0;
+        snprintf(src, sizeof(src), "%s/src", fx);
+        snprintf(dst, sizeof(dst), "%s/dst", fx);
+        snprintf(list, sizeof(list), "%s/list", fx);
+        if (mkdir(src, 0700) || mkdir(dst, 0700))
                 return 1;
-        got = read(fd, text, sizeof(text) - 1);
-        close(fd);
-        if (got <= 0)
+        for (int i = 0; i < 3; i++)
+                snprintf(f[i], sizeof(f[i]), "%s/f%d", src, i);
+        if (fx_write(f[0], plain, 4) || fx_write(f[1], live, 25) || fx_write(f[2], rdc, 12) ||
+            fx_sha(f[0], h[0]) || fx_sha(f[1], h[1]) || fx_sha(f[2], h[2]))
                 return 1;
-        text[got] = 0;
-        /* the first F entry (a listed file) */
-        for (char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
-                if (l[0] == 'F' && sscanf(l, "F %255s", rel) == 1) {
-                        k = 1;
-                        break;
-                }
-        }
-        if (k < 0 || (size_t)snprintf(path, sizeof(path), "%s/%s", dir, rel) >= sizeof(path) ||
-            stat(dir, &st) || (st.st_mode & 07777) != 0771)
+        snprintf(text, sizeof(text),
+                 "# fixture\n"
+                 "D . 1001 1000 0771\n"
+                 "D FactoryApp 1000 1000 0775\n"
+                 "F FactoryApp/plain 1000 1001 0660 4 %s f0\n"
+                 "F FactoryApp/gyro_cal_data 0 1000 0600 25 %s f1\n"
+                 "D maxim 1041 1005 0770\n"
+                 "F maxim/rdc_cal 1041 1005 0660 12 %s f2\n"
+                 "K FactoryApp/gyro_cal_data gyro_cal_data\n", h[0], h[1], h[2]);
+        if (fx_write(list, text, strlen(text)))
                 return 1;
-        if (chown(dir, EFS_ROOT_UID, EFS_ROOT_GID))
+        if (rr_efs_apply(list, src, dst, 0, &n) || n != 3)
                 return 1;
-        fails += copy_case("root system:radio, plain check (M0 HW)", list, dir, 1, 0, 0);
-        fails += copy_case("root system:radio, copy check", list, dir, RR_EFS_CHECK_COPY, 1, files);
-        if (chmod(dir, 0770))
+        snprintf(p_plain, sizeof(p_plain), "%s/FactoryApp/plain", dst);
+        snprintf(p_live, sizeof(p_live), "%s/FactoryApp/gyro_cal_data", dst);
+        snprintf(p_rdc, sizeof(p_rdc), "%s/maxim/rdc_cal", dst);
+        snprintf(p_moved, sizeof(p_moved), "%s/FactoryApp/moved", dst);
+        fails += copy_case("populated, plain check", list, dst, 1, 0, 3);
+        fails += copy_case("populated, copy check", list, dst, RR_EFS_CHECK_COPY, 0, 3);
+        /* the phone: root system:radio (vendor rc) and the live file rewritten in place */
+        if (chown(dst, 1000, 1001))
                 return 1;
-        fails += copy_case("root mode 0770", list, dir, RR_EFS_CHECK_COPY, 0, 0);
-        if (chmod(dir, 0771) || stat(path, &st) || chown(path, st.st_uid + 1, st.st_gid))
+        fails += copy_case("root system:radio, plain check (M0 HW r2 line 2)", list, dst, 1, -EBADMSG, 0);
+        if (fx_poke(p_live, 13, 'Z'))
                 return 1;
-        fails += copy_case("listed file owner changed", list, dir, RR_EFS_CHECK_COPY, 0, 0);
-        if (chown(path, st.st_uid, st.st_gid))
+        fails += copy_case("live calibration rewritten, copy check", list, dst, RR_EFS_CHECK_COPY, 0, 3);
+        if (chown(dst, 1001, 1000))
                 return 1;
-        fails += copy_case("restored", list, dir, RR_EFS_CHECK_COPY, 1, files);
+        fails += copy_case("live calibration rewritten, plain check (M0 HW r5 line 25)", list, dst, 1, -EBADMSG, 1);
+        if (chown(dst, 1000, 1001))
+                return 1;
+        /* still refused in the copy check */
+        if (truncate(p_live, 26))
+                return 1;
+        fails += copy_case("live size changed", list, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
+        if (truncate(p_live, 25) || chown(p_live, 1000, 1000))
+                return 1;
+        fails += copy_case("live owner changed", list, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
+        if (chown(p_live, 0, 1000) || chmod(p_live, 0640))
+                return 1;
+        fails += copy_case("live mode changed", list, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
+        if (chmod(p_live, 0600) || rename(p_live, p_moved))
+                return 1;
+        fails += copy_case("live missing", list, dst, RR_EFS_CHECK_COPY, -ENOENT, 2);
+        if (rename(p_moved, p_live) || fx_poke(p_plain, 1, 'X') || chmod(p_rdc, 0640))
+                return 1;
+        fails += copy_case("plain content and another mode changed (both named)", list, dst, RR_EFS_CHECK_COPY,
+                           -EBADMSG, 1);
+        if (fx_poke(p_plain, 1, 'b') || chmod(p_rdc, 0660) || chmod(dst, 0770))
+                return 1;
+        fails += copy_case("root mode 0770", list, dst, RR_EFS_CHECK_COPY, -EBADMSG, 3);
+        if (chmod(dst, 0771))
+                return 1;
+        fails += copy_case("restored", list, dst, RR_EFS_CHECK_COPY, 0, 3);
         return fails;
 }
 #endif
@@ -98,9 +165,9 @@ static int run(const char *manifest, const char *root, const char *repl)
 int main(int argc, char **argv)
 {
         int fails = 0, e;
-        if (argc != 7 && argc != 12) {
+        if (argc != 7 && argc != 12 && argc != 13) {
                 fprintf(stderr, "usage: %s manifest root repl bad-sha bad-unknown bad-absent"
-                        " [efs-list efs-src efs-out efs-bad-list efs-bad-out]\n", argv[0]);
+                        " [efs-list efs-src efs-out efs-bad-list efs-bad-out [copy-fixture-dir]]\n", argv[0]);
                 return 2;
         }
         e = run(argv[1], argv[2], argv[3]);
@@ -112,20 +179,25 @@ int main(int argc, char **argv)
                 printf("negative %s: errno=%d (%s)\n", argv[i], -e, e ? "rejected, ok" : "ACCEPTED, FAIL");
                 if (!e) fails++;
         }
-        if (argc == 12) {
+        if (argc >= 12) {
                 unsigned n = 0, n2 = 0;
                 e = rr_efs_apply(argv[7], argv[8], argv[9], 0, &n);
                 if (!e)
                         e = rr_efs_apply(argv[7], NULL, argv[9], 1, &n2);
                 printf("efs-ro positive: errno=%d files=%u checked=%u\n", -e, n, n2);
                 if (e || n != n2) fails++;
-#ifdef RR_MODEM
-                fails += efs_copy_check(argv[7], argv[9], n);
-#endif
                 e = rr_efs_apply(argv[10], argv[8], argv[11], 0, &n);
                 printf("efs-ro negative %s: errno=%d (%s)\n", argv[10], -e, e ? "rejected, ok" : "ACCEPTED, FAIL");
                 if (!e) fails++;
         }
+#ifdef RR_MODEM
+        if (argc != 13) {
+                printf("efs-ro copy check: no fixture directory: FAIL\n");
+                fails++;
+        } else {
+                fails += efs_copy_check(argv[12]);
+        }
+#endif
         printf("result: %s\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
 }

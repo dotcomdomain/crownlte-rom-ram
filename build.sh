@@ -92,11 +92,14 @@ if [ -f "$EL" ]; then
     "$EL" > neg-efs-sha.txt
   EFS_OK=$(mktemp -d efs-host-ok-XXXXXX); EFS_BAD=$(mktemp -d efs-host-bad-XXXXXX)
   EFS_ARGS=("$EL" payload/crownlte/efs-ro "$EFS_OK" neg-efs-sha.txt "$EFS_BAD")
+  # MODEM: the copy-check fixture (R6, Sol R1 S9)
+  if [ -n "${MODEM:-}" ]; then EFS_CP=$(mktemp -d efs-host-copy-XXXXXX); EFS_ARGS+=("$EFS_CP"); fi
 fi
 rc=0
 ./romram-host-test "$M" "$TR" payload/crownlte/sanitized neg-sha.txt neg-unknown.txt neg-absent.txt \
   "${EFS_ARGS[@]}" > host-test.log || rc=$?
 if [ -f "$EL" ]; then rm -rf -- "$EFS_OK" "$EFS_BAD"; fi
+if [ -n "${EFS_CP:-}" ]; then rm -rf -- "$EFS_CP"; fi
 if [ $rc != 0 ]; then grep -v '^  log:' host-test.log; exit $rc; fi
 cat host-test.log | grep -v '^  log:'
 
