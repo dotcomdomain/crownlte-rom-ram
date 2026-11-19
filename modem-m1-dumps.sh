@@ -2,8 +2,9 @@
 # crownlte modem M1: kmsg dumps and modem samples over the trial's own adb
 # link (RUN-SHEET "M1: how to run" step 4; Sol 6.2 R5 S33, S34; R6 S42, S43).
 #
-# usage (PC, Git Bash, a second window; start it as soon as modem-m1-run.sh
-# prints "running run-trial.sh on <run dir>"):
+# usage (PC, Git Bash; the agent starts it when run-trial.sh, under
+# modem-m1-run.sh, prints "capture <n>s + reboot recovery" (R12 S50), with
+# the run dir from the wrapper's "running run-trial.sh on <run dir>" line):
 #   bash modem-m1-dumps.sh <run dir>
 #
 # 1. Transport (S34): connects only through the NCM helper romram-adb.ps1,
@@ -27,8 +28,10 @@
 #    kernel ring, no CP or user text) every 15-50 s: half the span the
 #    previous dump held, so consecutive dumps overlap. A sample is usable
 #    only with modem_state read (an upper-case state, not an error) and at
-#    least one mailbox interrupt row; the mcu_ipc rate between consecutive
-#    usable samples is logged (WARN at 1000/s or more). Each dump's kmsg
+#    least one mcu_ipc row (R12 S48). The mcu_ipc rate is logged for every
+#    interval between consecutive usable samples that are both ONLINE (same
+#    boot by the identity check); a pair whose uptime or count does not
+#    increase is logged as invalid; WARN at 1000/s or more. Each dump's kmsg
 #    sequence range and the `alive` heartbeat's cache_dropped and kmsg_lost
 #    are logged; WARN lines for a cache_dropped increase (only a lead:
 #    build-71 also counts evicted bytes already sent) and for a coverage gap.
@@ -46,9 +49,15 @@
 #    values), summary.txt. Started again for the same run, it writes
 #    m1-adb-2/ ... m1-adb-9/ (never into an existing one). Nothing of the
 #    kmsg text is printed on the terminal.
+# 7. (R12 S50) The helper is bounded as a whole (its wait + 120 s) and runs
+#    with -CallTimeoutSec 30 (each of its adb calls bounded); every adb call
+#    here is bounded too. On INT/TERM the running command is stopped, only
+#    this script's own NCM endpoint is disconnected (taken from the helper's
+#    output if discovery was interrupted), the partial summary is written,
+#    and it exits 130/143.
 # Exit: 0 at least one valid dump; 1 refused before any dump (no trial adb,
 # wrong endpoint, not the M1 trial, wrong kernel, not root, bad run dir);
-# 2 connected but no valid dump.
+# 2 connected but no valid dump; 130/143 interrupted.
 # CROWNLTE_M1D_ADB, _PS, _HELPER, _WAIT, _MAXRUN, _SLEEPMAX and _SLEEPMIN
 # exist for the host test (modem-m1-dumps-test.sh); leave them unset.
 # Few processes per iteration (Git Bash pays about 0.1 s per process start):
@@ -86,25 +95,65 @@ note() { log "$*"; stamp "$*"; }
 [ -x "$A" ] || [ -f "$A" ] || { note "refused: adb $A missing"; exit 1; }
 [ -f "$HELPER" ] || { note "refused: NCM helper $HELPER missing"; exit 1; }
 
+# state for the summary, also written on INT/TERM (R12 S50)
+E=; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
+gaps=0; drops=0; usable=0; pairs=0; badpairs=0; maxrate=-; storms=0
+NCM_RE='^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$'
+CHILD=
+# Every long command runs in the background and is waited for, so INT/TERM act at
+# once (a trap does not run while bash waits for a foreground child).
+bg() { "$@" & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=; return "$rc"; }
+write_summary() {
+	{
+		echo "endpoint: ${E:-none}"
+		echo "identity: $ID"
+		echo "iterations: $i; valid dumps: $good; stop: $reason"
+		echo "five-minute sample: ${five_desc:-none (no usable sample at uptime >= 300 s)}"
+		echo "usable samples: $usable; ONLINE intervals with a valid mcu_ipc rate: $pairs; invalid pairs (uptime or counter not increasing): $badpairs; highest mcu_ipc rate: $maxrate/s; intervals at 1000/s or more (WARN): $storms"
+		echo "dump coverage gaps (WARN): $gaps; cache_dropped increases (WARN, leads only): $drops"
+		while IFS= read -r l; do
+			[[ $l == *"] cmd kmsg-"* ]] && echo "${l#*] cmd }"
+		done < "$L"
+	} > "$O/summary.txt"
+}
+on_signal() { # $1 name, $2 exit status: stop the running command, disconnect only this
+	trap - INT TERM	# script's own endpoint, write the partial summary
+	[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+	if [ -z "$E" ] && [ -e "$O/connect.log" ]; then	# interrupted during discovery: the helper may have connected
+		while IFS= read -r l || [ -n "$l" ]; do
+			l=${l%$'\r'}
+			[[ $l == *"PASS tcp "*" answers"* ]] && { l=${l##*PASS tcp }; l=${l%% answers*}; [[ $l =~ $NCM_RE ]] && E=$l; }
+		done < "$O/connect.log"
+	fi
+	[ -n "$E" ] && [[ $E =~ $NCM_RE ]] && timeout 20 "$A" disconnect "$E" >/dev/null 2>&1
+	reason="interrupted ($1)"
+	write_summary
+	note "stopped: $reason; endpoint ${E:-none} disconnected; partial summary: $O/summary.txt"
+	exit "$2"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+
 # ---- 1. connect through the NCM helper (no root) ----------------------------
 HW=$HELPER
 command -v cygpath >/dev/null 2>&1 && HW=$(cygpath -w "$HELPER")
 note "discovery: waiting up to ${WAIT}s for the trial's adb over NCM (romram-adb.ps1, no root)"
-"$PS" -NoProfile -ExecutionPolicy Bypass -File "$HW" -TimeoutSec "$WAIT" > "$O/connect.log" 2>&1
+# the helper bounds its own adb calls (-CallTimeoutSec); this bounds the helper as a whole
+bg timeout $((WAIT + 120)) "$PS" -NoProfile -ExecutionPolicy Bypass -File "$HW" -TimeoutSec "$WAIT" -CallTimeoutSec 30 > "$O/connect.log" 2>&1
 hrc=$?
-E=
 while IFS= read -r l || [ -n "$l" ]; do
 	l=${l%$'\r'}
 	[[ $l == *"PASS adb device "* ]] && E=${l##*PASS adb device }
 done < "$O/connect.log"
 note "helper rc=$hrc endpoint='$E'"
-[ "$hrc" = 0 ] || { note "refused: no trial adb over NCM (helper rc=$hrc; see connect.log)"; exit 1; }
+[ "$hrc" = 0 ] || { reason="refused: no trial adb over NCM"; note "refused: no trial adb over NCM (helper rc=$hrc; see connect.log)"; write_summary; exit 1; }
 if [ "$E" = "$USB49" ] || ! [[ $E =~ ^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$ ]]; then
 	note "refused: endpoint '$E' is not the trial's NCM adbd"
+	E=; reason="refused: not the trial's NCM endpoint"; write_summary
 	exit 1
 fi
-a() { timeout 40 "$A" -s "$E" "$@"; }
-quit() { timeout 20 "$A" disconnect "$E" >/dev/null 2>&1; exit "$1"; }
+a() { bg timeout 40 "$A" -s "$E" "$@"; }
+quit() { reason="refused"; write_summary; timeout 20 "$A" disconnect "$E" >/dev/null 2>&1; exit "$1"; }
 
 # ---- remote commands: identity first, payload only if it matches ------------
 HEAD='read u r < /proc/uptime; m=$(cat /proc/device-tree/model 2>/dev/null); b=$(cat /proc/sys/kernel/random/boot_id); k=$(uname -r); i=$(id -u); mm=0; [ "$m" = "$want_m" ] && mm=1; echo "@m1d model_ok=$mm boot=$b uname=$k uid=$i up=$u"'
@@ -130,6 +179,9 @@ if [ "$IDU" = 0 ]; then
 	note "identified: M1 trial DTB, kernel $IDK, boot $B; adbd already runs as root (no adb root sent)"
 else
 	note "identified: M1 trial DTB, kernel $IDK, boot $B, uid $IDU: adb root on $E"
+	# (R12 S52) `adb root` is addressed to this endpoint (-s); adbd restarts, so the
+	# transport changes anyway. The binding is the identity check right after it: the
+	# same model, the same boot id, 6.12 and uid 0, or the script refuses.
 	a root >> "$L" 2>&1
 	sleep 4
 	timeout 20 "$A" connect "$E" >> "$L" 2>&1
@@ -146,15 +198,15 @@ note "endpoint $E: $ID"
 # ---- 3. dumps and samples ----------------------------------------------------
 SAMPLE="$(pre "$B")$HEAD; $GUARD"' echo "modem_state=$(cat /sys/devices/platform/10000.mif_pdata/modem_state 2>&1)"; grep -E "mcu_ipc|cp_fail|cp_wdt" /proc/interrupts; echo "@m1d end"; else echo "@m1d skipped"; fi'
 DUMP="$(pre "$B")$HEAD; $GUARD"' timeout 3 cat /dev/kmsg; echo "@m1d cat_rc=$?"; else echo "@m1d skipped"; fi'
-# sample: "<end marker 0|1> <skipped 0|1> <irq rows> <mcu_ipc total> <uptime> <modem_state...>"
+# sample: "<end marker 0|1> <skipped 0|1> <irq rows> <mcu_ipc rows> <mcu_ipc total> <uptime> <modem_state...>"
 SAWK='{ sub(/\r$/, "") }
 NR == 1 && match($0, / up=[0-9.]+$/) { u = substr($0, RSTART + 4) }
 /^modem_state=/ && !m { m = 1; ms = substr($0, 13) }
 /^ *[0-9]+:/ && /mcu_ipc|cp_fail|cp_wdt/ { rows++
-	if (/mcu_ipc/) for (f = 2; f <= NF && $f ~ /^[0-9]+$/; f++) t += $f }
+	if (/mcu_ipc/) { mr++; for (f = 2; f <= NF && $f ~ /^[0-9]+$/; f++) t += $f } }
 $0 == "@m1d end" { e = 1 }
 $0 == "@m1d skipped" { sk = 1 }
-END { print e + 0, sk + 0, rows + 0, t + 0, (u == "" ? "-" : u), (m ? ms : "-") }'
+END { print e + 0, sk + 0, rows + 0, mr + 0, t + 0, (u == "" ? "-" : u), (m ? ms : "-") }'
 # dump: "<cat_rc> <records> <first seq> <last seq> <first us> <last us> <cache_dropped> <kmsg_lost>"
 KAWK='{ sub(/\r$/, "") }
 /^[0-9]+,[0-9]+,[0-9]+,/ { split($0, r, ","); if (!n) { f = r[2]; fu = r[3] } l = r[2]; lu = r[3]; n++ }
@@ -165,8 +217,7 @@ KAWK='{ sub(/\r$/, "") }
 $0 == "@m1d skipped" { c = "skipped" }
 END { print (c == "" ? "none" : c), n + 0, (n ? f : "-"), (n ? l : "-"), (n ? fu : "-"), (n ? lu : "-"), (d == "" ? "-" : d), (k == "" ? "-" : k) }'
 START=$SECONDS
-i=0; good=0; bad=0; reason=; prev_last=; prev_drop=; five=; five_desc=
-gaps=0; drops=0; usable=0; pu=; pt=; maxrate=-; storms=0
+prev_last=; prev_drop=; pu=; pt=; pms=
 while :; do
 	left=$((MAXRUN - (SECONDS - START)))
 	if [ "$left" -le 0 ]; then reason="collection budget ${MAXRUN}s spent"; break; fi
@@ -175,25 +226,31 @@ while :; do
 	a shell "$SAMPLE" > "$S" 2> "$S.err"; src=$?
 	a shell "$DUMP" > "$K" 2> "$K.err"; krc=$?
 	sok=0; kok=0
-	read -r send sskip rows tot up ms <<< "$(awk "$SAWK" "$S")"
+	read -r send sskip rows mrows tot up ms <<< "$(awk "$SAWK" "$S")"
 	read -r crc nrec first last fup lup drop lost <<< "$(awk "$KAWK" "$K")"
 	[ "$drop" = - ] && drop=
 	[ "$lost" = - ] && lost=
-	hdr_ok "$S" && [ "$send" = 1 ] && [[ $ms =~ ^[A-Z][A-Z_]*$ ]] && [ "$rows" -gt 0 ] && sok=1
+	hdr_ok "$S" && [ "$send" = 1 ] && [[ $ms =~ ^[A-Z][A-Z_]*$ ]] && [ "$mrows" -gt 0 ] && sok=1
 	hdr_ok "$K" && { [ "$crc" = 124 ] || [ "$crc" = 0 ]; } && [ "$nrec" -gt 0 ] && kok=1
-	stamp "cmd sample-$n rc=$src usable=$sok up=$up modem_state=$ms irq_rows=$rows mcu_ipc=$tot"
+	stamp "cmd sample-$n rc=$src usable=$sok up=$up modem_state=$ms irq_rows=$rows mcu_ipc_rows=$mrows mcu_ipc=$tot"
 	if [ "$sok" = 1 ]; then
 		usable=$((usable + 1))
-		if [ -n "$pu" ]; then	# mcu_ipc interrupts per second since the previous usable sample
-			dt=$(awk -v a="$pu" -v b="$up" 'BEGIN { printf "%.1f", b - a }')
-			rate=$(awk -v a="$pt" -v b="$tot" -v s="$dt" 'BEGIN { if (s > 0) printf "%d", (b - a) / s; else print "-" }')
-			stamp "irq mcu_ipc rate ${rate}/s over ${dt}s (sample-$n)"
-			if [ "$rate" != - ]; then
+		# (R12 S48) the mcu_ipc rate of each interval between consecutive usable samples, both
+		# ONLINE (same boot: HDR_RE); valid only with increasing uptime and a nondecreasing count
+		if [ -n "$pu" ] && [ "$pms" = ONLINE ] && [ "$ms" = ONLINE ]; then
+			read -r dt rate <<< "$(awk -v a="$pu" -v b="$up" -v c="$pt" -v d="$tot" 'BEGIN { s = b - a
+				if (s <= 0 || d < c) printf "%.1f invalid\n", s; else printf "%.1f %d\n", s, (d - c) / s }')"
+			if [ "$rate" = invalid ]; then
+				badpairs=$((badpairs + 1))
+				note "WARN mcu_ipc pair invalid (uptime or count not increasing) over ${dt}s (sample-$n)"
+			else
+				pairs=$((pairs + 1))
+				stamp "irq mcu_ipc rate ${rate}/s over ${dt}s (sample-$n)"
 				{ [ "$maxrate" = - ] || [ "$rate" -gt "$maxrate" ]; } && maxrate=$rate
 				[ "$rate" -ge 1000 ] && { storms=$((storms + 1)); note "WARN mcu_ipc interrupts at ${rate}/s over ${dt}s (sample-$n)"; }
 			fi
 		fi
-		pu=$up; pt=$tot
+		pu=$up; pt=$tot; pms=$ms
 		if [ -z "$five" ] && [[ ${up%%.*} =~ ^[0-9]+$ ]] && [ "${up%%.*}" -ge 300 ]; then
 			five=$n
 			five_desc="sample-$n, uptime ${up} s, modem_state=$ms"
@@ -237,22 +294,12 @@ while :; do
 	fi
 	left=$((MAXRUN - (SECONDS - START)))
 	[ "$wait_s" -gt "$left" ] && wait_s=$left
-	[ "$wait_s" -gt 0 ] && sleep "$wait_s"
+	[ "$wait_s" -gt 0 ] && bg sleep "$wait_s"
 done
 timeout 20 "$A" disconnect "$E" >/dev/null 2>&1
 
 # ---- 4. summary -----------------------------------------------------------------
-{
-	echo "endpoint: $E"
-	echo "identity: $ID"
-	echo "iterations: $i; valid dumps: $good; stop: $reason"
-	echo "five-minute sample: ${five_desc:-none (no usable sample at uptime >= 300 s)}"
-	echo "usable samples: $usable (two are needed for the mailbox interrupt rate); highest mcu_ipc rate: $maxrate/s; samples at 1000/s or more (WARN): $storms"
-	echo "dump coverage gaps (WARN): $gaps; cache_dropped increases (WARN, leads only): $drops"
-	while IFS= read -r l; do
-		[[ $l == *"] cmd kmsg-"* ]] && echo "${l#*] cmd }"
-	done < "$L"
-} > "$O/summary.txt"
+write_summary
 note "stopped: $reason; $good valid dumps, $usable usable samples, $gaps coverage gaps, $drops cache_dropped increases (summary: $O/summary.txt)"
 [ "$good" -gt 0 ] && exit 0
 exit 2

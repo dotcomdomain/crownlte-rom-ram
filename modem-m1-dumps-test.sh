@@ -27,6 +27,7 @@ cat > "$W/ps" <<'EOF'
 #!/bin/bash
 echo "ps $*" >> "$PHONE/calls.log"
 [ -e "$PHONE/helper" ] && while IFS= read -r l; do echo "$l"; done < "$PHONE/helper"
+[ -e "$PHONE/helper_stall" ] && { touch "$PHONE/helper_stalled"; sleep 60; }	# discovery hangs
 rc=1; [ -e "$PHONE/helper_rc" ] && read -r rc < "$PHONE/helper_rc"
 exit "$rc"
 EOF
@@ -53,9 +54,13 @@ shell)
 	read -r k < "$P/k" 2>/dev/null || k=0
 	echo "$((200 + 60 * (k + 1))).12 100.00" > "$P/uptime"
 	step=600; [ -e "$P/irqstep" ] && read -r step < "$P/irqstep"
+	tot=$((k * step)); [ -e "$P/irqback" ] && tot=$(( (3 - k) * 600 ))	# a count going backwards
 	if [ -e "$P/noirq" ]; then : > "$P/interrupts"
-	else printf ' 77: %d 0 0 0 GICv3 mcu_ipc\n 78: 0 0 0 0 GICv3 cp_wdt\n' $((k * step)) > "$P/interrupts"; fi
-	if [ -e "$P/nostate" ]; then rm -f "$P/modem_state"; else echo ONLINE > "$P/modem_state"; fi
+	elif [ -e "$P/nomcu" ]; then printf ' 78: 0 0 0 0 GICv3 cp_wdt\n' > "$P/interrupts"	# no mcu_ipc row
+	else printf ' 77: %d 0 0 0 GICv3 mcu_ipc\n 78: 0 0 0 0 GICv3 cp_wdt\n' $tot > "$P/interrupts"; fi
+	if [ -e "$P/nostate" ]; then rm -f "$P/modem_state"
+	elif [ -e "$P/offline2" ] && [ "$k" = 1 ]; then echo OFFLINE > "$P/modem_state"	# sample 2 not ONLINE
+	else echo ONLINE > "$P/modem_state"; fi
 	c=$2
 	c=${c//\/proc\/uptime/$P\/uptime}
 	c=${c//\/proc\/device-tree\/model/$P\/model}
@@ -207,7 +212,8 @@ check 'none49' "normal: 4.9 serial never addressed"
 check 'summ "stop: trial disconnected"' "normal: stop reason disconnect"
 check 'summ "identity: model_ok=1 boot=$BOOT1 uname=6.12.93-crownlte-diag+ uid=0"' "normal: identity in the summary"
 check 'summ "five-minute sample: sample-02, uptime 320.12 s, modem_state=ONLINE"' "normal: five-minute sample"
-check 'summ "usable samples: 3 " && summ "highest mcu_ipc rate: 10/s"' "normal: usable samples and the interrupt rate"
+check 'summ "usable samples: 3; ONLINE intervals with a valid mcu_ipc rate: 2; invalid pairs (uptime or counter not increasing): 0; highest mcu_ipc rate: 10/s"' "normal: usable samples and the interrupt rate"
+check 'grep -q "^ps .*-CallTimeoutSec 30" "$PHONE/calls.log"' "normal: the helper bounds its adb calls"
 check 'summ "coverage gaps (WARN): 0; cache_dropped increases (WARN, leads only): 0"' "normal: no WARN"
 check '[ "$(grep -c "cmd kmsg-.* rc=0 cat_rc=124 records=101 " "$RUN/m1-adb/dumps.log")" = 3 ]' "normal: statuses logged"
 check '! grep -q "line 5" "$PHONE/out"' "normal: no kmsg text on the terminal"
@@ -255,13 +261,60 @@ setup storm; echo 90000 > "$PHONE/irqstep"
 go "$RUN"
 check 'summ "highest mcu_ipc rate: 1500/s" && summ "1000/s or more (WARN): 2"' "mailbox interrupt storm warned"
 
+setup nomcu; touch "$PHONE/nomcu"
+go "$RUN"
+check '[ "$(nk)" = 3 ] && summ "usable samples: 0;" && summ "five-minute sample: none"' "samples with interrupt rows but no mcu_ipc row are not usable"
+
+setup irqback; touch "$PHONE/irqback"
+go "$RUN"
+check 'summ "ONLINE intervals with a valid mcu_ipc rate: 0; invalid pairs (uptime or counter not increasing): 2;" && summ "highest mcu_ipc rate: -/s"' "a decreasing count gives invalid pairs, no rate"
+
+setup offline2; touch "$PHONE/offline2"
+go "$RUN"
+check 'summ "usable samples: 3; ONLINE intervals with a valid mcu_ipc rate: 0;"' "intervals touching a non-ONLINE sample give no rate"
+
+# INT/TERM: the running command is stopped at once, only the own endpoint is
+# disconnected, the partial summary is written (R12 S50)
+go_sig() { # $1 signal, $2 file whose appearance is the moment, $3 grep pattern in it (or -)
+	local t0 i p
+	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
+	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
+	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=600 CROWNLTE_M1D_SLEEPMAX=60 CROWNLTE_M1D_SLEEPMIN=60 \
+		bash "$S" "$RUN" > "$PHONE/out" 2>&1 &
+	p=$!
+	set +m
+	for i in $(seq 1 300); do
+		[ -e "$2" ] && { [ "$3" = - ] || grep -q "$3" "$2"; } && break
+		sleep 0.1
+	done
+	sleep 0.5
+	t0=$SECONDS
+	kill -"$1" "$p"
+	wait "$p"; echo $? > "$PHONE/rc"
+	DUR=$((SECONDS - t0))
+	echo "$T $DUR" >> "$W/times"
+}
+for sig in TERM INT; do
+	setup sig-$sig; echo 999 > "$PHONE/dumps_left"
+	go_sig $sig "$RUN/m1-adb/dumps.log" "cmd kmsg-01"
+	code=143; [ $sig = INT ] && code=130
+	check '[ "$(rc)" = $code ] && [ "$DUR" -lt 10 ]' "$sig while waiting: rc $(rc) after $DUR s (want $code, under 10 s)"
+	check 'summ "stop: interrupted ($sig)" && summ "valid dumps: 1"' "$sig: partial summary written"
+	check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && [ "$(grep -c "^disconnect " "$PHONE/calls.log")" = 1 ]' "$sig: only the own endpoint disconnected"
+done
+setup sig-discovery; touch "$PHONE/helper_stall"
+go_sig TERM "$PHONE/helper_stalled" -
+check '[ "$(rc)" = 143 ] && [ "$DUR" -lt 10 ]' "TERM during discovery: rc $(rc) after $DUR s"
+check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && summ "stop: interrupted (TERM)"' "TERM during discovery: the endpoint the helper named is disconnected, summary written"
+check '[ "$(nread)" = 0 ]' "TERM during discovery: no read"
+
 setup noirq; touch "$PHONE/noirq"
 go "$RUN"
-check '[ "$(nk)" = 3 ] && summ "usable samples: 0 " && summ "five-minute sample: none"' "samples without interrupt rows are not usable"
+check '[ "$(nk)" = 3 ] && summ "usable samples: 0;" && summ "five-minute sample: none"' "samples without interrupt rows are not usable"
 
 setup nostate; touch "$PHONE/nostate"
 go "$RUN"
-check '[ "$(nk)" = 3 ] && summ "usable samples: 0 " && summ "five-minute sample: none"' "samples with a modem_state read error are not usable"
+check '[ "$(nk)" = 3 ] && summ "usable samples: 0;" && summ "five-minute sample: none"' "samples with a modem_state read error are not usable"
 
 setup sampletrunc; touch "$PHONE/noend"
 go "$RUN"

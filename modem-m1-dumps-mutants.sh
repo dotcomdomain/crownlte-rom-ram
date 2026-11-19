@@ -30,7 +30,8 @@ mut usb49-allowed 's/if \[ "\$E" = "\$USB49" \] || ! \[\[/if ! [[ $E = "$USB49" 
 mut any-endpoint 's/):5555\$ \]\]/):5555$|. ]]/'
 mut helper-rc-ignored 's/\[ "\$hrc" = 0 \] ||/true ||/'
 # identity before root (S42)
-mut helper-root 's/-TimeoutSec "\$WAIT" > "\$O\/connect.log"/-TimeoutSec "$WAIT" -Root > "$O\/connect.log"/'
+mut helper-root 's/-CallTimeoutSec 30 > /-CallTimeoutSec 30 -Root > /'
+mut helper-calls-unbounded 's/ -CallTimeoutSec 30 > / > /'
 mut pre-root-model-unchecked 's/\[ "\$IDM" = 1 \] ||/true ||/'
 mut pre-root-kernel-unchecked 's/\[\[ \$IDK == 6\.12\.\* \]\] ||/true ||/'
 mut post-root-boot-unchecked 's/\[ "\$IDB" = "\$B" \] && //'
@@ -57,7 +58,16 @@ mut no-bad-limit 's/\[ "\$bad" -ge 3 \]/false/'
 mut rc0-without-dump 's/^exit 2$/exit 0/'
 # samples (S41)
 mut no-sample-end-check 's/hdr_ok "\$S" && \[ "\$send" = 1 \] && /hdr_ok "$S" \&\& /'
-mut sample-irq-not-required 's/ && \[ "\$rows" -gt 0 \] && sok=1/ \&\& sok=1/'
+mut sample-irq-not-required 's/ && \[ "\$mrows" -gt 0 \] && sok=1/ \&\& sok=1/'
+mut sample-any-irq-row 's/\[ "\$mrows" -gt 0 \] && sok=1/[ "$rows" -gt 0 ] \&\& sok=1/'
+mut pair-validity-unchecked 's/if (s <= 0 || d < c)/if (s <= 0)/'
+mut pair-not-online 's/\[ "\$pms" = ONLINE \] && \[ "\$ms" = ONLINE \]/true/'
+# INT/TERM (R12 S50)
+mut no-term-cleanup "s/^trap 'on_signal TERM 143' TERM\$/:/"
+mut no-int-cleanup "s/^trap 'on_signal INT 130' INT\$/:/"
+mut signal-no-disconnect 's/\[ -n "\$E" \] && \[\[ \$E =~ \$NCM_RE \]\] && timeout 20 "\$A" disconnect "\$E" >\/dev\/null 2>&1$/:/'
+mut discovery-endpoint-not-recovered 's/\[\[ \$l =~ \$NCM_RE \]\] && E=\$l; }/:; }/'
+mut calls-in-foreground 's/^bg() { "\$@" & CHILD=\$!; wait "\$CHILD"; local rc=\$?; CHILD=; return "\$rc"; }$/bg() { "$@"; }/'
 mut sample-state-not-checked 's/ && \[\[ \$ms =~ \^\[A-Z\]\[A-Z_\]\*\$ \]\]//'
 mut no-storm-warn 's/\[ "\$rate" -ge 1000 \]/false/'
 mut no-five 's/-ge 300 \]; then/-ge 3000 ]; then/'
