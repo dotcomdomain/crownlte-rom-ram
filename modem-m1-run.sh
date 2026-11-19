@@ -54,6 +54,16 @@
 #    run-trial.sh restored and verified RECOVERY: reported as such, and the
 #    RESULT line carries that status (never rc=0); RECOVERY is verified here
 #    as on every exit.
+# 9. (R13, Sol R8 S53, S55) run-trial.sh defers INT/TERM while its flash
+#    write, the reboot request or a restore write is in flight and appends
+#    each step to <run dir>/trial-progress.log. If that log ends with a step
+#    still in flight ("-start") or one whose completion is unknown
+#    ("-uncertain"), a write may still land: this script then does not read
+#    RECOVERY (a read now could show the old image) and reports RECOVERY
+#    MAY STILL BE ARMED; verify it once the phone is back. rc 6 (the 4.9
+#    boot id after the return unreadable) is reported as M1 INDETERMINATE.
+#    After rc 0 the capture must show "PROBE + ROMRAM-START sent" (else
+#    rc 5: the container was not started).
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
 # CROWNLTE_M1_CAPTURE and CROWNLTE_M1_CAPTURE_SHA256 exist for the host test
 # (modem-m1-run-test.sh, mocked phone); leave them unset.
@@ -91,6 +101,9 @@ ARMED=0		# 1: this invocation started a trial and has not verified RECOVERY sinc
 VERIFIED=0	# 1: this invocation read RECOVERY = RESTORE (and flashed nothing since)
 PATCHED=	# the patched image copy on the PC (holds the reference)
 CHILD=		# run-trial.sh while it runs
+RUN=		# this invocation's run directory
+# a RECOVERY write or the reboot may still be in flight (R13 S53): run-trial.sh's last step
+in_flight() { [ -n "$RUN" ] && [ -s "$RUN/trial-progress.log" ] && tail -1 "$RUN/trial-progress.log" | grep -Eq -- '-(start|uncertain)$'; }
 on_49() { # the phone answers adb and runs the 4.9 kernel
 	$A get-state 2>/dev/null | grep -q device || return 1
 	case "$($A shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
@@ -132,11 +145,18 @@ on_exit() {
 		wait "$CHILD" 2>/dev/null
 	fi
 	[ -n "$PATCHED" ] && rm -f "$PATCHED"
-	if [ "$ARMED" = 1 ]; then
+	INFLIGHT=0
+	if [ "$ARMED" = 1 ] && in_flight; then
+		INFLIGHT=1
+		log "run-trial.sh stopped with '$(tail -1 "$RUN/trial-progress.log" | cut -d' ' -f2-)' last: a RECOVERY write or the reboot may still be in flight; not reading RECOVERY now"
+		[ "$rc" = 0 ] && rc=3
+	elif [ "$ARMED" = 1 ]; then
 		verify_recovery || { [ "$rc" = 0 ] && rc=3; }
 	fi
 	# "not armed" only on a hash verification in this invocation (R4 S11)
-	if [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; then
+	if [ "$INFLIGHT" = 1 ]; then
+		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight when run-trial.sh stopped); verify it once the phone is back (RUN-SHEET)"
+	elif [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; then
 		log "RESULT: rc=$rc; RECOVERY not armed (verified normal in this run)"
 	elif [ "$ARMED" = 1 ]; then
 		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (M1 image + NV reference); restore it by hand (RUN-SHEET)"
@@ -210,10 +230,15 @@ rc=$?
 CHILD=
 rm -f "$PATCHED"
 PATCHED=
+if [ "$rc" = 0 ] && ! grep -q "PROBE + ROMRAM-START sent" "$RUN/capture.log" 2>/dev/null; then
+	log "M1 FAILED: the capture shows no 'PROBE + ROMRAM-START sent' line (the container was not started)"
+	rc=5
+fi
 case $rc in
 0) ;;
 4) log "M1 DID NOT RUN: run-trial.sh rc=4 (no reboot into the trial: the reboot request failed or the 4.9 boot id did not change); verifying RECOVERY" ;;
-5) log "M1 FAILED: run-trial.sh rc=5 (the capture script failed; no usable serial capture); verifying RECOVERY" ;;
+5) log "M1 FAILED: run-trial.sh rc=5 (the capture failed or shows no launch evidence); verifying RECOVERY" ;;
+6) log "M1 INDETERMINATE: run-trial.sh rc=6 (the 4.9 boot id after the return was unreadable: whether the trial ran is unknown); verifying RECOVERY" ;;
 *) log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified" ;;
 esac
 exit "$rc"	# on_exit verifies RECOVERY (ARMED=1) and prints the RESULT line

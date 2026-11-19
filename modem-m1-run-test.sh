@@ -54,12 +54,18 @@ EOF
 P=$PHONE; D=$1
 echo "run-trial $*" >> "$P/calls.log"
 echo $$ > "$P/rt.pid"
+# a capture that started the container (R13: the wrapper checks it after rc 0)
+[ "$(cat "$P/rt_mode")" = nostart ] || echo "PROBE + ROMRAM-START sent at 65.8s" > "$D/capture.log"
 # the flashed image must carry the reference record of the phone's NV
 [ "$(tail -c 4096 "$D/recovery.img" | head -c 17)" = "CROWNLTE-NVREF-1" ] || { echo "no record"; exit 9; }
 tail -c 4096 "$D/recovery.img" | sed -n 2p | grep -q "^nv_sha256=$(cut -d' ' -f2 "$P/nv")\$" || { echo "wrong record"; exit 9; }
 sha256sum "$D/recovery.img" | cut -c1-64 > "$P/recovery"	# flashed: RECOVERY is armed
 case $(cat "$P/rt_mode") in
 ok) cp "$P/bright" "$P/recovery"; exit 0 ;;
+diesmidflash) echo "12:00:00 flash-start" >> "$D/trial-progress.log"; exit 143 ;;	# killed hard mid-write
+uncertain) printf '%s\n' "12:00:00 flash-start" "12:00:02 flash-uncertain" >> "$D/trial-progress.log"; exit 3 ;;
+indeterminate) cp "$P/bright" "$P/recovery"; exit 6 ;;	# restored; boot id unreadable
+nostart) cp "$P/bright" "$P/recovery"; exit 0 ;;	# restored, but no START in the capture
 noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did not change"; exit 4 ;;	# restored, did not run
 capfail) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: capture script exited 1"; exit 5 ;;	# restored, not captured
 lie) exit 0 ;;
@@ -314,6 +320,18 @@ T=capture-failed; mkphone capfail; runw M1_GO=1
 check '[ $RC = 5 ] && has "M1 FAILED: run-trial.sh rc=5"' "rc 5 not reported (rc $RC)"
 check 'last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "result line: $(last)"
 check '! grep -q "RESULT: rc=0" "$W/out"' "rc 5: rc=0 printed"
+
+# R13 S53: a write in flight when run-trial.sh stopped: RECOVERY is not read, possibly armed
+T=dies-mid-flash; mkphone diesmidflash; runw M1_GO=1
+check '[ $RC = 143 ] && has "a RECOVERY write or the reboot may still be in flight"' "in-flight write not reported (rc $RC)"
+check 'last | grep -qF "RESULT: rc=143; RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight"' "result line: $(last)"
+check '! grep -q "sha256sum /dev/block/by-name/RECOVERY" <(sed -n "/^run-trial/,\$p" "$P/calls.log") && [ "$(ndd)" = 0 ]' "RECOVERY read or written after an in-flight write"
+T=write-uncertain; mkphone uncertain; runw M1_GO=1
+check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (a write or the reboot was in flight"' "uncertain write (rc $RC): $(last)"
+T=indeterminate; mkphone indeterminate; runw M1_GO=1
+check '[ $RC = 6 ] && has "M1 INDETERMINATE: run-trial.sh rc=6" && last | grep -qF "RESULT: rc=6; $VERIFIED_OK"' "rc 6 (rc $RC): $(last)"
+T=no-start; mkphone nostart; runw M1_GO=1
+check '[ $RC = 5 ] && has "M1 FAILED: the capture shows no" && last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "no START after rc 0 (rc $RC): $(last)"
 
 T=capture-secs-700; mkphone ok; CSECS=700; runw M1_GO=1; CSECS=720
 check '[ $RC = 0 ] && started' "capture-seconds 700 refused (rc $RC)"

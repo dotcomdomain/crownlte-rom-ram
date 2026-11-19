@@ -16,7 +16,7 @@ run "$W/src" || { echo "baseline FAILS"; cat "$W/run.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/run.log")"
 MUT=(
 'rc-not-propagated|s/\nexit "\$rc"\t# on_exit/\nexit 0\t# on_exit/'
-'no-verify-at-exit|s/\tif \[ "\$ARMED" = 1 \]; then\n\t\tverify_recovery/\tif false; then\n\t\tverify_recovery/'
+'no-verify-at-exit|s/\telif \[ "\$ARMED" = 1 \]; then\n\t\tverify_recovery/\telif false; then\n\t\tverify_recovery/'
 'verify-trusts-run-trial|s/\t\trh=\$\(recovery_sha\)/\t\trh=\$RESTORE/'
 'armed-cleared-after-run-trial|s/\nCHILD=\nrm -f "\$PATCHED"/\nCHILD=\nARMED=0\nrm -f "\$PATCHED"/'
 'never-armed|s/\nARMED=1\n"\$RT"/\n"\$RT"/'
@@ -34,7 +34,7 @@ MUT=(
 'run-trial-unchecked|s/\ngrep -q "RECOVERY STILL ARMED" "\$RT" \|\|[^\n]*//'
 'restore-image-unchecked|s/\ngrep -q "\^RESTORE=\$RESTORE\\\$" "\$RT" \|\|[^\n]*//'
 'recovery-not-checked-before|s/if \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then\n\tVERIFIED=1/if true; then\n\tVERIFIED=1/'
-'r4-result-from-armed-only|s/\tif \[ "\$VERIFIED" = 1 \] && \[ "\$ARMED" = 0 \]; then/\tif [ "\$ARMED" = 0 ]; then/'
+'r4-result-from-armed-only|s/\telif \[ "\$VERIFIED" = 1 \] && \[ "\$ARMED" = 0 \]; then/\telif [ "\$ARMED" = 0 ]; then/'
 'r4-verified-from-start|s/\nVERIFIED=0\t# 1: this/\nVERIFIED=1\t# 1: this/'
 'r4-preflight-auto-restore|s/\tlog "RECOVERY is not the normal image before the trial: refusing/\tverify_recovery\n\tlog "RECOVERY is not the normal image before the trial: refusing/'
 'r4-verify-success-not-recorded|s/\t\t\tARMED=0\n\t\t\tVERIFIED=1\n/\t\t\tARMED=0\n/'
@@ -47,6 +47,9 @@ MUT=(
 'r12-capture-hash-unchecked|s/\[ "\$\(sha256sum < "\$CAP" \| cut -c1-64\)" = "\$CAPSHA" \] \|\|/true ||/'
 'r12-third-argument-accepted|s/\[ \$# -le 2 \] \|\|/true ||/'
 'r12-rc4-not-reported|s/\n4\) log "M1 DID NOT RUN[^\n]*//'
+'r13-inflight-ignored|s/if \[ "\$ARMED" = 1 \] && in_flight; then/if false; then/'
+'r13-uncertain-not-inflight|s/-\(start\|uncertain\)\$/-(start)\$/'
+'r13-start-unchecked|s/if \[ "\$rc" = 0 \] && ! grep -q "PROBE \+ ROMRAM-START sent"/if false \&\& ! grep -q "PROBE + ROMRAM-START sent"/'
 'r11-capture-secs-unchecked|s/\[ "\$SECS" -ge 700 \] && \[ "\$SECS" -le 900 \] \|\|/true ||/'
 )
 n=0; c=0
