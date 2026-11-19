@@ -1078,7 +1078,25 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## modem: M0 (unattended) and M1 (2026-11-17; M0 r2, r5, r6, r7 ran 2026-11-19; round 8 packs)
+## modem: M0 (unattended) and M1 (2026-11-17; M0 r2, r5, r6, r7, r8 ran 2026-11-19; round 8 packs)
+
+**M0 r8 hardware run, 2026-11-19 06:25-06:38 (`modem-m0-r8`, recovery `d8aca0f2`): warm PASS** on
+every line of the M0 verdict below, all of them in the serial kmsg stream (modem-1.md "M0 r8
+hardware run and round 9"). NV guard `passes (valid)`. No F1 this time (no overflow, no abort, no
+zygote exit), although the storm was the largest yet (53,079 + 49,377 failed ALLOW_DATA replies on
+`[PHONE0]` + `[PHONE1]`). The serial kmsg stream lost about 1,700 records between 495 s and 546 s
+(after `modem-check[late]` at 364 s): recorded; the `alive` heartbeat continued to 573.0 s and the
+teardown came at 577.2 s, so no fatal failure hides there (an unobserved interval for non-fatal
+oopses). **This run qualifies M1** (the r8 packs stay current: round 9 changed only rules).
+
+**Round 9 (Sol 6.2 R4 of round 8), 2026-11-19: rules only, no rebuild, no repack.** The r8 packs,
+kernel `bcc34d087` (Image `57b67241`) and ramdisks build-70/71 are unchanged and stay valid. This
+sheet: the real Android 16 RILJ patterns, verified on the M0 r7/r8 captures (S25); per-slot rules
+with the populated slot found from M1's own lines and a defined empty-slot storm (S26); evidence
+usability, restart attribution and F1 timing (S27); the uptime/wall-clock conversion through the
+mirrored `alive` heartbeat, capture-loss handling and periodic kmsg dumps in M1 (S28); the scan of
+the tail after the last NV poll (S29). S30 (the exemption's K-line parse) is resolved without a
+ramdisk change: modem-1.md "M0 r8 hardware run and round 9".
 
 **M0 r7 hardware run, 2026-11-19 05:35-05:47 (`modem-m0-r7`, recovery `eccba0fd`): warm PASS** on
 every line of the M0 verdict below (modem-1.md "M0 r7 hardware run and fix round 8"). Four kmsg
@@ -1109,7 +1127,8 @@ capture counts). One framework finding, F1 below: system_server aborted at about
 572-574 s.
 
 **F1, system_server JNI weak global reference table overflow (M0 only, known signature).** In M0
-the CP is never powered, so rild reports the radio unavailable (`radioState=2`) and telephony's
+the CP is never powered, so rild reports the radio unavailable (`radioStateChanged: 2` for both
+`[PHONE0]` and `[PHONE1]`) and telephony's
 PhoneSwitcher retries `ALLOW_DATA` without pause: every reply is `RADIO_NOT_AVAILABLE` (r5 82,574,
 r6 97,808 failures, 7,000-47,000 RIL lines a minute). Each RIL request acquires a wakelock;
 Android 16's PowerManagerService adds a binder frozen-state callback per acquisition
@@ -1135,7 +1154,12 @@ requests (86,624): F1 is expected in most 600 s M0 runs.
    `RADIO_NOT_AVAILABLE` storm is a recorded finding: the verdict uses the first-boot lines. Any
    other system_server or zygote restart in M0 is INCONCLUSIVE (report its abort lines).
 3. **Otherwise, M1:** any system_server or zygote restart between ONLINE and the scheduled return,
-   F1 or not, makes M1 INCONCLUSIVE (never a PASS).
+   F1 or not, makes M1 INCONCLUSIVE (never a PASS); RIL symptoms that fall in the recovery of
+   such a restart are not judged as radio failures (INCONCLUSIVE, R9 S27).
+An F1 abort counts as F1 from its overflow line and aborting stack, even when the teardown comes
+before the zygote exits (M0 r7). A check whose evidence interval is not fully observed (capture
+loss, clock step) is INCONCLUSIVE, never a PASS and never a FAIL, unless a confirmed FAIL line
+decides first (R9 S27, S28).
 "Abort" in the stability and FAIL rules means a kernel abort; a Java/ART abort in userspace
 (system_server, an app) is a framework restart and falls under rules 2-3.
 - **Repeated boot-time lines:** the framework sets `sys.boot_completed=1` again after such a
@@ -1241,7 +1265,7 @@ canonical-slot rule.
 
 | Pack (PC: `trial-romram-20261104\<name>`) | Gate | Run |
 |---|---|---|
-| `modem-m0-r8` (recovery `d8aca0f2`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
+| `modem-m0-r8` (recovery `d8aca0f2`; ran 2026-11-19 06:25: warm PASS, NV guard valid, **the M1 qualifier**) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
 | `modem-m1-r8` (recovery `e1929131`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy, **only if the EFS copy's `nv_data.bin` equals the 4.9 reference**; EFS read-only RAM copy | **attended, only through `modem-m1-run.sh`. Do not run until modem-m0-r8 has PASSED (warm variant, NV guard passing) and Sol has approved the M1 code including round 8** (owner D1) |
 | `modem-m0-r7` (ran once: warm PASS, F1 at ~574 s), `modem-m1-r7` (round 7) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0-r6` (ran once: warm PASS, F1 finding), `modem-m1-r6` (round 6) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
@@ -1334,6 +1358,8 @@ PASS of **`modem-m0-r8`** (the kernel and vehicle M1 runs) whose NV guard line i
 PASS (it shows the DT fallback works; recorded, but M1 starts by a warm reboot from 4.9 and uses
 the table), not an INCONCLUSIVE run, and not any r2, r5, r6 or r7 run (older kernels). If the NV
 guard says `FAILS (<reason>)`, M0 can still pass but M1 stays blocked; report the reason class only.
+Met by the `modem-m0-r8` run of 2026-11-19 06:25-06:38 (warm PASS, NV guard valid; round 9 changed
+only rules, so the r8 packs stay current).
 
 **FAIL:** any of these:
 - `CP memory map verification: FAIL!`, any `CP memory map: bin ...` line, `windows outside the
@@ -1359,6 +1385,16 @@ requirement, such a run is not a PASS: the list or its rule needs fixing first.
 (no cross-run comparison: it changes whenever 4.9 Lineage ran in between, rild rewrites
 `nv_data.bin`, the sensor hub its calibration), the NV guard verdict, any F1 restart (above) and
 its time.
+
+**kmsg loss (R9):** the serial kmsg stream can lose records (sequence gaps in field 2; M0 r6/r7
+lost a few at boot, which the logcat kernel buffer covered; M0 r8 lost about 1,700 between 495 s
+and 546 s, after `modem-check[late]`). Required lines are judged from any capture. A gap before
+`modem-check[late] PASS` that hides a required line the other captures also lack is INCONCLUSIVE.
+After `modem-check[late]`, M0 has no modem activity besides cbd's refused retries; gaps there are
+recorded, and fatal failures there are excluded only if the `crownlte-diag: alive` heartbeat
+continues every 15 s up to the teardown and the teardown line is present (a panic or SError would
+stop both). A non-fatal oops inside such a gap cannot be seen (panic_on_oops is off): record it as
+an unobserved interval in the report.
 
 **Which occurrence counts:** each required line is judged at its first occurrence in this boot
 (serial kmsg, the logcat kernel buffer or pstore; any capture counts). From round 7 a second start
@@ -1409,14 +1445,21 @@ last `discovery:` line.
 3. If it stops with `nv_data.bin changed within 10 s`, retry (airplane mode on first). Do not
    flash `modem-m1-r8\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
    at `NV reference FAIL (no reference record ...)`.
-4. During the run, keep this output once after boot and once after 5 min (the 5-min sample is
+4. (R9, S28) As soon as adb answers after boot, start the kmsg dumps that fill serial losses (the
+   M0 r8 serial stream lost about 1,700 kmsg records between 495 s and 546 s; the kernel ring holds
+   512 KiB, about 5,000 records, 90-140 s at the M0 rates), in a second Git Bash window:
+   `for i in $(seq 1 12); do adb shell "su -c 'timeout 3 cat /dev/kmsg'" > modem-m1-r8/kmsg-dump-$i.txt; sleep 50; done`
+   (kmsg carries no CP or user text, P1). Each dump has the `pri,seq,uptime,-;` records; a
+   sequence gap of the serial stream inside the decision window must be covered by a dump.
+   Also keep this output once after boot and once after 5 min (the 5-min sample is
    one of the two ONLINE samples of the stability criterion; the other is `modem-check[late]`):
    `adb shell 'su -c "cat /sys/devices/platform/10000.mif_pdata/modem_state;
    grep -E \"mcu_ipc|cp_fail|cp_wdt\" /proc/interrupts"'`
 5. Keep `kmsg-serial.txt` (the serial capture, `serial-ready.bin`), the pstore tail and the dmesg
    grep of M0 step 4. (R8, Sol R3 S21) The serial capture already carries what the telephony
    evidence below needs, checked on the M0 r6/r7 captures: logcat of all buffers as `L;` frames
-   with wall-clock times, including the radio buffer (`RILJ`, `PhoneSwitcher`, `radioState=`) and
+   with wall-clock times, including the radio buffer (`RILJ` with `radioStateChanged:` and
+   `ALLOW_DATA` lines tagged `[PHONE<n>]`, `PhoneSwitcher`, `ImsStack` slot lines) and
    the kernel buffer (`mif :` lines, so the kernel's ONLINE line has a wall-clock time on the same
    clock); and kmsg with the `ROMRAM deadline teardown` line. Keep the whole file; do not trim it.
 6. An early return to Lineage with `modem-check[nv] FAIL ...` in kmsg is the NV watch ending M1:
@@ -1491,33 +1534,21 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
     - no system_server or zygote restart in that window (precedence rules at the top: with no
       confirmed FAIL line, any such restart makes M1 INCONCLUSIVE);
     - the CP stop lines at the return reboot (below);
-  - (R8, Sol R3 S21) **telephony evidence, timestamped, from ONLINE through the teardown**, from
-    the `L;` frames of the serial capture (logcat wall-clock times):
-    - T_online = the time of the kernel-buffer copy of `state changed (BOOTING -> ONLINE)` (an
-      `L; ... mif :` line). T_end = the time of the last `L;` line (logd dies at the teardown).
-    - T_avail = the first `radioState=0` or `radioState=1` line (the radio is no longer
-      unavailable) after T_online. It must come within **60 s** of T_online (on 4.9 rild sends
-      INIT_END about 0.1 s after ONLINE, LOG49:1472-1580; 60 s leaves room for rild's own
-      initialisation and SIM start, and still leaves about 7 minutes observed).
-    - Grace for requests already in flight: `ALLOW_DATA ... RADIO_NOT_AVAILABLE` replies up to
-      **T_avail + 5 s** are not counted. The M0 r7 storm had 200 request/reply pairs measured at
-      0.3 ms mean, 2 ms maximum, so 5 s covers in-flight replies by a factor of over 1,000
-      without hiding a renewed storm.
-    - After T_avail + 5 s: **no** `ALLOW_DATA ... RADIO_NOT_AVAILABLE` reply and no `radioState=2`
-      line until T_end. One such reply is not a PASS (INCONCLUSIVE, report it); two or more, or a
-      return to `radioState=2`, is a FAIL (the radio dropped while the CP was ONLINE).
-    - No T_avail within 60 s of T_online: FAIL (the CP is ONLINE but the radio never became
-      available to telephony).
-    - Capture gaps: the `L;` stream must have no gap over **30 s** between T_online and T_end, and
-      T_end must be within 30 s before the teardown kmsg line. A larger gap, a missing
-      kernel-buffer ONLINE line or no `RILJ` lines after T_online prevents judgement:
-      INCONCLUSIVE (the M0 r7 capture's largest gap was 27.7 s, at boot, before any RIL traffic).
-    - Record T_online, T_avail, the counts before and after the grace window, and the largest gap.
-  - (R8, Sol R3 S22) **NV watch evidence:** `modem-check[nv] nv watch started` and numbered `nv
+  - **Telephony evidence, timestamped, from ONLINE through the teardown** (R8 S21; rewritten in R9
+    for Sol R4 S25-S28). See "M1: telephony evidence" below for the patterns, the clocks, the
+    slot rules and the decision table. In short: on the populated slot the radio leaves
+    UNAVAILABLE within the 60 s trial deadline and never returns to it, and no ALLOW_DATA request
+    sent after the settling allowance fails; the decision window must be fully observed.
+  - **NV watch evidence** (R8 S22, R9 S29): `modem-check[nv] nv watch started` and numbered `nv
     poll <n>: NV fallback lines 0` lines, the last one within **60 s** before the teardown kmsg
-    line (polls every 30 s plus the poll's own logcat dump). A missing start line, a missing or
-    stale last poll (more than 60 s before the teardown) is INCONCLUSIVE; any `modem-check[nv]
-    FAIL` line is a FAIL.
+    line (polls every 30 s plus the poll's own logcat dump). The polls are recent-liveness
+    evidence only: they cover what the captures held at each poll. The verdict therefore also
+    scans the **captured tail after the final poll** (serial kmsg and `L;` frames from the last
+    poll's time to the teardown) for the NV fallback strings of `modem-check.sh` (its
+    `NV_FALLBACK` list, modem-1.md section 10.1) and counts them, never printing the lines; any hit
+    is a FAIL. A missing start line, a missing or stale last poll (more than 60 s before the
+    teardown) or a capture gap in that tail is INCONCLUSIVE; any `modem-check[nv] FAIL` line is
+    a FAIL.
   - `modem-check[boot]` and `[late]` PASS (`modem_state` ONLINE at late, RADIO 0440 root:radio
     ro=1, EROFS, `NV fallback lines ...: 0` from working captures);
   - no `modem-check[nv] FAIL` (and the positive NV watch evidence above);
@@ -1533,8 +1564,9 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
   - an SMC error code other than 0xb at mode 2;
   - an SError (protected memory touched), a kernel abort/oops or a kernel panic;
   - a CP_FAIL during boot, or a CP crash loop;
-  - (R8 S21) no T_avail within 60 s of ONLINE, or repeated `ALLOW_DATA ... RADIO_NOT_AVAILABLE`
-    replies (or `radioState=2`) after the grace window;
+  - (R8 S21, R9) on the populated slot, with usable evidence: no radio-available line within the
+    60 s trial deadline, a return to `radioStateChanged: 2`, or two or more failed ALLOW_DATA
+    requests sent after the settling allowance ("M1: telephony evidence" below);
   - a mailbox interrupt storm (`/proc/interrupts` climbing by thousands per second while idle);
   - any NV fallback line, or a blind NV watch.
 - The phone returns to 4.9 at the deadline (or earlier through the NV watch) in every case.
@@ -1544,3 +1576,99 @@ Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49.
   - the SMC return codes and their times;
   - the time from BOOT_OFF to ONLINE;
   - `NV validation done` or `TIMEOUT` (cbd).
+
+### M1: telephony evidence (R9, Sol R4 S25-S28)
+Applied after the precedence rules: a confirmed independent FAIL line (kernel abort/oops, SError,
+panic, CP_FAIL/WDOG/CRASH, CP init/stop failure, NV guard/reference FAIL, a check FAIL) decides
+first, whatever the telephony evidence says.
+
+**1. Patterns** (extended regex on the `L;` frames of `serial-ready.bin`; RILJ only, one line per
+request or reply, phone-tagged). Verified on the M0 r7 and r8 captures (M0: radio always
+unavailable); counts r7 / r8:
+
+| What | Pattern | r7 | r8 |
+|---|---|---|---|
+| radio state (0 OFF, 1 ON, 2 UNAVAILABLE) | `RILJ    : \[UNSL\]< UNSOL_RESPONSE_RADIO_STATE_CHANGED radioStateChanged: ([012]) \[PHONE([01])\]` | value 2 only: PHONE0 35, PHONE1 35 | value 2 only: PHONE0 30, PHONE1 32 |
+| ALLOW_DATA request (time, serial) | `RILJ    : \[([0-9]+)\]> ALLOW_DATA allowed = (true\|false) \[PHONE([01])\]` | PHONE0 45,408; PHONE1 41,211 | PHONE0 53,096; PHONE1 49,400 |
+| ALLOW_DATA failed reply (`error 1` = RADIO_NOT_AVAILABLE) | `RILJ    : \[([0-9]+)\]< ALLOW_DATA error ([0-9]+) \[PHONE([01])\]` | PHONE0 45,379; PHONE1 41,187 (all `error 1`) | PHONE0 53,079; PHONE1 49,377 (all `error 1`) |
+| ALLOW_DATA success reply | `RILJ    : \[([0-9]+)\]< ALLOW_DATA \[PHONE([01])\]` | 0 | 0 |
+
+- In the table `\|` is the Markdown escape of `|` (use `(true|false)` with `grep -E`). The ERE's
+  `[` and `]` around `UNSL`, the serial and `PHONE<n>` are escaped as shown.
+- Do **not** count `RilRequest: [<serial>]< ALLOW_DATA error: ... RADIO_NOT_AVAILABLE` (r7 86,623,
+  r8 102,496): it repeats each failed reply without a phone tag. Do not use `RILC    :
+  radioStateChangedInd: radioState <n>` (the vendor RIL client: r7 shows 70 lines with value 1
+  while RILJ says 2 throughout) or the `radioState=` lines of other framework classes.
+- The success-reply form has not been seen yet (M0 never succeeds); a reply line for a request
+  serial that matches neither reply form is "unclassified" and makes the run INCONCLUSIVE.
+- A reply is matched to its request by serial (`[n]`) and phone tag; a request without a reply
+  before the teardown is recorded, not counted.
+
+**2. Slot mapping** (owner D11: the SIM is in slot 1, the second slot is empty).
+- Evidence in the M0 captures (r7, r8): `PhoneFactory: Creating Phone phoneId = 0` and `= 1`;
+  `UiccController: Adjusting numPhysicalSlots for firstApiLevel = 27 based on mCis.length` (no
+  slot-mapping HAL: one physical slot per RIL instance, slot index = phoneId = `[PHONE<n>]`); the
+  IMS stack logs per slot as `ImsStack: [s0] ...` / `[s1]` and `SlotState :: slotId=0|1`. In M0
+  both slots show `cardState=INVALID` / `simState=ABSENT` (the SIM is never read without a CP), so
+  M0 cannot show which slot is populated. Expected: tray slot 1 = slot index 0 = `[PHONE0]`.
+- M1 establishes it from its own capture: the populated slot P is the index whose `ImsStack: [s<P>]
+  SIM: updateSimState: cardState=<X>` reaches a value other than `INVALID` and `ABSENT` (and whose
+  `SlotState :: slotId=<P>` shows a `simState` other than `ABSENT`) after T_avail; the empty slot E
+  stays `ABSENT`. Exactly one populated slot is required for the slot-specific rules; if none or
+  both look populated, the slot-specific checks are INCONCLUSIVE (record the lines). A P other
+  than 0 is recorded (the tray-to-index assumption was wrong) but is judged the same way.
+
+**3. Clocks** (S28). `L;` times are wall clock; kmsg times are uptime. Convert with the heartbeat
+that PID1 writes to kmsg every 15 s and that logd mirrors into the kernel buffer:
+`crownlte-diag: alive elapsed_ms=<n> ...` appears as a kmsg record `14,<seq>,<uptime_us>,-;...`
+and as an `L;<wall> 0 0 I crownlte-diag: alive elapsed_ms=<n>` frame. For every pair with the same
+`elapsed_ms`, offset = wall - uptime. Worked on M0 r7: 39 mirrored pairs, offset 38121.873 s to
+38121.874 s (spread 1 ms); e.g. `modem-check[late] PASS` at uptime 346.211 s and wall 10:41:08.085
+(38468.085 s of the day) gives 38121.874 s; the teardown at uptime 577.192 s is therefore wall
+38699.065 s = 10:44:59.065, and the last `L;` frame (10:44:58.128) is 0.94 s before it. M0 r8: 35
+pairs, offset 41136.882-41136.883 s.
+- **Clock step:** a spread over 100 ms among the pairs inside the decision window is
+  INCONCLUSIVE.
+- **Capture loss** in the decision window is INCONCLUSIVE: a gap in the kmsg sequence numbers
+  (field 2) that the periodic kmsg dumps of "M1: how to run" step 4 do not fill; a spliced `L;`
+  frame (two frames' text merged on one line, r7 had 1, r8 0) carrying RILJ, ImsStack or
+  radio-state text; or an `L;` gap over 30 s once frames are sorted by time (the r7 capture's
+  largest sorted gap is 8.0 s, at 10:35:31 during boot, before any RIL traffic; Sol measured 8.03
+  s; the 27.7 s stated in round 8 was unsorted).
+
+**4. Times.** T_online = the ONLINE line (`state changed (BOOTING -> ONLINE)`), from kmsg via the
+offset or from its `L; ... mif :` copy. T_end = the teardown kmsg line converted to wall time.
+The decision window is [T_online, T_end].
+- **Trial deadline, 60 s:** T_avail(P) = the first `radioStateChanged: 0` or `1` with `[PHONE<P>]`
+  after T_online, required by T_online + 60 s. 60 s is a deadline chosen for this trial, not a
+  measured bound: neither 4.9's INIT_END timing (about 0.1 s after ONLINE, LOG49) nor the M0 reply
+  latency validates it. It is judged only if the evidence over [T_online, T_online + 60 s] is
+  usable (no capture loss, no clock step, no framework restart in that interval); otherwise
+  INCONCLUSIVE.
+- **Settling allowance, 5 s:** ALLOW_DATA requests sent before T_avail(P) + 5 s may still fail
+  (rild and the framework settle after the state change); their failed replies are recorded, not
+  counted. Late replies are classified by their **request** timestamps, not by when the reply
+  arrived. The allowance applies to replies only: a `radioStateChanged: 2 [PHONE<P>]` after
+  T_avail(P), even inside the 5 s, counts.
+
+**5. Decision** (populated slot P, empty slot E):
+
+| Evidence (usable window) | Verdict |
+|---|---|
+| any confirmed independent FAIL line | FAIL (decided first) |
+| framework restart after ONLINE, or the RIL symptoms below fall in the recovery of such a restart (between its `Runtime aborting`/`Exit zygote` and the first RILJ line of the new phone process) | INCONCLUSIVE |
+| no T_avail(P) by T_online + 60 s | FAIL |
+| `radioStateChanged: 2 [PHONE<P>]` after T_avail(P) | FAIL |
+| failed ALLOW_DATA on P, request sent at or after T_avail(P) + 5 s: one | INCONCLUSIVE |
+| the same: two or more | FAIL |
+| E: failed ALLOW_DATA (requests after T_avail(P) + 5 s) fewer than 10 in every 60 s window | recorded |
+| E: **sustained** retry storm = 10 or more failed replies in any 60 s window after T_avail(P) + 5 s | INCONCLUSIVE (finding: the second RIL instance is not serving; also F1 load). 10 a minute is two orders of magnitude below the M0 storm (thousands a minute per phone) and well above PhoneSwitcher's normal ALLOW_DATA traffic, which follows data-subscription changes |
+| E: radio state after ONLINE | recorded (a single CP serves both RIL instances; E staying UNAVAILABLE is a finding) |
+| unclassified reply line, no single populated slot, loss or a clock step in the window | INCONCLUSIVE |
+| otherwise | this part passes |
+- Record: T_online, T_avail(P), T_avail(E), the offset and its spread, P and E with their lines,
+  the counts of failed replies on P and E before and after the allowance, the largest sorted `L;`
+  gap and every kmsg sequence gap with whether a dump filled it.
+- Note on F1 timing (S27): the M0 r7 abort counts as the M0 F1 finding although the teardown came
+  before the zygote exited (crash_dump was still running); the overflow line and the aborting
+  stack are what identify it.
