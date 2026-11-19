@@ -53,7 +53,10 @@ if [ "$1" = -t ]; then	# adb -t <transport id>: the trial's current transport, o
 	shift 2
 fi
 case "$1" in
-connect|disconnect) echo "$1 $2"; exit 0 ;;
+connect)
+	[ -e "$P/connect_slow" ] && { touch "$P/connect_started"; sleep 3; }
+	echo "connect-done $2" >> "$P/calls.log"; echo "$1 $2"; exit 0 ;;
+disconnect) echo "$1 $2"; exit 0 ;;
 devices)
 	echo "List of devices attached"
 	# other devices adb may list: the 4.9 phone's USB serial and an emulator (never to be used)
@@ -167,7 +170,7 @@ nroot() { grep -c -- " root$" "$PHONE/calls.log"; }
 summ() { grep -q -- "$1" "$RUN/m1-adb/summary.txt"; }
 # every adb call except connect/disconnect is pinned to the endpoint
 # (R13 S62: identity and adb root go over -t <transport id>)
-pinned() { ! grep -v '^ps \|^connect \|^disconnect \|^READ \|^devices -l$' "$PHONE/calls.log" | grep -vF -- "-s $EP " | grep -vq -- '^-t [0-9][0-9]* '; }
+pinned() { ! grep -v '^ps \|^connect \|^connect-done \|^disconnect \|^READ \|^devices -l$' "$PHONE/calls.log" | grep -vF -- "-s $EP " | grep -vq -- '^-t [0-9][0-9]* '; }
 none49() { ! grep -q PHONE_SERIAL "$PHONE/calls.log"; }
 # the first identity command came before the first adb root
 id_before_root() { local f r; f=$(grep -n ' shell ' "$PHONE/calls.log" | head -1 | cut -d: -f1); r=$(grep -n -- ' root$' "$PHONE/calls.log" | head -1 | cut -d: -f1); [ -n "$f" ] && [ -n "$r" ] && [ "$f" -lt "$r" ]; }
@@ -344,6 +347,12 @@ for sig in TERM INT; do
 	check 'summ "stop: interrupted ($sig)" && summ "valid dumps: 1"' "$sig: partial summary written"
 	check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && [ "$(grep -c "^disconnect " "$PHONE/calls.log")" = 1 ]' "$sig: only the own endpoint disconnected"
 done
+# (R14 S71) TERM while the post-root reconnect is in flight: it settles before the disconnect
+setup sig-connect; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works" "$PHONE/connect_slow"
+go_sig TERM "$PHONE/connect_started" -
+check '[ "$(rc)" = 143 ] && grep -q "waiting for the in-flight adb connect to settle" "$PHONE/out"' "TERM during the reconnect: rc $(rc), no settle"
+cl() { grep -n -- "$1" "$PHONE/calls.log" | tail -1 | cut -d: -f1; }
+check '[ -n "$(cl "^connect-done")" ] && [ -n "$(cl "^disconnect ")" ] && [ "$(cl "^connect-done")" -lt "$(cl "^disconnect ")" ]' "the disconnect overtook the in-flight connect: $(tr "\n" "|" < "$PHONE/calls.log" | tail -c 300)"
 setup sig-discovery; touch "$PHONE/helper_stall"
 go_sig TERM "$PHONE/helper_stalled" -
 check '[ "$(rc)" = 143 ] && [ "$DUR" -lt 10 ]' "TERM during discovery: rc $(rc) after $DUR s"

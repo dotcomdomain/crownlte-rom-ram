@@ -76,7 +76,8 @@ SLEEPMIN=${CROWNLTE_M1D_SLEEPMIN:-15}
 USB49=PHONE_SERIAL
 # /model of the M1 trial DTB (exynos9810-crownlte-romram-v23a-modem-m1, 716976f5); the M0 DTB differs
 MODEL='Samsung Note9 ROM-in-RAM v23a modem m1 (int14 r6 trial + modem_v1 port; OWNER GATE G-CP (modem M1) OPEN FOR TESTING, do not run until M0 passed and Sol approved M1; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)'
-log() { printf '[%(%H:%M:%S)T] modem-m1-dumps: %s\n' -1 "$*"; }
+exec 3>&1	# the terminal: log() writes here even while a command's output is redirected (a trap)
+log() { printf '[%(%H:%M:%S)T] modem-m1-dumps: %s\n' -1 "$*" >&3; }
 
 RUN=${1:-}
 [ -n "$RUN" ] && [ -d "$RUN" ] || { log "refused: usage: modem-m1-dumps.sh <run dir of modem-m1-run.sh>"; exit 1; }
@@ -96,7 +97,7 @@ note() { log "$*"; stamp "$*"; }
 [ -f "$HELPER" ] || { note "refused: NCM helper $HELPER missing"; exit 1; }
 
 # state for the summary, also written on INT/TERM (R12 S50)
-E=; TID=; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
+E=; TID=; CONNECTING=0; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
 gaps=0; drops=0; usable=0; pairs=0; badpairs=0; maxrate=-; storms=0
 NCM_RE='^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$'
 CHILD=
@@ -140,7 +141,14 @@ drop_endpoint() {
 }
 on_signal() { # $1 name, $2 exit status: stop the running command, disconnect only this
 	trap - INT TERM	# script's own endpoint, write the partial summary
-	[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+	if [ -n "$CHILD" ] && [ "$CONNECTING" = 1 ]; then
+		# (R14 S71) an in-flight `adb connect` (bounded: timeout -k 5 20) settles first, so the
+		# disconnect below cannot be overtaken by it
+		note "waiting for the in-flight adb connect to settle before disconnecting"
+		wait "$CHILD" 2>/dev/null
+	elif [ -n "$CHILD" ]; then
+		kill "$CHILD" 2>/dev/null	# the helper or a bounded call: stopped at once
+	fi
 	drop_endpoint
 	reason="interrupted ($1)"
 	write_summary
@@ -214,7 +222,9 @@ else
 	# check is repeated on the new one: the same model, the same boot id, 6.12 and uid 0.
 	at root >> "$L" 2>&1
 	bg sleep 4
-	bg timeout 20 "$A" connect "$E" >> "$L" 2>&1	# tracked like every other call (S61)
+	CONNECTING=1
+	bg timeout -k 5 20 "$A" connect "$E" >> "$L" 2>&1	# tracked like every other call (S61)
+	CONNECTING=0
 	bg sleep 2
 	tid_of || { note "refused: adb lists no transport id for $E after adb root"; quit 1; }
 	stamp "transport $E after adb root: transport_id $TID"
