@@ -1713,10 +1713,14 @@ While the phone sleeps:
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
-     attempt's `serial-ready.bin`, `first-return-pmsg.bin`, `reset-reason.txt`, `capture.log` and
-     `done.flag` into `attempt-<date-time>/` in the pack dir, and says so in its log. Judge only the
-     files at the top of the pack dir. If `run-trial.sh` stops with `PHONE DID NOT RETURN`, the
-     pmsg and reset-reason files of that attempt are missing, not stale.
+     attempt's `serial-ready.bin`, `first-return-pmsg.bin`, `reset-reason.txt`, `capture.log`,
+     `done.flag` and `helper.out` into `attempt-<date-time>/` in the pack dir, and says so in its
+     log. Judge only the files at the top of the pack dir, and only if this attempt's own harness
+     log (`run.log`, written fresh with `>`) shows startup got past the archiving: it must contain
+     the `push` line (Sol sleepu-r2 R2 S1). If archiving fails, `run-trial.sh` exits before any phone
+     action and the pack-root files are the old ones: do not judge them. If `run-trial.sh` stops
+     with `PHONE DID NOT RETURN`, the pmsg and reset-reason files of that attempt are missing, not
+     stale. Run attempts one at a time, never two `run-trial.sh` at once.
    - `RETURN_SECS=600` gives the restarted phone 10 min to come back.
 3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
    `powershell -ExecutionPolicy Bypass -File C:\Users\Patrick\tools\trial-romram-20261104\romram-sleepu.ps1`
@@ -1754,10 +1758,12 @@ itself. Leave the run alone and report the helper log with the result.
   - line 2's `timer_eintr=` counts interrupted timer waits: usually about one per suspend attempt
     (aborted ones and Android retries add more; a freeze that finds the timer child outside its wait
     adds none, so a low count is not a finding). Information only.
-- The build-47 failure must be gone: line 1 reads `reason=deadline` (this alone is enough), and
+- The build-47 failure must be gone: line 1 reads `reason=deadline` (enough to identify the
+  restart cause; the third sleep's own verdict is still line 1's `verdict=`), and
   `grep -a "independent timer event=2" serial-ready.bin first-return-pmsg.bin` shows only
   `reason=1` (the deadline), never `reason=5` (sleep error). PID1 may not get to print that numeric
-  event before the restart: if it is absent, `reason=deadline` on line 1 decides.
+  event before the restart: if it is absent, `reason=deadline` on line 1 identifies the restart
+  cause.
 - Mode, watchdog, charger:
   `grep -aE "PM: suspend (entry|exit)|deep request:|kept armed|resume: armed|resume: found WTCON|deep cycle:|CPU_SUSPEND|G-CHG-RESTART|charger wdt kick" serial-ready.bin`
 - Reset cause: `cat reset-reason.txt`.
@@ -1789,7 +1795,10 @@ When the plan is done:
   woke it, `reason=deadline` (the build-47 criteria in the SLEEP_OK section above, unchanged in
   build-54).
   `older=` on line 2 should show the two plan sleeps (`single/s2idle ...`, `single/deep-slept ...`).
-- Charging came back (Sol sleepu R1 S1: a resumed kick alone is NOT enough), all of:
+The sleep verdict (a, b, c) above does not depend on charging. **Charging has its own verdict**
+(Sol sleepu-r2 R2 S3):
+
+**Charging PASS** (Sol sleepu R1 S1: a resumed kick alone is NOT enough), all of:
   - after step 2's `PM: suspend exit`, a successful restart line:
     `G-CHG-RESTART: charger restarted after CHG_DTLS ... restarts=N` or
     `G-CHG-RESTART: CHG set again (...)`;
@@ -1800,8 +1809,8 @@ When the plan is done:
     `G-CHG-RESTART: setting CHG again (...) failed`.
   `charger wdt kick: resumed` may appear but proves nothing on its own: it is printed before the
   restart is attempted.
-- Report separately (each is safe, charging just stays off for the boot, but each is a finding and
-  makes the charging item FAIL, not the sleep items):
+**Charging FAIL** (each is safe, charging just stays off for the boot, but each is a finding; the
+sleep verdict is unaffected), any of:
   - a permanent kick fault: `CNFG_06 bits 7:2 changed since probe`, `CNFG_06 bits 7:2 changed by the
     kick`, or `CNFG_06 CHGPROT locked` (would mean the charger watchdog expiry changed CNFG_06);
   - a chg-49 safety stop: `chg-49: no safe charger state could be verified` or
@@ -1809,9 +1818,10 @@ When the plan is done:
   - a restart failure line from the list above.
 
 **INCONCLUSIVE** (report; no verdict on that item; rerun the same pack):
-- **Charging only:** a successful restart line after step 2 and none of the charging FAIL lines,
-  but no later `healthd: battery ... st=2 ... chg=u` sample in the capture (e.g. the deadline came
-  first). The charging item is INCONCLUSIVE; the sleep items are judged on their own.
+- **Charging only:** neither Charging PASS nor Charging FAIL: e.g. a successful restart line but
+  no later `healthd: battery ... st=2 ... chg=u` sample in the capture (the deadline came first),
+  or no restart line and no fault line at all after step 2. Charging is INCONCLUSIVE; the sleep
+  verdict stands on its own.
 - **Summary `verdict=INCONCLUSIVE`.** The step's reason names the gap:
   - `suspended-time-short`: s2idle did not suspend timekeeping, or the sleep was cut;
   - `wake-irq-not-s2mps18`;
