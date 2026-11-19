@@ -44,7 +44,9 @@ MUT=(
 'clean-exit-stays-armed-quiet|s/\t\t\tARMED=0\n\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/'
 'hash-printed|s/sha256 kept out of logs\)"/sha256 \$NVSHA)"/'
 'r11-serial-not-pinned|s/\nexport ANDROID_SERIAL=PHONE_SERIAL\t[^\n]*//'
-'r11-capture-frames-unchecked|s/grep -q "CROWNLTE-UFS-PROBE-1" "\$CAP" && grep -q "CROWNLTE-ROMRAM-START-1" "\$CAP" \|\|/true ||/'
+'r12-capture-hash-unchecked|s/\[ "\$\(sha256sum < "\$CAP" \| cut -c1-64\)" = "\$CAPSHA" \] \|\|/true ||/'
+'r12-third-argument-accepted|s/\[ \$# -le 2 \] \|\|/true ||/'
+'r12-rc4-not-reported|s/\n4\) log "M1 DID NOT RUN[^\n]*//'
 'r11-capture-secs-unchecked|s/\[ "\$SECS" -ge 700 \] && \[ "\$SECS" -le 900 \] \|\|/true ||/'
 )
 n=0; c=0

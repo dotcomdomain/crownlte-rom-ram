@@ -60,6 +60,8 @@ tail -c 4096 "$D/recovery.img" | sed -n 2p | grep -q "^nv_sha256=$(cut -d' ' -f2
 sha256sum "$D/recovery.img" | cut -c1-64 > "$P/recovery"	# flashed: RECOVERY is armed
 case $(cat "$P/rt_mode") in
 ok) cp "$P/bright" "$P/recovery"; exit 0 ;;
+noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did not change"; exit 4 ;;	# restored, did not run
+capfail) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: capture script exited 1"; exit 5 ;;	# restored, not captured
 lie) exit 0 ;;
 restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
 back_on_trial_kernel) echo 6.12.0-crownlte > "$P/kernel"; echo "RECOVERY STILL ARMED: not on 4.9"; exit 3 ;;
@@ -84,7 +86,8 @@ mkpack "$W/pack"
 # R11 S37: a capture that sends READY, PROBE and START (as romram-capture.ps1)
 printf '%s\n' CROWNLTE-UFS-READY-1 CROWNLTE-UFS-PROBE-1 CROWNLTE-ROMRAM-START-1 > "$W/cap.ps1"
 printf '%s\n' CROWNLTE-UFS-READY-1 > "$W/cap-ready-only.ps1"
-CSECS=720
+CSECS=720; XARG=
+CAPSHA=$(sha256sum < "$W/cap.ps1" | cut -c1-64)	# R12 S49: the wrapper pins the capture by path and hash
 
 # a fresh phone: online on 4.9, normal RECOVERY and bright image, stable NV
 mkphone() { # rt mode
@@ -97,16 +100,16 @@ mkphone() { # rt mode
 	echo "$1" > "$P/rt_mode"
 }
 PACK=$W/pack; RTF=$W/run-trial.sh; SAMPLE=0
-wenv() { echo ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE"; }
+wenv() { echo ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE" CROWNLTE_M1_CAPTURE="${CAPF:-$W/cap.ps1}" CROWNLTE_M1_CAPTURE_SHA256="$CAPSHA"; }
 runw() { # $1: extra env (M1_GO=1 or empty)
 	runs0=$(nruns)
-	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" "$CSECS" "${CAPF:-$W/cap.ps1}" > "$W/out" 2>&1
+	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" "$CSECS" $XARG > "$W/out" 2>&1
 	RC=$?
 }
 runw_kill() { # $1 env, $2 signal, $3 file that shows the moment has come
 	runs0=$(nruns)
 	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
-	env $(wenv) $1 bash "$WR" "$PACK" "$CSECS" "${CAPF:-$W/cap.ps1}" > "$W/out" 2>&1 &
+	env $(wenv) $1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 &
 	local p=$! i
 	set +m
 	for i in $(seq 1 100); do [ -e "$3" ] && break; sleep 0.1; done
@@ -291,13 +294,27 @@ check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
 # R11 S37: a capture without PROBE/START, or too short or too long, is refused before any write
 T=capture-ready-only; mkphone ok; CAPF=$W/cap-ready-only.ps1; runw M1_GO=1; CAPF=
-check '[ $RC = 1 ] && has "does not send PROBE and START"' "READY-only capture not refused (rc $RC)"
+check '[ $RC = 1 ] && has "is not the M0-tested romram-capture.ps1"' "another capture script not refused (rc $RC)"
 check '[ $(nruns) = $runs0 ] && ! started' "READY-only capture: trial started"
 check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 for c in 600 699 901 abc; do
 	T=capture-secs-$c; mkphone ok; CSECS=$c; runw M1_GO=1; CSECS=720
 	check '[ $RC = 1 ] && has "capture-seconds" && [ $(nruns) = $runs0 ] && ! started' "capture-seconds $c not refused (rc $RC)"
 done
+# R12 S49: no third argument (the capture is fixed)
+T=third-argument; mkphone ok; XARG=$W/cap.ps1; runw M1_GO=1; XARG=
+check '[ $RC = 1 ] && has "no third argument" && [ $(nruns) = $runs0 ] && ! started' "a third argument not refused (rc $RC)"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+# R12: run-trial.sh exit 4 (did not run) and 5 (capture failed): reported, RECOVERY verified, never rc=0
+T=trial-did-not-run; mkphone noreboot; runw M1_GO=1
+check '[ $RC = 4 ] && has "M1 DID NOT RUN: run-trial.sh rc=4"' "rc 4 not reported (rc $RC)"
+check 'last | grep -qF "RESULT: rc=4; $VERIFIED_OK"' "result line: $(last)"
+check '! grep -q "RESULT: rc=0" "$W/out" && ! patched_left' "rc 4: rc=0 printed or patched copy left"
+T=capture-failed; mkphone capfail; runw M1_GO=1
+check '[ $RC = 5 ] && has "M1 FAILED: run-trial.sh rc=5"' "rc 5 not reported (rc $RC)"
+check 'last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "result line: $(last)"
+check '! grep -q "RESULT: rc=0" "$W/out"' "rc 5: rc=0 printed"
+
 T=capture-secs-700; mkphone ok; CSECS=700; runw M1_GO=1; CSECS=720
 check '[ $RC = 0 ] && started' "capture-seconds 700 refused (rc $RC)"
 

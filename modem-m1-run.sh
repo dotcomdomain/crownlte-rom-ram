@@ -4,8 +4,7 @@
 # independent check that RECOVERY is the normal image again.
 #
 # usage (PC, Git Bash; the phone runs 4.9 Lineage with root adb):
-#   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds (720)] [capture-script
-#     (trial-romram-20261104/romram-capture.ps1)]
+#   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds (720)]
 #   modem-m1-run.sh --make-record <nv-sha256> <nv-size> <out-file>   (tests)
 #
 # 1. Refuses unless M1_GO=1 (owner D1: M0 passed with the NV guard, Sol
@@ -39,16 +38,25 @@
 #    4.9 phone by its USB serial (ANDROID_SERIAL=PHONE_SERIAL, exported
 #    unconditionally): the trial's NCM adb that modem-m1-dumps.sh connects
 #    must never receive them or make them fail with "more than one device".
-# 7. (R11, Sol R6 S37) The capture must send READY, PROBE and START (the
-#    ROM-RAM PID1 starts the container only after all three):
-#    romram-capture.ps1 by default, as in M0; a capture script without the
-#    PROBE and START frames is refused. capture-seconds: 720 by default,
+# 7. (R11 S37, R12 S49) The capture must send READY, PROBE and START (the
+#    ROM-RAM PID1 starts the container only after all three). It is fixed:
+#    trial-romram-20261104/romram-capture.ps1 with the sha256 of the copy
+#    M0 r8 ran with (ca9eeb86); any other file or content is refused, and so
+#    is a third argument (a frame-name check would accept the names in a
+#    comment). capture-seconds: 720 by default,
 #    700-900 accepted (M0 r8 reached its return at 635 s; a shorter capture
 #    cuts the teardown and CP stop evidence). romram-capture.ps1 writes and
 #    reads done.flag next to its -Out file, i.e. in this run's new
 #    run-<time>-<pid> directory; the script refuses if one is there.
-# CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL and CROWNLTE_M1_SAMPLE_SECS exist
-# for the host test (modem-m1-run-test.sh, mocked phone); leave them unset.
+# 8. (R12) run-trial.sh exit 4 (no reboot into the trial: the reboot request
+#    failed or the 4.9 boot id did not change) and 5 (the capture script
+#    failed) mean the trial did not run or was not captured, although
+#    run-trial.sh restored and verified RECOVERY: reported as such, and the
+#    RESULT line carries that status (never rc=0); RECOVERY is verified here
+#    as on every exit.
+# CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
+# CROWNLTE_M1_CAPTURE and CROWNLTE_M1_CAPTURE_SHA256 exist for the host test
+# (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
 export ANDROID_SERIAL=PHONE_SERIAL	# the 4.9 phone, never a trial's NCM adb (R11)
@@ -142,17 +150,19 @@ trap 'log "interrupted (INT)"; exit 130' INT
 trap 'log "terminated (TERM)"; exit 143' TERM
 
 # ---- preconditions --------------------------------------------------------
-D=${1:?usage: M1_GO=1 modem-m1-run.sh <modem-m1 dir> [secs] [capture-script]}
+D=${1:?usage: M1_GO=1 modem-m1-run.sh <modem-m1 dir> [capture-seconds]}
 SECS=${2:-720}
-CAP=${3:-/c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1}
+[ $# -le 2 ] || { log "refused: the capture is fixed (romram-capture.ps1); no third argument"; exit 1; }
+CAP=${CROWNLTE_M1_CAPTURE:-/c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1}
+CAPSHA=${CROWNLTE_M1_CAPTURE_SHA256:-ca9eeb8660c709d3aa38c59f5dd441f3c10f71d07a8919ae4cf2d7d39068ff3a}
 [ "${M1_GO:-}" = 1 ] || { log "refused: set M1_GO=1 only after M0 PASSED (NV guard passes) and Sol approved M1"; exit 1; }
 (cd "$D" && sha256sum -c --quiet SHA256SUMS) || { log "pack does not match SHA256SUMS"; exit 1; }
 SZ=$(stat -c %s "$D/recovery.img")
 [ $((SZ % 4096)) = 0 ] || { log "image size not 4 KiB aligned"; exit 1; }
 [ "$(tail -c 4096 "$D/recovery.img" | tr -d '\000' | wc -c)" = 0 ] || { log "image tail is not zero padding"; exit 1; }
 [ -f "$CAP" ] || { log "capture script $CAP missing"; exit 1; }
-grep -q "CROWNLTE-UFS-PROBE-1" "$CAP" && grep -q "CROWNLTE-ROMRAM-START-1" "$CAP" ||
-	{ log "capture script $CAP does not send PROBE and START (the container would never start): use romram-capture.ps1"; exit 1; }
+[ "$(sha256sum < "$CAP" | cut -c1-64)" = "$CAPSHA" ] ||
+	{ log "capture script $CAP is not the M0-tested romram-capture.ps1 (sha256 ${CAPSHA:0:8}): refusing"; exit 1; }
 [[ $SECS =~ ^[0-9]+$ ]] && [ "$SECS" -ge 700 ] && [ "$SECS" -le 900 ] ||
 	{ log "capture-seconds '$SECS': use 700-900 (720; M0 r8 reached its return at 635 s)"; exit 1; }
 grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8}: refusing"; exit 1; }
@@ -200,7 +210,10 @@ rc=$?
 CHILD=
 rm -f "$PATCHED"
 PATCHED=
-if [ "$rc" != 0 ]; then
-	log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified"
-fi
+case $rc in
+0) ;;
+4) log "M1 DID NOT RUN: run-trial.sh rc=4 (no reboot into the trial: the reboot request failed or the 4.9 boot id did not change); verifying RECOVERY" ;;
+5) log "M1 FAILED: run-trial.sh rc=5 (the capture script failed; no usable serial capture); verifying RECOVERY" ;;
+*) log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified" ;;
+esac
 exit "$rc"	# on_exit verifies RECOVERY (ARMED=1) and prints the RESULT line
