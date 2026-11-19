@@ -1719,16 +1719,31 @@ user-space uevent could be shown as kernel-generated, and that two trial log sit
 synchronously in atomic context.
 
 **Do not run `int16-sleepu-r6`** (recovery `a12cdbc2`) either: Sol 6.2 R3 on r6 found that the
-synchronous abort summary still flushed the deferred per-source lines with IRQs off. Run
-`int16-sleepu-r7`.
+synchronous abort summary still flushed the deferred per-source lines with IRQs off.
 
-**Pack:** `int16-sleepu-r7` (PC: `trial-romram-20261104\int16-sleepu-r7`, recovery.img `ac2c2295`,
-68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r7`). It is `int16-sleepu-r6` with only the
+**Do not run `int16-sleepu-r7`** (recovery `ac2c2295`) any more: its 2026-11-19 run was clean but
+cannot suspend. All four attempts aborted about 9 ms after dwc3's `crownlte system suspend entry`:
+- the gadget disconnect sent `change@/devices/virtual/android_usb/android0` (`USB_STATE=DISCONNECTED`)
+  during the suspend;
+- the health HAL (pid 318, `vendor.health-samsung`) took the wakeup:
+  `NETLINK-15:android.hardwar:318/588`.
+
+The S-RTC wake alarm was never armed either, as in every earlier sleepu run: `IRQ mask TOP[0x02] <= 0xff
+failed (-5, read back 0x07)`. Run `int16-sleepu-r8`.
+
+**Pack:** `int16-sleepu-r8` (PC: `trial-romram-20261104\int16-sleepu-r8`, recovery.img `ee221982`,
+68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r8`). It is `int16-sleepu-r7` with only the
 kernel Image replaced (DTB, ramdisk, shim and parent identical; checked by unpacking and by rebuilding
 the shim, PROVENANCE.txt):
-- kernel `crownlte-integration-16` `84cdfb40d`, Image `fe55716f`: r6's kernel plus `84cdfb40d`: on
-  the trial path the abort summary (`PM: PM: Pending Wakeup Sources: ...`, same text) is deferred too.
-- r6's kernel changes, still in:
+- kernel `crownlte-integration-16` `11b34e838`, Image `f143e808`: r7's kernel plus
+  - `7e83376e4`: the android USB state uevent work runs on the freezable workqueue, so a
+    disconnect during a suspend is reported after the thaw (as the state is then), not in the
+    middle of the suspend;
+  - `4b3f5832a`: the S2MPS18 interrupt-mask read-back compares only the bits the chip implements
+    (INTSRC_MASK 0x07, INT6M 0x7f, others 0xff); the writes and the ACPM write policy are unchanged;
+    the PMIC interrupt (gpa0-1) gets armed and the RTC alarm IRQ wired;
+  - `11b34e838`: at its first step the trial plan logs whether the wake alarm RTC is present.
+- r7's kernel: `84cdfb40d` (the abort summary deferred on the trial path) and:
   - `076213954`: a uevent's `action@devpath` is shown only when `alloc_uevent_skb()` marked it
     kernel-generated (the privileged uevent relay sends user payloads with portid 0 too);
   - `aa2928092`: the per-source abort lines and the first-read line use `printk_deferred`; the first
@@ -1760,7 +1775,7 @@ the UFS device suspend (SSU POWERDOWN, link off, PHY isolation) and, at resume, 
 init (spm_lvl 5, as 4.9). If UFS does not come back, Android's SYSTEM/VENDOR reads fail (it runs from
 UFS, read-only): expect a crash or a hang until PID1's deadline restart. Report it (UFS verdict below).
 
-**If the phone hangs (r4-r7):** if `run-trial.sh` stops with `PHONE DID NOT RETURN` and the phone is
+**If the phone hangs (r4-r8):** if `run-trial.sh` stops with `PHONE DID NOT RETURN` and the phone is
 still hung (no screen, no adb, no restart), hold **Power + Volume Down** for about 10 s until it
 restarts; let it boot Lineage (4.9, BOOT); then restore by hand as at the end of `run-trial.sh`:
 `bright-recovery.img` to RECOVERY, and check the RECOVERY sha256 reads
@@ -1786,7 +1801,7 @@ While the phone sleeps:
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
 2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r7 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r8 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
@@ -1826,8 +1841,29 @@ itself. Leave the run alone and report the helper log with the result.
 ### Greps (Git Bash, in the trial dir)
 - Identification (serial):
   `grep -a "TRIAL ONLY" serial-ready.bin`
-  - three lines: `trial-deep-on-usb-host`, `trial-sleep-plan): 2 steps: s2idle 45 s, then deep 120 s;
-    default mem_sleep deep; wake alarm RTC present`, `trial-suspend-on-charger`.
+  - the boot lines: `trial-deep-on-usb-host`, `trial-sleep-plan): 2 steps: s2idle 45 s, then deep
+    120 s; default mem_sleep deep; wake alarm RTC ...`, `trial-suspend-on-charger`. The plan's boot
+    line is printed before the RTC registers, so it says `NOT present yet` even when all is well;
+  - (r8) at the first plan step: `trial-sleep-plan): trial plan: wake alarm RTC present (step 1)`.
+    `... NOT present (step N): the step alarm cannot wake the system` means the S-RTC is not usable
+    (see the PMIC item below): report it; the steps then end `woken-before-the-alarm` or `not-run`.
+- **PMIC interrupt armed (r8, S-RTC):** all of
+  `grep -a -E "PMIC IRQ armed on irq|PMIC IRQ not armed|IRQ mask (TOP|PMIC)\[|alarm IRQ NOT wired|wake alarms through the PMIC interrupt|wake enabled for irq [0-9]+ \(gpa0-1\)|PMIC interrupt:" serial-ready.bin`
+  - `s2mps18-acpm s2mps18-pmic: PMIC IRQ armed on irq N (gpa0-1, wake-capable): INT2M 0xfb (RTCA0
+    only), INTSRC_MASK 0xfe (PMIC source), others 0xff`, and no `IRQ mask ...[...] failed` and no
+    `PMIC IRQ not armed`;
+  - `s2mps18-acpm-rtc ...: rtc0: read_time + alarm 0 (no set_time), wake alarms through the PMIC
+    interrupt (OWNER GATE S-RTC)` (not `alarm IRQ NOT wired`);
+  - at each suspend, `wake enabled for irq N (gpa0-1): PMU EINT wake mask bit 1`;
+  - when an alarm fires: `PMIC interrupt: INTSRC ... INT1..7 ...` and the plan line's wake irq
+    `s2mps18-irq`.
+  A failure here is a finding (report the lines); the sleep verdict's alarm items then cannot PASS.
+- **No USB state uevent during a suspend (r8):**
+  `grep -a "crownlte trial: netlink during suspend" serial-ready.bin | grep -a -c "android_usb"`
+  prints 0. (r7: 72, i.e. 9 kernel lines per attempt plus their logcat `L;` copies,
+  `change@/devices/virtual/android_usb/android0`.) The RTM_NEWLINK
+  lines for `crownadb0` (carrier lost when the NCM function disconnects) are expected and held no
+  wakeup in r7.
 - The plan (serial; the summary is also repeated near the end of the pmsg):
   `grep -a "trial plan:" serial-ready.bin; grep -a "trial plan: done" first-return-pmsg.bin | tail -1`
 - PID1's deadline cycle (the third sleep: deep, the deadline alarm):
@@ -1929,7 +1965,7 @@ itself. Leave the run alone and report the helper log with the result.
     after the read; a failed resume; a SYNC CACHE reject with the sd suspend error; another guard
     reject in the window; not reached).
   - Report the whole output, the `look` lines included, with the result.
-- **Wakeup source names (r4-r7 diagnostic; information for the next step, no verdict):** same frame
+- **Wakeup source names (r4-r8 diagnostic; information for the next step, no verdict):** same frame
   filter (`grep -a -E '^[0-9]+,[0-9]+,[0-9]+,[^;]*;' serial-ready.bin | sort -t, -k2,2n -u | ...`):
   - on: `grep -a "crownlte trial: epoll wakeup sources named"` (one boot line);
   - every abort: `grep -a -E "Pending Wakeup Sources:|Last active Wakeup Source:|Abort:|crownlte trial: pending wakeup source:"`.
@@ -1953,7 +1989,7 @@ itself. Leave the run alone and report the helper log with the result.
     the nlmsg type (RTM_NEWLINK 16 / RTM_DELLINK 17 also with ifindex, the interface name from the
     message, e.g. `crownadb0`, flags and change). At most 32 lines per 5 s;
   - report all of them with the result. If the sleep steps now PASS, NETLINK did not abort on its own.
-- **The firmware fix held (r3, checked again in r4-r7)**, all of (r6: the kernel-frame filter in
+- **The firmware fix held (r3, checked again in r4-r8)**, all of (r6: the kernel-frame filter in
   these commands keeps continuation records, `[^;]*;` instead of `-;`, so it makes no gap itself; on
   the r3 log the old filter reported `GAP` in windows 1-3, the new one only in window 2, a real gap,
   sequence 10318 -> 10328):
@@ -2083,7 +2119,7 @@ sleep verdict is unaffected), any of:
   though line 1 says `verdict=INCONCLUSIVE:not-the-deadline`: the timer still ended the trial early.
   Report with `timer_eintr=`, and the errno from `independent timer event=2 reason=5 errno=N` if it
   was captured (PID1 may not print it before the restart; then the errno is unknown). The fix did
-  not hold, or the wrong pack ran: check `recovery.img` is `ac2c2295`.
+  not hold, or the wrong pack ran: check `recovery.img` is `ee221982`.
 - **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
-  or not back at all within `RETURN_SECS`: follow **If the phone hangs (r4-r7)** above (Power +
+  or not back at all within `RETURN_SECS`: follow **If the phone hangs (r4-r8)** above (Power +
   Volume Down if it is still hung, boot Lineage, restore RECOVERY by hand and verify `8763860c`).
