@@ -1089,6 +1089,26 @@ zygote exit), although the storm was the largest yet (53,079 + 49,377 failed ALL
 teardown came at 577.2 s, so no fatal failure hides there (an unobserved interval for non-fatal
 oopses). **This run qualifies M1** (the r8 packs stay current: round 9 changed only rules).
 
+**Round 11 (Sol 6.2 R6 of round 10), 2026-11-19: M1 procedure and checklist; no rebuild, no
+repack.** The r8 packs (`modem-m0-r8` `d8aca0f2`, `modem-m1-r8` `e1929131`; kernel `bcc34d087`,
+Image `57b67241`; ramdisks build-70/71) are unchanged and stay valid, and the `modem-m0-r8` run
+still qualifies M1. Changed on the PC side only:
+- the M1 wrapper `modem-m1-run.sh`, which is not in the pack's `SHA256SUMS`. Its capture now
+  sends READY, PROBE and START and runs 720 s (S37). Its adb calls are pinned to the 4.9 phone.
+- `modem-m1-dumps.sh`: it connects without root, checks the M1 DTB model, the 6.12 kernel and the
+  boot id before `adb root` and inside every remote command, counts usable samples and the mailbox
+  interrupt rate, and has separate discovery and collection budgets (S42, S43).
+This sheet:
+- one authoritative M1 checklist (C1-C23) with the evidence source and interval of every item,
+  including the xmit_bin stages, the timing bounds, cbd's `NV validation done`, two usable
+  samples, the scheduled teardown and the ordered same-boot CP stop. The decision order is
+  confirmed failure, then observed unmet requirement, then insufficient evidence, then PASS (S41);
+- NV coverage from the first cbd/rild record through the teardown (S38);
+- capture-loss rules bracketing both ends against independent markers, with `cache_dropped` as a
+  lead only (S40);
+- the restore-by-hand commands pinned to the 4.9 phone's serial.
+The owner fixed S39 in `run-trial.sh` and `restore-after-hang.sh`.
+
 **Round 10 (Sol 6.2 R5 of round 9), 2026-11-19: the M1 verdict simplified; rules and a PC
 script only, no rebuild, no repack.** The r8 packs (`modem-m0-r8` `d8aca0f2`, `modem-m1-r8`
 `e1929131`; kernel `bcc34d087`, Image `57b67241`; ramdisks build-70/71) are unchanged and stay
@@ -1169,12 +1189,12 @@ requests (86,624): F1 is expected in most 600 s M0 runs.
    other system_server or zygote restart in M0 is INCONCLUSIVE (report its abort lines).
 3. **Otherwise, M1 (R10):** a system_server or zygote restart between ONLINE and the scheduled
    return, F1 or not, does not decide M1: it is recorded prominently ("M1: recorded
-   observations", O1) and makes a PASS "PASS with findings". The PASS list's own evidence (kernel
+   observations", O1) and makes a PASS "PASS with findings". The checklist's own evidence (kernel
    lines, the NV watch, which run outside the framework) must still hold over the whole window.
 An F1 abort counts as F1 from its overflow line and aborting stack, even when the teardown comes
 before the zygote exits (M0 r7). A check whose evidence interval is not fully observed (capture
 loss, clock step) is INCONCLUSIVE, never a PASS and never a FAIL, unless a confirmed FAIL line
-decides first (R9 S27, S28; for M1 the capture-loss rule of "M1: verdict", R10 S33).
+decides first (R9 S27, S28; for M1 the capture-loss rules of "M1: verdict", R10 S33, R11 S40).
 "Abort" in the stability and FAIL rules means a kernel abort; a Java/ART abort in userspace
 (system_server, an app) is a framework restart and falls under rules 2-3.
 - **Repeated boot-time lines:** the framework sets `sys.boot_completed=1` again after such a
@@ -1317,11 +1337,13 @@ M0 does not use the M1 NV reference flow.
 1. Pre-checks as for every ROM-RAM trial: adb `device`, screen off, no call, battery 30 % or more,
    BOOT untouched.
 2. Flash `modem-m0-r8\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly
-   as with the int16 packs. No serial input is needed besides the usual `CROWNLTE-UFS-READY-1`.
+   as with the int16 packs. (Corrected in R11.) The capture must send READY, PROBE and START, as
+   `romram-capture.ps1` does: the M0 r8 run used it (`PROBE + ROMRAM-START sent at 65.8s`). With
+   READY alone the container never starts.
 3. Let it run to the deadline (600 s) and return to Lineage. `run-trial.sh` restores RECOVERY.
-4. Keep `kmsg-serial.txt` and the pstore tail. If adb answered during the run, also keep:
-   `adb shell 'su -c "dmesg"' | grep -E "mif:|mcu_ipc|shm_ipc|modem|PMUCAL|SError|Internal error"`
-   and, on the phone, the logcat greps of M0 #16-#17 (cbd, rild).
+4. Keep `kmsg-serial.txt` and the pstore tail. (R11) The earlier optional
+   `adb shell 'su -c "dmesg"'` named no device and is withdrawn. M0's evidence is the serial
+   capture and the pstore tail; the M1 dumps go only through `modem-m1-dumps.sh`.
 
 ### M0: verdict
 Judge each line of modem-1.md section 9 "M0" (#1-#21). Three outcomes: **PASS**, **FAIL**, and
@@ -1427,8 +1449,11 @@ last `discovery:` line.
 - With the MEM table, cbd's mode-0 secure-boot SMC gets `mode | 0xF0000000` as on 4.9; the
   `mode=0, size=0x1e40, addr=0x2410ec0` line prints the mode before that, as 4.9 did.
 - The phone runs 4.9 Lineage with root adb (as for every trial).
-- (R10) `modem-m1-r8\modem-m1-dumps.sh` is beside the pack (rom-ram `modem-m0m1`, see step 4) and
-  `C:\Users\Patrick\tools\trial-romram-20261104\romram-adb.ps1` is the NCM helper it uses.
+- (R10, R11) Beside the pack (rom-ram `modem-m0m1`):
+  - `modem-m1-r8\modem-m1-dumps.sh` (step 4) uses the NCM helper
+    `C:\Users\Patrick\tools\trial-romram-20261104\romram-adb.ps1`, without `-Root`;
+  - `modem-m1-r8\modem-m1-run.sh` (round 11) uses the capture
+    `C:\Users\Patrick\tools\trial-romram-20261104\romram-capture.ps1` (step 2).
 - SIM in slot 1 (D11) or no SIM; no calls, no SMS, never dial emergency numbers. The CP may register
   on the network (rild runs): that is expected.
 - **The barrier is the NV reference.** PID1 exposes RADIO, and so lets the CP be powered, only if
@@ -1446,67 +1471,97 @@ last `discovery:` line.
 
 ### M1: how to run (attended)
 1. Pre-checks as M0 step 1.
-2. On the PC (Git Bash), from the trial folder:
-   `M1_GO=1 bash modem-m1-r8/modem-m1-run.sh modem-m1-r8 600 /c/Users/Patrick/tools/ready-capture-auto.ps1`.
-   The wrapper does the following, then runs `run-trial.sh` unchanged on a new
-   `modem-m1-r8\run-<time>\` folder. The results stay there, and the patched image is deleted
-   afterwards.
+2. On the PC (Git Bash), from the trial folder `C:\Users\Patrick\tools\trial-romram-20261104`:
+   `M1_GO=1 bash modem-m1-r8/modem-m1-run.sh modem-m1-r8 720 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   (R11, Sol R6 S37) The ROM-RAM PID1 starts the container only after READY, PROBE and START on
+   the serial link. `romram-capture.ps1` sends all three, as in M0 r8: `PROBE + ROMRAM-START
+   sent`. The wrapper refuses a capture script without the PROBE and START frames (so
+   `ready-capture-auto.ps1` is refused), and capture-seconds outside 700-900. 720 s is used
+   because M0 r8 reached its return at 635.4 s, and 600 s would cut the teardown and CP stop
+   evidence.
+   The wrapper does the following, then runs `run-trial.sh` on a new
+   `modem-m1-r8\run-<time>-<pid>\` folder. The results stay there, and the patched image is
+   deleted afterwards.
+   - It sends every adb command, its own and `run-trial.sh`'s, to the 4.9 phone by its USB
+     serial: it exports `ANDROID_SERIAL=<SERIAL>` unconditionally (R11).
    - It checks the pack against `SHA256SUMS` and that the image tail is zero.
    - It reads the size and sha256 of `nv_data.bin` on 4.9 twice, 10 s apart.
    - It puts the reference record into the last 4 KiB of a copy of the image.
    - It refuses unless `C:\Users\Patrick\tools\run-trial.sh` is the version with the verified
      restore (EXIT trap, `RECOVERY STILL ARMED`, restore image `8763860c…`) and RECOVERY on the
-     phone is the normal image before the trial.
-   - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (round 4, `2a54a9ba`; unchanged in rounds 5,
-     6, 7 and 8).
+     phone is the normal image before the trial. `run-trial.sh` (owner, R6 S39) also refuses
+     before arming unless the phone is on 4.9, RECOVERY is `8763860c…` and
+     `/data/local/tmp/bright-recovery.img` hashes to `8763860c…`. It checks that hash again before
+     every restore write.
+   - `romram-capture.ps1` ends a capture early when `done.flag` appears next to its output file,
+     which is the new run folder. `run-trial.sh` moves any earlier `done.flag` there into
+     `attempt-<time>\`, the capture deletes one at its start, and the wrapper refuses if one is
+     present. Nothing creates `done.flag` in M1.
+   - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (R11; it was `2a54a9ba` in rounds 4-10). It is
+     not in the pack's `SHA256SUMS`, which covers `recovery.img` and `manifest.json` only.
 3. If it stops with `nv_data.bin changed within 10 s`, retry (airplane mode on first). Do not
    flash `modem-m1-r8\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
    at `NV reference FAIL (no reference record ...)`.
-4. (R10, Sol R5 S34) **The pinned kmsg dumps and samples.** As soon as the wrapper prints
+4. (R10 S34, R11 S42/S43) **The pinned kmsg dumps and samples.** As soon as the wrapper prints
    `running run-trial.sh on modem-m1-r8/run-<time>-<pid> ...`, open a second Git Bash window in
-   the trial folder (`C:\Users\Patrick\tools\trial-romram-20261104`) and run, with the run
-   directory exactly as the wrapper printed it:
+   the trial folder and run, with the run directory exactly as the wrapper printed it:
    `bash modem-m1-r8/modem-m1-dumps.sh modem-m1-r8/run-<time>-<pid>`
-   - **Transport.** It connects only through the NCM helper `romram-adb.ps1 -Root` (it waits up
-     to 600 s for the trial's adbd at `[fe80::1%<if>]:5555` or `169.254.42.1:5555`, connects and
-     runs `adb root`), then addresses every command with `adb -s <that endpoint>`. It ignores
-     `ANDROID_SERIAL` (`run-trial.sh` exports the 4.9 phone's USB serial `<SERIAL>`) and
-     refuses that serial or any endpoint that is not one of the two NCM forms.
-   - **Trial kernel and root.** Before the first dump, `uname -r` must be `6.12.*` and `id -u` 0
-     on that endpoint; the output of every later command starts with the same check, so a dump
-     can only come from the trial kernel as root.
-   - **Loop.** Every 15-50 s (half the time span the previous dump held, so consecutive dumps
-     overlap): a sample (uptime, `modem_state`, the `mcu_ipc`/`cp_fail`/`cp_wdt` lines of
-     `/proc/interrupts`) and a kmsg dump (`timeout 3 cat /dev/kmsg`: the whole kernel ring; kmsg
-     carries no CP or user text, P1). It logs each dump's kmsg sequence range and the `alive`
-     heartbeat's `cache_dropped` (the serial cache-discard counter) and `kmsg_lost`.
-     `WARN cache_dropped <a> -> <b>` means the serial capture lost bytes; `WARN dump coverage gap:
-     kmsg seq <x>-<y> is in no dump` means kernel records no dump holds.
-   - **Stop.** It ends by itself when the trial disconnects (the container teardown at about
-     575 s ends adbd), when the endpoint no longer runs 6.12 as root, after 3 failed iterations
-     in a row, or after 900 s, and then disconnects the endpoint.
-   - **Output** in `<run dir>\m1-adb\` (`m1-adb-2\` ... if it is started again for the same run):
-     `connect.log` (the helper), `kmsg-NN.txt` and `sample-NN.txt` (stdout of each command, stderr
+   - **Transport.** It connects through the NCM helper `romram-adb.ps1` **without** `-Root`. The
+     helper waits up to 600 s (the discovery budget) for the trial's adbd at
+     `[fe80::1%<if>]:5555` or `169.254.42.1:5555`, then connects. The script then addresses every
+     command with `adb -s <that endpoint>`. It unsets `ANDROID_SERIAL` and refuses the 4.9
+     phone's USB serial or any endpoint that is not one of the two NCM forms.
+   - **Identity before root.** As the unprivileged adb shell, the device tree `/model` must be
+     the M1 trial DTB's (DTB `716976f5`; the M0 DTB differs) and `uname -r` must be `6.12.*`. The
+     boot id is recorded. Only then, and only if the shell is not root yet, does it send
+     `adb root`. After that it requires the same model, the same boot id, 6.12 and uid 0.
+   - **Every command checks again on the phone** (model, boot id, kernel, uid) before it reads
+     anything. If the check fails it prints `@m1d skipped` instead of reading, and the script
+     stops.
+   - **Loop.** Every 15-50 s (half the span the previous dump held, so dumps overlap) it takes:
+     - a sample: uptime, `modem_state`, and the `mcu_ipc`/`cp_fail`/`cp_wdt` lines of
+       `/proc/interrupts`. A sample is **usable** only with a readable upper-case `modem_state`
+       and at least one interrupt row. The mcu_ipc rate between usable samples is logged.
+     - a kmsg dump: `timeout 3 cat /dev/kmsg`, the whole kernel ring; kmsg carries no CP or user
+       text (P1). Each dump's sequence range is logged, plus the heartbeat's `cache_dropped` and
+       `kmsg_lost`.
+   - **WARN lines:**
+     - `WARN cache_dropped ...` is a lead only: build-71 also counts evicted bytes that were
+       already sent. Look for cuts in the serial capture.
+     - `WARN dump coverage gap` names kernel records that no dump holds.
+     - `WARN mcu_ipc interrupts at <n>/s` means a possible mailbox storm.
+   - **Stop.** It ends by itself:
+     - when the trial disconnects (the container teardown at about 575 s ends adbd);
+     - when the endpoint no longer passes the identity check;
+     - after 3 failed iterations in a row;
+     - when the 900 s collection budget (counted from the first sample) is spent. Waits are
+       capped to the remaining budget; an iteration can overrun by at most its own adb calls
+       (2 × 40 s plus 20 s).
+     It then disconnects the endpoint.
+   - **Output** in `<run dir>\m1-adb\` (`m1-adb-2\` ... if started again for the same run):
+     `connect.log`, `id.txt`, `kmsg-NN.txt` and `sample-NN.txt` (stdout of each command, stderr
      in `.err`), `dumps.log` (every command with its status and the parsed values) and
-     `summary.txt` (stop reason, the five-minute sample, coverage gaps, `cache_dropped`
-     increases). The kmsg text is never printed on the terminal. Exit status 0: at least one valid
-     dump; 1: refused before any dump; 2: connected, no valid dump.
-   - **What the owner does.** Start it and leave it. Within a few minutes of the reboot it prints
-     `endpoint [fe80::1%<if>]:5555: uname=6.12... uid=0 up=...`, then one `dump NN: ...` line per
-     dump. If it ends with `refused: no trial adb over NCM` or another `refused:` line, let M1
-     go on, start it once more (it writes `m1-adb-2\`), and report it; without dumps, kernel
-     checks rely on the serial stream alone (capture-loss rule in the verdict). Do not type any
-     other adb command while the trial runs; never a plain `adb ...` without `-s`.
-   - The **five-minute sample** is the first valid sample at uptime 300 s or later
-     (`summary.txt`, line `five-minute sample:`); with `modem-check[late]` it is the stability
-     criterion's ONLINE evidence. The samples also show a mailbox interrupt storm (the counts
-     climbing by thousands per second while idle).
+     `summary.txt` (identity with the boot id, stop reason, the five-minute sample, usable
+     samples, the highest interrupt rate, coverage gaps, `cache_dropped` leads). The kmsg text is
+     never printed on the terminal. Exit status 0: at least one valid dump; 1: refused before
+     any dump; 2: connected, but no valid dump.
+   - **What the owner does.** Start it and leave it.
+     - Within a few minutes of the reboot it prints `identified: M1 trial DTB, kernel 6.12...,
+       boot <id>` (then `adb root on ...` unless adbd is already root), then `endpoint ...:
+       model_ok=1 boot=<id> uname=6.12... uid=0`, then one `dump NN: ...` line per dump.
+     - If it ends with a `refused:` line, let M1 go on, start it once more (it writes
+       `m1-adb-2\`), and report it. Without dumps, the kernel items rely on the serial capture
+       alone (capture-loss rules).
+     - Do not type any other adb command while the trial runs; never type a plain `adb ...`
+       without `-s`.
 5. Keep the run directory whole: `serial-ready.bin` (the serial capture, also `kmsg-serial.txt`
-   when extracted), `first-return-pmsg.bin` (the pstore tail), `capture.log`, `m1-adb\` and the
-   wrapper's terminal output. The serial capture carries logcat of all buffers as `L;` frames with
-   wall-clock times, including the radio buffer (`RILJ`, `PhoneSwitcher`, `ImsStack` lines) and the
-   kernel buffer (`mif :` lines), and kmsg with the `ROMRAM deadline teardown` line (checked on the
-   M0 r6/r7/r8 captures). Do not trim it.
+   when extracted), `first-return-pmsg.bin` (the pstore tail), `capture.log`, every `m1-adb*\`
+   folder and both windows' terminal output. The serial capture carries:
+   - logcat of all buffers as `L;` frames with wall-clock times, including the radio buffer
+     (`RILJ`, `PhoneSwitcher`, `ImsStack`) and the kernel buffer (`mif :` lines, cbd's lines);
+   - kmsg with the teardown lines (checked on the M0 r6/r7/r8 captures).
+   The CP stop lines at about 602 s may reach only the pstore tail (in M0 r8 the shutdown records
+   were there and not in the serial capture). Do not trim anything.
 6. An early return to Lineage with `modem-check[nv] FAIL ...` in kmsg is the NV watch ending M1:
    a FAIL to report.
 7. **The wrapper's last line decides whether RECOVERY is safe** (R3 S10). From the moment
@@ -1539,115 +1594,166 @@ last `discovery:` line.
        hand (below).
    - The wrapper's exit status is `run-trial.sh`'s whenever that failed; 3 when RECOVERY could not
      be verified; 130/143 on INT/TERM; otherwise 0.
+   - (R11) **No `RESULT:` line at all** (the window was closed, the PC crashed, the output was
+     lost): treat RECOVERY as possibly armed. Do not boot into recovery and do not start another
+     trial; check and restore it by hand (below).
 
 ### M1: if RECOVERY STILL ARMED appears (restore by hand)
+(R11) Every command here names the 4.9 phone (`-s <SERIAL>`), so a trial's NCM adb still
+connected can neither receive them nor make them fail with "more than one device".
 1. Get the phone to its normal 4.9 Lineage. If it hangs in the trial, force-restart it into the
    normal boot as after any hang (`C:\Users\Patrick\tools\restore-after-hang.sh` waits for it and
-   restores RECOVERY as below; still verify step 4 yourself). Check `adb shell uname -r` = `4.9.*`.
+   restores RECOVERY as below; still verify step 4 yourself). Check `adb -s <SERIAL> shell uname -r` = `4.9.*`.
 2. Check the restore image on the phone:
-   `adb shell "su -c 'sha256sum /data/local/tmp/bright-recovery.img'"` must print
+   `adb -s <SERIAL> shell "su -c 'sha256sum /data/local/tmp/bright-recovery.img'"` must print
    `8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e`. If not, push the
    known-good RECOVERY image (sha256 `8763860c…`) to `/data/local/tmp/bright-recovery.img`, check
    it again, and only then continue.
 3. Restore it as root:
-   `adb shell "su -c 'dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync; sync'"`
-4. Verify: `adb shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'"` must print
+   `adb -s <SERIAL> shell "su -c 'dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY bs=4194304 conv=fsync; sync'"`
+4. Verify: `adb -s <SERIAL> shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'"` must print
    `8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e`. Repeat steps 3-4 until
    it does; never leave the phone with any other RECOVERY.
 5. Remove the staged trial image (it holds the NV reference):
-   `adb shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"`. On the PC, delete
+   `adb -s <SERIAL> shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"`. On the PC, delete
    `modem-m1-r8\run-*\recovery.img` if one was left.
 6. Report it with the run's log. M1 counts as failed.
 
-### M1: verdict (R10: decided only by what the kernel and the vehicle prove)
-Judge each line of modem-1.md section 9 "M1" (#1-#19) against LOG49. The result is one of
-**FAIL**, **INCONCLUSIVE**, **PASS** or **PASS with findings**. Telephony behaviour (the framework
-and rild) never decides it; it is recorded under "M1: recorded observations" below and read by a
-human after the run.
+### M1: verdict (R11: the authoritative checklist)
+This checklist is **the only M1 PASS list**. modem-1.md section 9 "M1" points here and keeps no
+copy. The result is one of **FAIL**, **INCONCLUSIVE**, **PASS** or **PASS with findings**.
+Telephony behaviour (the framework and rild's radio traffic) never decides it: it is recorded
+under "M1: recorded observations" below and read by a human after the run.
 
-**Order of decision:**
-1. **A confirmed independent failure decides first:** any line of the FAIL list below makes M1 a
-   FAIL, whatever else happened (precedence rule 1 at the top of this section).
-2. Otherwise, if any PASS item below is not shown, M1 is **INCONCLUSIVE** when the capture-loss
-   rule makes that item's check INCONCLUSIVE, and a **FAIL** when it does not (the evidence was
-   observed and the item is not there).
-3. Otherwise M1 is a **PASS**, or **PASS with findings** when "M1: recorded observations" lists at
-   least one finding (a framework restart after ONLINE always is one). The findings go to the
-   owner's review; they cannot make M1 a FAIL or a PASS on their own.
+**Evidence sources** (the "Source" column):
+- **Ks**: the serial capture's kmsg records in `serial-ready.bin`
+  (`<pri>,<seq>,<uptime_us>,<flags>;<text>`). cbd logs into kmsg (`mif : cbd: ...`), so cbd's
+  lines are kernel records.
+- **Kd**: the kmsg dumps `m1-adb*\kmsg-NN.txt` of every series, verified for the same boot:
+  - the series' `summary.txt` identity line shows `model_ok=1` and a boot id;
+  - the dump shares at least one record with Ks (same seq, same uptime, same text).
+  Kd only fills Ks sequence gaps. It holds no logcat.
+- **L**: the serial capture's logcat `L;` frames (wall clock; all buffers).
+- **Sm**: the usable samples `m1-adb*\sample-NN.txt` (`usable=1` in `dumps.log`; `summary.txt`).
+- **Pt**: `first-return-pmsg.bin`, the pstore tail: kernel records `[<uptime>] <text>` of about
+  the last 30 s before the restart.
+  - It counts only as the same boot when one of its records equals a Ks record with the same
+    uptime and text (for example the teardown line).
+  - It holds kernel shutdown records only, so it never proves logcat coverage.
+- **W**: the terminal output of `modem-m1-run.sh` (window 1).
 
-**PASS list** (every item; "kmsg" means the serial kmsg records or the `m1-adb\kmsg-NN.txt`
-dumps):
-1. **Safety gates and the NV reference barrier**, in this order: `modem: NV guard ok`, then
-   `modem: NV reference ok: nv_data.bin equals the 4.9 reference`, then the RADIO copy line; no
-   `modem: NV reference FAIL (...)` and no `modem: NV guard FAIL` line.
-2. **CP boot reaches ONLINE** (the existing kernel lines):
-   - TOC lines identical to LOG49:924-927;
-   - `return_value=0x0000000b(CP_NOT_WORKING)` then `0x00000000(CP_NO_ERROR)`;
-   - `AP2CP_CFG` 0 to 1, `cp_status=1`, `0xA00D` and `0xAF00`;
-   - `INIT_START`, `PIF_INIT_DONE`, `CP_START` and `state changed (BOOTING -> ONLINE)` (T_online);
-   - `Boot up process done!!!`; the MIF clock table with 8 levels; `INIT_END` sent.
-3. **Stable from ONLINE through the scheduled teardown.** The 600 s timer starts at PID1, before
-   Android, and the container is torn down at 575 s (`ROMRAM deadline teardown`, about 577 s
-   uptime), so ONLINE lasts about 8-9 minutes. Over [T_online, teardown line], all of:
-   - no `CP_FAIL`, `CP_WDOG`, `CRASH_*`, SError, kernel abort/oops (`Internal error`, `Unable to
-     handle`), kernel panic, and no other `state changed` line in kmsg;
-   - `modem_state` ONLINE in the five-minute sample (`m1-adb\summary.txt`, step 4) and in
-     `modem-check[late]`.
-4. **NV watch**, positive and scanned:
-   - `modem-check[nv] nv watch started` and numbered `nv poll <n>: NV fallback lines 0` lines, the
-     last within **60 s** before the teardown line (it polls every 30 s until the teardown; the
-     polls are recent-liveness evidence);
-   - no `modem-check[nv] FAIL` line;
-   - **a scan of all available trial evidence through the teardown** for the NV fallback strings of
-     `modem-check.sh` (its `NV_FALLBACK` list, modem-1.md section 10.1), counted and never printed:
-     the serial capture (kmsg records and `L;` frames), every `m1-adb\kmsg-NN.txt` dump (the
-     recovered kernel records, Sol S36) and the pstore tail. Any hit is a FAIL. The tail from the
-     last poll to the teardown is this check's interval for the capture-loss rule.
-5. `modem-check[boot]` and `[late]` PASS (`modem_state` ONLINE at late, RADIO 0440 root:radio
-   ro=1, EROFS, `NV fallback lines ...: 0`).
-6. **CP stop at the return:** `ss310ap_shutdown: +++`, `CP stopped: reset asserted and confirmed`,
-   `--- CP stopped`.
-7. The wrapper's last line `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`.
+**Times:**
+- T_boot_off: `IOCTL_MODEM_BOOT_OFF`.
+- T_on: `state changed (BOOTING -> ONLINE)`.
+- T_nv0: the earlier of cbd's first kmsg record (`cbd:`) and the first L frame of the RIL daemon
+  (tags `RILD`, `RILD2`, `rild`, `RILC`, `RIL_CFG`, `secril_interface`).
+- T_td: `ROMRAM deadline teardown`.
+- Kernel times are uptime; L times are wall clock. Convert them with the heartbeat offset (clock
+  rules under "M1: recorded observations").
 
-**FAIL list** (each one decides first):
-- a non-zero wrapper status, or `RECOVERY MAY STILL BE ARMED` / `RECOVERY STILL ARMED` (restore by
-  hand first, section above);
+| ID | Requirement (exact lines as in LOG49 unless stated) | Source | Interval, timing | LOG49 |
+|---|---|---|---|---|
+| C1 | discovery lines as M0 #5-#9, then `mcu_ipc: ... armed (G-CP): writes allowed, irq N, wakeup` and `--- G-CP ARMED (trial DTB)` | Ks/Kd | boot, before CP power | - |
+| C2 | **the barrier**, in this order: `modem: NV guard ok: nv_data.bin passes rild's NV check (RIL compatibility)`, `modem: NV reference ok: nv_data.bin equals the 4.9 reference (size and sha256); RADIO may be exposed`, `modem: RADIO RAM copy on read-only loopN ... bytes=<n> sha256=<h>` (the same `<h>` on every M1 run); `modem-check`: `by-name/RADIO: block node 7:N mode 440 root:radio ... ro=1` | Ks/Kd | before CP power | - |
+| C3 | cbd `start_shannon310_boot: NV validation done` (not `TIMEOUT`) and `prepare_boot_args: NV(/mnt/vendor/efs/nv_data.bin) opened` | Ks/Kd (cbd) | before C6 | 918, 928 |
+| C4 | cbd `toc[1].name = BOOT ... size=0x00001e40`, `MAIN ... m_off=0x40010000 size=0x02410ec0`, `VSS ... size=0x0055ce10`, `NV ... size=0x00100000` | Ks/Kd (cbd) | before C6 | 924-927, identical |
+| C5 | `shmem_ioctl: get srinfo:umts_boot0, size = 4092` | Ks/Kd | before C6 | 935 |
+| C6 | `shmem_security_request: mode=2, size=0x0, addr=0x0, cp_base_addr=0xf0000000`; `PMUCAL: raw_read RESET_SEQUENCER_STATUS = 0x00000000`; `CP first Init!`; `smc_write CP_CTRL_NS = 0x002016a2`; `smc_write CP_CTRL_S = 0x00000008`; `RESET_SEQUENCER_STATUS = 0x00000005`; `INTERRUPT_SET_PENDING = 0x10000000`; `return_value=0x0000000b(CP_NOT_WORKING)` | Ks/Kd | - | 943-955, identical values |
+| C7 | the four `xmit_bin` stages BOOT, MAIN, VSS, NV (m_off 0, 0x10000, 0x7900000, 0x4900000), no refusal line | Ks/Kd | after C6 | 959, 961, 1110, 1135 |
+| C8 | `BOOT window unmapped before the secure-boot SMC`, `mode=0, size=0x1e40, addr=0x2410ec0`, `return_value=0x00000000(CP_NO_ERROR)` | Ks/Kd | CP_NO_ERROR **within 1 s** of the `mode=0` line | 1141-1162 (130 ms) |
+| C9 | `IOCTL_MODEM_ON`, `Dual SIM detect = 2`, `sys_rev:28, ds_det:1 (0x4700)`, `__raw_readl(AP2CP_CFG): 0x00000000` then `0x00000001`, `CP_CPU will work right now!!!` | Ks/Kd | after C8 | 1221-1229 |
+| C10 | `IOCTL_MODEM_BOOT_ON`, `state changed (OFFLINE -> BOOTING)`, `cp_status=1` | Ks/Kd | after C9 | 1275-1280 |
+| C11 | `IOCTL_MODEM_DL_START`; cbd `OK!! resp 0xA00D == exp`, `OK!! resp 0xAF00 == exp` | Ks/Kd | after C10 | 1283-1293 |
+| C12 | `IOCTL_MODEM_BOOT_OFF` (T_boot_off), `smc_write CP_CTRL_NS = 0x002016a2` (4.9 printed 0xc02016a2 here: no drift on 6.12) | Ks/Kd | after C11 | 1295-1299 |
+| C13 | `INIT_START <- ss360ap`, `PIF_INIT_DONE -> ss360ap`, `CP_START <- ss360ap`, `state changed (BOOTING -> ONLINE)` (T_on) | Ks/Kd | T_on **within 15 s** of T_boot_off | 1418-1472 (1.1 s) |
+| C14 | `Clear CP boot log`; cbd `Boot up process done!!!` | Ks/Kd | after T_on | 1478, 1500 |
+| C15 | `write_clk_table_to_shmem`: `TABLE_COUNT[1]: 14`, `[2]: 21`, `MIF: CP table = 6.12 devfreq levels (8) instead of ECT (11)`, `TABLE_COUNT[3]: 8`, INT count as 6.12; `umts_ipc1->INIT_END->ss360ap`; `umts_ipc0` and `umts_rfs0` opened | Ks/Kd | after T_on | 1505-1580 (MIF 11) |
+| C16 | **stable**: no `CP_FAIL`, `CP_WDOG`, `CRASH_*`, SError, `Internal error`, `Unable to handle`, `Kernel panic`, and no `state changed` line | Ks, gaps filled by Kd | **[T_on, T_td]**, fully observed | - |
+| C17 | `modem-check[boot]` and `modem-check[late]` PASS lines with every sub-line: EROFS on both aliases, RADIO 0440 root:radio ro=1, `NV fallback lines ...: 0`, `modem_state` ONLINE at late | Ks/Kd | boot; late about 300 s later | - |
+| C18 | **two usable samples** with `modem_state=ONLINE`, the later one at uptime 300 s or more (the five-minute sample). Their mcu_ipc rate is below 1000/s. A sample with no interrupt rows or a modem_state read error is not usable | Sm | inside [T_on, T_td] | - |
+| C19 | NV watch: `modem-check[nv] nv watch started` and numbered `nv poll <n>: NV fallback lines 0` lines, the last **within 60 s** before T_td; no `modem-check[nv] FAIL` | Ks/Kd | [boot_completed, T_td] | - |
+| C20 | **NV scan**: zero NV fallback strings (section 10.1 list, the `NV_FALLBACK` list of `modem-check.sh`), counted and never printed. Scan every source: Ks, L, every Kd of every `m1-adb*` series, and Pt. The coverage of the interval must be proven: kernel records by the Ks/Kd rules, logcat by the L rules. Kd and Pt prove no logcat coverage | Ks, Kd, L, Pt | **[T_nv0, T_td]**, fully observed | DESIGN 3.1 |
+| C21 | **the scheduled teardown succeeded**, in this order for the same `outer_pid=<p>`: `ROMRAM container outer_pid=<p> started ...; SIGKILL at 575 s`, then `ROMRAM deadline teardown outer_pid=<p> SIGKILL errno=0 (kills whole PID namespace)` (T_td), then `ROMRAM container reaped outer_pid=<p> ... signaled=1 signal=9 ... namespace gone` | Ks/Kd/Pt | T_td about 575 s after the container plan line (M0 r8: 577.19 s uptime) | - |
+| C22 | **the CP stop at the return, ordered, in the same boot**: `mif: ss310ap_shutdown: +++`, then `CP stopped: reset asserted and confirmed`, then `--- CP stopped`, all after T_td. Ks, or Pt verified for the same boot; in M0 r8 the shutdown records reached only Pt | Ks/Pt | after T_td, before the restart | 4.9 `modem_shutdown` |
+| C23 | the wrapper's **last** line `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`. A missing RESULT line means RECOVERY is possibly armed: restore by hand | W | end of the run | - |
+
+**FAIL list** (confirmed failures; each found in any source, with Kd/Pt verified for the same
+boot):
+- a non-zero wrapper status, or `RECOVERY MAY STILL BE ARMED` / `RECOVERY STILL ARMED`, or no
+  RESULT line (restore by hand first, section above);
 - `modem: NV reference FAIL (<reason>)` or `modem: NV guard FAIL` (the stage ended; no CP boot);
-- `CP init failed (...): secure-boot SMC skipped`; `CP stop FAILED` or `CP reset FAILED`;
+- `CP init failed (...): secure-boot SMC skipped`; `CP stop FAILED`, `--- CP stop FAILED: CP
+  possibly powered at reboot` or `CP reset FAILED`;
 - an SMC error code other than 0xb at mode 2;
 - an SError (protected memory touched), a kernel abort/oops or a kernel panic;
 - a CP_FAIL/CP_WDOG/CRASH, during boot or after ONLINE, or a CP crash loop; a `state changed` away
-  from ONLINE before the teardown;
-- a mailbox interrupt storm (the step-4 samples climbing by thousands per second while idle);
+  from ONLINE before T_td;
+- a mailbox interrupt storm: two usable samples at 1000/s or more (`WARN mcu_ipc interrupts` in
+  `dumps.log`);
 - any `modem-check[...] FAIL`, any NV fallback string found by the scan, or a blind NV watch.
 
-**Capture-loss rule (R10, Sol S33).** Each check is judged over its own interval: item 3 over
-[T_online, teardown]; item 4's scan over [last poll, teardown]; a required single line over the
-time where it is expected. That check, and only that check, is **INCONCLUSIVE** when its interval
-is not fully observed:
-- **kernel records:** a kmsg sequence number (field 2 of `<pri>,<seq>,<uptime_us>,<flags>;`)
-  between the first record at or after the interval's start and the last at or before its end is
-  missing from the serial capture, or its record there is cut or malformed, **and** it is not in
-  any `m1-adb\kmsg-NN.txt` dump (the independent capture: a dump that holds the number covers it);
-- **logcat `L;` frames** (item 4's scan and the observations): the heartbeat's `cache_dropped`
-  increases in any `crownlte-diag: alive` line after the interval's start, compared with the last
-  one before it (the cache drops its oldest unsent bytes, so an interval's frames can be lost only
-  after it starts, possibly much later), or a malformed or spliced frame (two frames' text on one
-  line) lies in the interval, or the sorted `L;` frames have a gap over 30 s in it. The kmsg dumps
-  do not hold logcat; the pstore tail covers only its own time range (about the last 30 s before
-  the restart);
-- a clock step (heartbeat offset spread over 100 ms, below) in an interval judged in wall time.
-An increase of `cache_dropped` in `m1-adb\dumps.log` or in the serial heartbeats therefore always
-means: find the affected intervals; it never makes a check PASS or FAIL by itself.
+**Order of decision** (Sol R6 S41):
+1. **A confirmed failure decides first:** any FAIL-list line makes M1 a FAIL.
+2. **An observed unmet requirement** makes M1 a FAIL. This means a checklist item whose own
+   interval is fully observed (capture-loss rules below) and whose requirement is not met: a line
+   missing, a wrong value, a timing bound exceeded, or a wrong order. It is a FAIL even when
+   another item is INCONCLUSIVE, so a capture gap elsewhere cannot mask it.
+3. **Insufficient evidence:** otherwise, any item whose requirement is not shown and whose
+   interval is not fully observed makes M1 **INCONCLUSIVE**. A positive line that is shown counts
+   even when other parts of the capture were lost. A negative item (C16, C20) over a not fully
+   observed interval is INCONCLUSIVE.
+4. Otherwise M1 is a **PASS**, or **PASS with findings** when "M1: recorded observations" lists a
+   finding (a framework restart after ONLINE always is one; Sol R6 agreed). Findings go to the
+   owner's review and cannot change the result on their own.
 
-**Record:** the NV reference verdict; the RADIO copy sha256 (equal on every run); the SMC return
-codes and their times; the time from BOOT_OFF to ONLINE; `NV validation done` or `TIMEOUT` (cbd);
-`m1-adb\summary.txt` (stop reason, valid dumps, coverage gaps, `cache_dropped` increases); every
-INCONCLUSIVE check with its interval and the lost span.
+**Capture-loss rules (R11, Sol R6 S40).** Each item is judged over its own interval [a, b]. It is
+fully observed only when all of these hold:
+1. **Both ends bracketed** by markers independent of the item. A truncated capture can be gap-free
+   inside and still end early.
+   - For kernel records: whole Ks records at or before a and at or after b. For an interval
+     ending at T_td, that is the teardown line itself plus a later record (the `container reaped`
+     line or an `alive` heartbeat).
+   - For L frames: a whole L frame at or before a, and a whole Ks record after b. The serial
+     stream is one FIFO, so a later Ks record shows that the stream went past b.
+2. **No internal gap.**
+   - Kernel: every kmsg sequence number between the bracketing records is present, in Ks or in a
+     verified Kd.
+   - L: the mirrored `crownlte-diag: alive elapsed_ms=<n>` heartbeats (every 15 s, kmsg and L)
+     are all present as L frames, and the time-sorted L frames have no gap over 30 s.
+3. **Valid frames.** Every line of the capture inside the interval is a whole kmsg record or a
+   whole `L;`/`P;` frame. A malformed or spliced line is a cut: the span from the last whole
+   record before it to the first whole record after it is lost.
+   - Kernel records in a lost span are recovered only from a verified Kd, by their sequence
+     numbers.
+   - L frames in a lost span are lost.
+4. **Unassignable loss is uncertainty.** A loss whose span cannot be bounded by whole records on
+   both sides makes every item whose interval it could touch INCONCLUSIVE. Examples: a cut in the
+   last bytes of the capture, or a sequence gap with no L time around it.
+5. **`cache_dropped` is only a lead.** build-71 counts every evicted byte, whether already sent or
+   not (`romram-cache.h`). An increase (in the heartbeats or `WARN cache_dropped` in `dumps.log`)
+   means: look for cuts and sequence gaps in the stream before the heartbeat that reported it.
+   - If one is found, rules 3-4 apply.
+   - If none is found (no cut, no sequence gap, no missing mirrored heartbeat), record the
+     increase as eviction of bytes already sent. It is not a loss by itself.
+6. **Same boot only.** Kd counts only when verified for the same boot (above), and only to fill
+   kernel sequence gaps. Pt counts only for kernel records, when verified for the same boot.
+7. **Clock step:** a heartbeat offset spread over 100 ms inside an interval judged in wall time
+   leaves that interval not fully observed.
+
+**Record:**
+- the NV reference verdict;
+- the RADIO copy sha256;
+- the SMC return codes and their times;
+- the time from T_boot_off to T_on and from `mode=0` to CP_NO_ERROR;
+- `NV validation done` or `TIMEOUT` (cbd);
+- each `m1-adb*\summary.txt` (identity, stop reason, valid dumps, usable samples, highest
+  interrupt rate, coverage gaps, `cache_dropped` leads);
+- T_nv0 and how C20's coverage was proven;
+- every INCONCLUSIVE item with its interval and the lost span.
 
 ### M1: recorded observations (R10; telephony, judged by a human after the run)
-These are recorded for the owner's review. They **cannot make M1 a PASS** (only the PASS list
-can) and they do not make it a FAIL; any finding turns a PASS into **PASS with findings**. Never
+These are recorded for the owner's review. They **cannot make M1 a PASS** (only the checklist
+C1-C23 can) and they do not make it a FAIL; any finding turns a PASS into **PASS with findings**. Never
 print SIM identifiers (ICCID, IMSI) or phone numbers from these lines: record the fields named
 below, counts and times.
 
