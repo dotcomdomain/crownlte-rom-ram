@@ -1078,7 +1078,39 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## modem: M0 (unattended) and M1 (2026-11-17; M0 ran 2026-11-19, FAIL, safe; round 5 packs)
+## modem: M0 (unattended) and M1 (2026-11-17; M0 r2 and r5 ran 2026-11-19; round 6 packs)
+
+**M0 r5 hardware run, 2026-11-19 03:24-03:37 (`modem-m0-r5`, recovery `81152619`): every kernel
+and safety line PASS; one vehicle finding, fixed in round 6.** Nothing was powered or written.
+- All of section 9 M0 #1-#11, #13-#16, #18-#21 as required: the warm MEM0 table with exactly the
+  4.9 values, `CP memory map table found (warm)`, CP_STAT 0x1, RESET_SEQUENCER_STATUS 0,
+  `CP_CTRL_NS` 0x002016a2 / `CP_CTRL_S` 0x00000000 status 0, GICD bit 28 0, the mailbox snapshot
+  (all 0, 0 writes refused), `modem-m0-probe: PASS 41`, `modem-check[boot]` and `[late]` PASS,
+  the NV guard `passes (valid)`, no SError, no CP power-on line, no task name.
+- #12 FAIL (a finding): `efs-ro: list line 25 rejected errno=74 (check)` after 19 files. Line 25
+  is `FactoryApp/gyro_cal_data`, a live calibration file that 4.9's sensor hub driver rewrites in
+  place (gyro bytes 0-11, magnetometer bytes 12-24), so the list's sha256 is stale by design. The
+  calibration import still ran (`fed 2 of 2`) although the log said "list not used" (Sol R1 S4).
+- #17 as written cannot appear in M0: rild opens `umts_ipc0` only after the CP boots, so only cbd's
+  `umts_boot0 opened, no INIT_END (G-CP closed)` lines appear (the rule, no INIT_END, holds).
+
+**Round 6 (Sol R1 of round 5, and the r5 finding), 2026-11-19:**
+- Kernel `crownlte-modem-1` `b34f9b49e` (Image `a32242fa`; DTBs unchanged):
+  - S1: an IPC window below the fixed 4 MiB IPC layout is refused (shm_ipc and before mapping);
+    the whole SBD layout must fit the IPC window before INIT_START writes anything, and the SBD
+    allocators stop at their region;
+  - S3: the MEM decoder, the table-to-window extraction and the window check are shared with the
+    host test;
+  - S5: a second modem_if or cp_ram_logging reservation is refused or unused, and both must be
+    absent from the linear map in effect.
+- Ramdisks build-57 (m0) and build-58 (m1) from rom-ram `modem-m0m1` `2c06822`:
+  - the copy check compares the K-fed calibration files (gyro_cal_data, baro_delta) by type,
+    owner, mode and size, not content;
+  - it names every rejected entry with a reason class before it fails;
+  - S4: the calibration import runs only after a passing check.
+- Packs `modem-m0-r6` (recovery `3b432419`) and `modem-m1-r6` (recovery `e4635e02`); r5 packs
+  superseded. `modem-m1-run.sh` unchanged (`2a54a9ba`).
+- M1 needs an M0 PASS with `modem-m0-r6` (warm variant, below) and Sol's approval of round 6.
 
 **M0 hardware run, 2026-11-19 (pack `modem-m0`, recovery `c9fd2d0b`): FAIL, safe.** Nothing was
 powered and nothing was written; the phone returned to 4.9.
@@ -1105,7 +1137,7 @@ powered and nothing was written; the phone returned to 4.9.
 - Packs `modem-m0-r5` (recovery `81152619`) and `modem-m1-r5` (recovery `d002a292`).
   `modem-m1-run.sh` is unchanged (`2a54a9ba`); it checks the pack against its own `SHA256SUMS`.
 - `modem-m0` and `modem-m1` (round 2) are superseded (`SUPERSEDED.txt`).
-- M1 needs a new M0 PASS with `modem-m0-r5` and Sol's approval of this round.
+- (Round 5 packs: superseded by round 6, above.)
 
 Rounds 3 and 4 (Sol R3 S10, R4 S11) changed only `modem-m1-run.sh` (sha256 `2a54a9ba`) and this
 section.
@@ -1115,23 +1147,26 @@ section.
 - Sol R4: M1 is approved once this is fixed. It runs only with the owner present, after an M0
   PASS that includes `modem: NV guard (M0, log only): nv_data.bin passes rild's NV check (valid)`.
 
-Kernel `crownlte-modem-1` `7ad610baa` (Documentation/crownlte/modem-1.md), Image `f53199ca` (round
-2: `e337bfc3f`, `3943f87b`). It is the int16 kernel plus the 4.9 modem_v1 port with fix rounds 1, 2
-(Sol R1, R2) and 5 (the CP memory map check above):
+Kernel `crownlte-modem-1` `b34f9b49e` (Documentation/crownlte/modem-1.md), Image `a32242fa` (round
+5: `7ad610baa`, `f53199ca`; round 2: `e337bfc3f`, `3943f87b`). It is the int16 kernel plus the 4.9
+modem_v1 port with fix rounds 1, 2 (Sol R1, R2), 5 (the CP memory map check) and 6 (the IPC/SBD
+layout bounds, shared window checks):
 - no CP or userspace text in kmsg, task names included;
 - a failed mailbox arm leaves the mailbox disarmed;
 - probe failures unwind the CP interrupts and the mailbox callbacks;
 - a failed CP init skips the secure-boot SMC;
 - CP stops are confirmed or reported as failed.
 
-The trial base is the int16 one (int14 r6 trial). Ramdisks build-55 (MODEM=m0) and build-56
-(MODEM=m1), from rom-ram `modem-m0m1` `0fba66e`: build-41 + MODEM, the NV guard, the M1 NV
-reference barrier, the `modem-check.sh` stage asserts and (round 5) the EFS root check.
+The trial base is the int16 one (int14 r6 trial). Ramdisks build-57 (MODEM=m0) and build-58
+(MODEM=m1), from rom-ram `modem-m0m1` `2c06822`: build-41 + MODEM, the NV guard, the M1 NV
+reference barrier, the `modem-check.sh` stage asserts, (round 5) the EFS root check and (round 6)
+the live calibration rule and the import only after a passing check.
 
 | Pack (PC: `trial-romram-20261104\<name>`) | Gate | Run |
 |---|---|---|
-| `modem-m0-r5` (recovery `81152619`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
-| `modem-m1-r5` (recovery `d002a292`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy, **only if the EFS copy's `nv_data.bin` equals the 4.9 reference**; EFS read-only RAM copy | **attended, only through `modem-m1-run.sh`. Do not run until modem-m0-r5 has PASSED and Sol has approved the M1 code including round 5** (owner D1) |
+| `modem-m0-r6` (recovery `3b432419`) | G-CP **closed**; read-only discovery; whole-EFS read-only RAM copy; NV guard logged only; no RADIO | **unattended**, with `run-trial.sh`, when the phone is idle on the cable (phone-use rule: idle, no call, battery 30 % or more) |
+| `modem-m1-r6` (recovery `e4635e02`) | **G-CP open**: CP power-on and boot from the RADIO RAM copy, **only if the EFS copy's `nv_data.bin` equals the 4.9 reference**; EFS read-only RAM copy | **attended, only through `modem-m1-run.sh`. Do not run until modem-m0-r6 has PASSED (warm variant) and Sol has approved the M1 code including round 6** (owner D1) |
+| `modem-m0-r5` (ran once: PASS except the line-25 finding), `modem-m1-r5` (round 5) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0` (round 2, ran once: FAIL, safe), `modem-m1` (round 2) | - | **superseded: do not run** (`SUPERSEDED.txt`) |
 | `modem-m0-s1`, `-m1-s1` (round 0), `modem-m0-s2`, `-m1-s2` (round 1) | - | **superseded: never run** (`SUPERSEDED.txt`) |
 
@@ -1163,7 +1198,7 @@ flashes anyway. The full RECOVERY restore erases it.
 M0 does not use the M1 NV reference flow.
 1. Pre-checks as for every ROM-RAM trial: adb `device`, screen off, no call, battery 30 % or more,
    BOOT untouched.
-2. Flash `modem-m0-r5\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly
+2. Flash `modem-m0-r6\recovery.img` to RECOVERY with `run-trial.sh` (default `RETURN_SECS`), exactly
    as with the int16 packs. No serial input is needed besides the usual `CROWNLTE-UFS-READY-1`.
 3. Let it run to the deadline (600 s) and return to Lineage. `run-trial.sh` restores RECOVERY.
 4. Keep `kmsg-serial.txt` and the pstore tail. If adb answered during the run, also keep:
@@ -1171,65 +1206,83 @@ M0 does not use the M1 NV reference flow.
    and, on the phone, the logcat greps of M0 #16-#17 (cbd, rild).
 
 ### M0: verdict
-Judge each line of modem-1.md section 9 "M0" (#1-#21).
-- **PASS** needs all of these:
-  - (round 5) the CP memory map lines with exactly these values. The variant seen on this phone
-    after a warm reboot from 4.9 is the MEM table (`use_cp_memory_map=1`); the cold-boot variant
-    `CP memory map: no MEM table (cold boot), DT sizes` is also a PASS if the last two lines below
-    are equal. Prefixes `shm_ipc: ` and `shm_ipc shmem@f6e00000: `:
-    - `modem_if reserved: paddr=0xf0000000 size=0x9200000 no-map`
-    - `cp_ram_logging reserved: paddr=0x00000000f9200000 size=0x0000000002000000 no-map, never mapped (D10)`
-    - `CP memory map verification: PASS!`
-    - `table_id_ver: MEM, version byte 0x30`, `bin_count: 5`, `cp dram_size: 0x07900000`,
-      `ext_mem_size: 0x01900000`
-    - `VSS: 0x07900000: 0x00700000`, `IPC: 0x08000000: 0x00500000`, `ZMC: 0x08500000: 0x00B00000`,
-      `VSS PARAM: 0x09000000: 0x00200000`,
-      `LOG: 0x09200000: 0x02000000 (in the cp_ram_logging reservation, not mapped: D10)`
-    - `paddr=0xF0000000, total_size=0x09200000, ipc_off=0x08000000, ipc_size=0x00500000, cp_size=0x07900000, vss_size=0x00700000`
-    - `zmb_off=0x08500000, zmb_size=0x00B00000`
-    - and in the discovery line: `CP memory map table found (warm)`.
-  - `discovery: CP_CTRL_NS ... status 0` and `CP_CTRL_S ... status 0`;
-  - `RESET_SEQUENCER_STATUS = 0x00000000` and `CP_STAT = 0x00000001`;
-  - the mailbox snapshot printed without a hang;
-  - `modem: EFS RAM copy on read-only loop... sha256=<h>`;
-  - `modem-check[boot] PASS` and `modem-check[late] PASS`, with no `modem-check[...] FAIL` line. That
-    covers both EFS aliases on one read-only loop, EROFS for create and mkdir, `ds_detect=2`,
-    `simslotcount=2`, OFFLINE, 8 rmnet, RADIO absent, and `NV fallback lines ...: 0` from working
-    captures (a `blind-...` capture is a FAIL);
-  - `modem-m0-probe: PASS 41`, and the phone kept running after the line
-    `IOCTL_MODEM_CP_UPLOAD by pid <n>: log only, no panic (D5), text not logged (28 bytes)`;
-  - no task name and no probe text in the modem lines of kmsg;
-  - no CP power-on line, no SError.
-- **M1 precondition (record it):** `modem: NV guard (M0, log only): nv_data.bin passes rild's NV
-  check (valid)`. This is a RIL compatibility check only; the M1 barrier is the NV reference. If it
-  says `FAILS (<reason>)`, M0 can still pass, but M1 stays blocked. Report the reason class only.
-- **FAIL:** any of these:
-  - (round 5) `CP memory map verification: FAIL!`, any `CP memory map: bin ...` line, `windows
-    outside the reservation`, `modem_if reservation is not no-map`, `probe with driver shm_ipc
-    failed`, or `waiting for mcu_ipc/shm_ipc` without a later probe (report the `CP memory map:
-    bin ...` line: it names the bin and the check);
-  - `CP first Init!`, `PMUCAL: smc_write`, `AP2CP_CFG` or `CP_CPU will work`;
-  - an SError, abort or panic;
-  - a probe `FAIL`;
-  - any `modem-check[...] FAIL` line;
-  - EFS not on the read-only loop copy;
-  - the stage stopping at `modem-efs-radio`.
-- **Record:**
-  - the CP memory map variant (M0 #2);
-  - the `CP_CTRL_NS/S` values;
-  - the EFS copy sha256 (compare it across two M0 runs: equal unless Lineage wrote EFS in between;
-    a change is a finding, not a FAIL);
-  - (round 5: expected) `modem: efs-ro list: 24 files match the whole-EFS copy (sha ok)`. A
-    `list line <n> rejected` line is a finding to report with its line number, not a FAIL (the
-    whole copy stays authoritative); line 2 there would mean the root's type or mode changed;
-  - the NV guard verdict.
-- A watchdog reset during discovery (an unclocked read) also returns to 4.9 by itself: report the
-  last `discovery:` line.
+Judge each line of modem-1.md section 9 "M0" (#1-#21). Three outcomes: **PASS**, **FAIL**, and
+**INCONCLUSIVE** (a required line is missing without any FAIL line, for example a capture gap, a
+truncated serial or pstore, or the run ending before `modem-check[late]`: rerun; it is neither a
+PASS nor a FAIL and does not count for M1).
+
+**Common requirements (both variants):**
+- `shm_ipc: modem_if reserved: paddr=0xf0000000 size=0x9200000 no-map`;
+- `shm_ipc: cp_ram_logging reserved: paddr=0x00000000f9200000 size=0x0000000002000000 no-map, never mapped (D10)`;
+- the two window summary lines (prefix `shm_ipc shmem@f6e00000: `), exactly:
+  - `paddr=0xF0000000, total_size=0x09200000, ipc_off=0x08000000, ipc_size=0x00500000, cp_size=0x07900000, vss_size=0x00700000`
+  - `zmb_off=0x08500000, zmb_size=0x00B00000`
+- `discovery: CP_CTRL_NS ... status 0` and `CP_CTRL_S ... status 0`;
+- `RESET_SEQUENCER_STATUS = 0x00000000` and `CP_STAT = 0x00000001`;
+- the mailbox snapshot printed without a hang, `mailbox writes refused so far: 0`;
+- `modem: EFS RAM copy on read-only loop... sha256=<h>`;
+- (round 6) `modem: efs-ro list: 24 files match the whole-EFS copy (sha ok; 2 live calibration
+  files by type, owner, mode and size)`, then `efs-ro: kernel cal fed 2 of 2, import sealed`;
+- `modem-check[boot] PASS` and `modem-check[late] PASS`, with no `modem-check[...] FAIL` line. That
+  covers both EFS aliases on one read-only loop, EROFS for create and mkdir, `ds_detect=2`,
+  `simslotcount=2`, OFFLINE, 8 rmnet, RADIO absent, and `NV fallback lines ...: 0` from working
+  captures (a `blind-...` capture is a FAIL);
+- `modem-m0-probe: PASS 41`, and the phone kept running after the line
+  `IOCTL_MODEM_CP_UPLOAD by pid <n>: log only, no panic (D5), text not logged (28 bytes)`;
+- cbd's `umts_boot0 opened, no INIT_END (G-CP closed)` lines and no INIT_END sent (rild opens
+  `umts_ipc0` only after a CP boot, so no rild line is expected in M0);
+- no task name and no probe text in the modem lines of kmsg; no CP power-on line, no SError.
+
+**Then exactly one of the two log sequences (prefix `shm_ipc shmem@f6e00000: `):**
+- **Warm** (a reboot from 4.9, which leaves the MEM table; this is how every trial starts, and
+  the variant M1 will use): `CP memory map verification: PASS!`, `table_id_ver: MEM, version byte
+  0x30`, `bin_count: 5`, `cp dram_size: 0x07900000`, `ext_mem_size: 0x01900000`, `VSS: 0x07900000:
+  0x00700000`, `IPC: 0x08000000: 0x00500000`, `ZMC: 0x08500000: 0x00B00000`, `VSS PARAM:
+  0x09000000: 0x00200000`, `LOG: 0x09200000: 0x02000000 (in the cp_ram_logging reservation, not
+  mapped: D10)`, then the two summary lines; and in the discovery line `CP memory map table found
+  (warm)`.
+- **Cold** (no MEM table, e.g. after a power-off): `CP memory map: no MEM table (cold boot), DT
+  sizes`, then the two summary lines; and in the discovery line `CP memory map table absent (DT
+  sizes)`. No `verification`, `table_id_ver`, `bin_count` or bin lines.
+- A mix (for example the warm lines with `absent (DT sizes)`) is a FAIL.
+
+**M1 qualification:** only a **warm** M0 PASS with `modem-m0-r6` qualifies for M1 (M1 starts by a
+warm reboot from 4.9 and uses the table). A cold PASS shows the DT fallback works; it is recorded,
+and a warm PASS is still needed. Also record, for M1, `modem: NV guard (M0, log only): nv_data.bin
+passes rild's NV check (valid)` (a RIL compatibility check; the M1 barrier is the NV reference).
+If it says `FAILS (<reason>)`, M0 can still pass but M1 stays blocked; report the reason class
+only.
+
+**FAIL:** any of these:
+- `CP memory map verification: FAIL!`, any `CP memory map: bin ...` line, `windows outside the
+  reservation (...)`, `modem_if reservation is not no-map`, `more than one exynos,modem_if`,
+  `second exynos,cp_ram_logging`, `probe with driver shm_ipc failed`, `ipc_size ... < the IPC
+  layout`, `SBD layout does not fit the IPC window`, or `waiting for mcu_ipc/shm_ipc` without a
+  later probe (report the line: it names the bin, window or check);
+- `CP first Init!`, `PMUCAL: smc_write`, `AP2CP_CFG` or `CP_CPU will work`;
+- an SError, abort or panic;
+- a probe `FAIL`;
+- any `modem-check[...] FAIL` line;
+- EFS not on the read-only loop copy;
+- the stage stopping at `modem-efs-radio`.
+
+**Findings (report, not a FAIL; the run still needs every PASS line):** `efs-ro: list line <n>
+rejected errno=<e> (copy check: <reason>)` lines, then `copy check: <k> list entries rejected`
+and `... (copy kept, list not used, no calibration import)`. Report each line number and reason
+class (missing, type, owner/group, mode, size, content (sha256)). As the list match is a common
+requirement, such a run is not a PASS: the list or its rule needs fixing first.
+
+**Record:** the variant (warm/cold), the `CP_CTRL_NS/S` values, the EFS copy sha256 (it changes
+whenever 4.9 Lineage ran in between: rild rewrites `nv_data.bin`, the sensor hub its calibration;
+a change is not a finding), the NV guard verdict.
+
+A watchdog reset during discovery (an unclocked read) also returns to 4.9 by itself: report the
+last `discovery:` line.
 
 ### M1: before running
-- modem-m0-r5 PASSED, with the NV guard `passes` and the round-5 CP memory map lines, and Sol
-  approved the M1 code including round 5. Owner present. (The round-2 `modem-m0` run of 2026-11-19
-  showed the NV guard `passes` but failed shm_ipc, so it does not count.)
+- modem-m0-r6 PASSED in the **warm** variant (M0 verdict above), with the NV guard `passes`, and
+  Sol approved the M1 code including round 6. Owner present. (The `modem-m0` (r2) and
+  `modem-m0-r5` runs of 2026-11-19 do not count: r2 failed shm_ipc, r5 missed the list match.)
 - With the MEM table, cbd's mode-0 secure-boot SMC gets `mode | 0xF0000000` as on 4.9; the
   `mode=0, size=0x1e40, addr=0x2410ec0` line prints the mode before that, as 4.9 did.
 - The phone runs 4.9 Lineage with root adb (as for every trial).
@@ -1250,9 +1303,9 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
 ### M1: how to run (attended)
 1. Pre-checks as M0 step 1.
 2. On the PC (Git Bash), from the trial folder:
-   `M1_GO=1 bash modem-m1-r5/modem-m1-run.sh modem-m1-r5 600 /c/Users/Patrick/tools/ready-capture-auto.ps1`.
+   `M1_GO=1 bash modem-m1-r6/modem-m1-run.sh modem-m1-r6 600 /c/Users/Patrick/tools/ready-capture-auto.ps1`.
    The wrapper does the following, then runs `run-trial.sh` unchanged on a new
-   `modem-m1-r5\run-<time>\` folder. The results stay there, and the patched image is deleted
+   `modem-m1-r6\run-<time>\` folder. The results stay there, and the patched image is deleted
    afterwards.
    - It checks the pack against `SHA256SUMS` and that the image tail is zero.
    - It reads the size and sha256 of `nv_data.bin` on 4.9 twice, 10 s apart.
@@ -1260,9 +1313,10 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
    - It refuses unless `C:\Users\Patrick\tools\run-trial.sh` is the version with the verified
      restore (EXIT trap, `RECOVERY STILL ARMED`, restore image `8763860c…`) and RECOVERY on the
      phone is the normal image before the trial.
-   - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (round 4, `2a54a9ba`; unchanged in round 5).
+   - `modem-m1-run.sh` is from rom-ram `modem-m0m1` (round 4, `2a54a9ba`; unchanged in rounds 5
+     and 6).
 3. If it stops with `nv_data.bin changed within 10 s`, retry (airplane mode on first). Do not
-   flash `modem-m1-r5\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
+   flash `modem-m1-r6\recovery.img` with `run-trial.sh` directly: without the record, PID1 stops M1
    at `NV reference FAIL (no reference record ...)`.
 4. During the run, keep this output once after boot and once after 5 min:
    `adb shell 'su -c "cat /sys/devices/platform/10000.mif_pdata/modem_state;
@@ -1317,7 +1371,7 @@ Judge each line of modem-1.md section 9 "M0" (#1-#21).
    it does; never leave the phone with any other RECOVERY.
 5. Remove the staged trial image (it holds the NV reference):
    `adb shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"`. On the PC, delete
-   `modem-m1-r5\run-*\recovery.img` if one was left.
+   `modem-m1-r6\run-*\recovery.img` if one was left.
 6. Report it with the run's log. M1 counts as failed.
 
 ### M1: verdict
