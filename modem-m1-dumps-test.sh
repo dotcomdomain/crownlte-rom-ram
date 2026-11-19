@@ -1,7 +1,11 @@
 #!/bin/bash
-# Host test of modem-m1-dumps.sh (Sol 6.2 R5 S34) against a mocked trial: a
-# fake NCM helper (romram-adb.ps1 stand-in) and a fake adb that keeps the
-# trial's state in files. No phone, no adb, no PowerShell.
+# Host test of modem-m1-dumps.sh (Sol 6.2 R5 S34, R6 S42/S43) against a mocked
+# trial: a fake NCM helper (romram-adb.ps1 stand-in) and a fake adb that keeps
+# the trial's state in files. The fake adb RUNS the script's remote commands
+# (bash -c) with the device paths mapped to state files, so the phone-side
+# identity guard is exercised for real; reads of /dev/kmsg and of the sample
+# files are logged only when the payload actually runs. No phone, no adb, no
+# PowerShell.
 # usage: modem-m1-dumps-test.sh <romram-src> <empty workdir>
 # Prints "modem-m1-dumps-test: PASS <n> checks".
 set -u
@@ -10,12 +14,15 @@ mkdir -p "$2"
 W=$(cd "$2" && pwd)
 S=$SRC/modem-m1-dumps.sh
 EP='[fe80::1%12]:5555'
+MODEL=$(sed -n "s/^MODEL='\(.*\)'\$/\1/p" "$S")	# the M1 DTB /model the script expects
+M0MODEL='Samsung Note9 ROM-in-RAM v23a modem m0 (int14 r6 trial + modem_v1 port; M0 read-only discovery, G-CP closed; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)'
+BOOT1=0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0
+BOOT2=9f8e7d6c-5b4a-3928-1706-f5e4d3c2b1a0
 checks=0; fails=0
 check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); echo "FAIL [$T] $2"; fi; }
 
-# fake helper: prints what $PHONE/helper says, exits with $PHONE/helper_rc
-# The fakes use bash builtins only (no cat, sed, seq or cp): under Git Bash
-# every process start costs about 0.1 s, and a fake must stay instant.
+# The fakes use bash builtins where they can: under Git Bash every process
+# start costs about 0.1 s.
 cat > "$W/ps" <<'EOF'
 #!/bin/bash
 echo "ps $*" >> "$PHONE/calls.log"
@@ -23,10 +30,12 @@ echo "ps $*" >> "$PHONE/calls.log"
 rc=1; [ -e "$PHONE/helper_rc" ] && read -r rc < "$PHONE/helper_rc"
 exit "$rc"
 EOF
-# fake adb. State: online, kernel, uid, root_works, dumps_left (dumps before
-# the trial goes away), kernel_after (kernel once dumps_left reaches 0, instead
-# of going offline), empty (dumps without records), gapstep, drops (one
-# cache_dropped per dump), catrc.
+# fake adb. State files: online, kernel, uid, model, boot, root_works,
+# root_boot (boot id after adb root), dumps_left (dumps before the trial
+# changes), and once dumps_left reaches 0: kernel_after / boot_after / uid_after
+# / model_after (else the trial goes offline); empty (no records), gapstep,
+# drops (cache_dropped per dump), catrc, noend (samples cut off), noirq,
+# nostate (modem_state unreadable), irqstep (mcu_ipc interrupts per dump).
 cat > "$W/adb" <<'EOF'
 #!/bin/bash
 P=$PHONE
@@ -35,16 +44,36 @@ if [ "$1" = -s ]; then ser=$2; shift 2; else ser=; fi
 case "$1" in
 connect|disconnect) echo "$1 $2"; exit 0 ;;
 get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo offline; exit 1 ;;
-root) [ -e "$P/root_works" ] && echo 0 > "$P/uid"; echo "restarting adbd as root"; exit 0 ;;
+root)
+	[ -e "$P/root_works" ] && echo 0 > "$P/uid"
+	[ -e "$P/root_boot" ] && { read -r x < "$P/root_boot"; echo "$x" > "$P/boot"; }
+	echo "restarting adbd as root"; exit 0 ;;
 shell)
 	[ -e "$P/online" ] || { echo "error: device offline" >&2; exit 1; }
 	read -r k < "$P/k" 2>/dev/null || k=0
-	up=$((200 + 60 * (k + 1)))
-	read -r kern < "$P/kernel"; read -r uid < "$P/uid"
-	echo "@m1d uname=$kern uid=$uid up=$up.12"
-	case "$2" in
-	*"cat /dev/kmsg"*)
-		k=$((k + 1)); echo $k > "$P/k"
+	echo "$((200 + 60 * (k + 1))).12 100.00" > "$P/uptime"
+	step=600; [ -e "$P/irqstep" ] && read -r step < "$P/irqstep"
+	if [ -e "$P/noirq" ]; then : > "$P/interrupts"
+	else printf ' 77: %d 0 0 0 GICv3 mcu_ipc\n 78: 0 0 0 0 GICv3 cp_wdt\n' $((k * step)) > "$P/interrupts"; fi
+	if [ -e "$P/nostate" ]; then rm -f "$P/modem_state"; else echo ONLINE > "$P/modem_state"; fi
+	c=$2
+	c=${c//\/proc\/uptime/$P\/uptime}
+	c=${c//\/proc\/device-tree\/model/$P\/model}
+	c=${c//\/proc\/sys\/kernel\/random\/boot_id/$P\/boot}
+	c=${c//\/sys\/devices\/platform\/10000.mif_pdata\/modem_state/$P\/modem_state}
+	c=${c//\/proc\/interrupts/$P\/interrupts}
+	c=${c//timeout 3 cat \/dev\/kmsg/kread}
+	# the phone's tools as builtins-only functions
+	cat() { local f l; for f; do [ -e "$f" ] || { echo "cat: $f: No such file or directory" >&2; return 1; }
+		while IFS= read -r l || [ -n "$l" ]; do printf '%s\n' "$l"; done < "$f"; done; }
+	uname() { local x; read -r x < "$P/kernel"; echo "$x"; }
+	id() { local x; read -r x < "$P/uid"; echo "$x"; }
+	kread() { # one ring read: logged, then the records
+		local k step d base j c x
+		echo "READ kmsg" >> "$P/calls.log"
+		read -r k < "$P/k" 2>/dev/null || k=0; k=$((k + 1)); echo $k > "$P/k"
+		local up=$((200 + 60 * k))
+		c=124
 		if [ ! -e "$P/empty" ]; then
 			read -r step < "$P/gapstep" 2>/dev/null || step=90
 			d=0; [ -e "$P/drops" ] && { mapfile -t dl < "$P/drops"; d=${dl[k - 1]:-0}; }
@@ -53,19 +82,27 @@ shell)
 				echo "6,$((base + j)),$(( (up - 60) * 1000000 + j * 600000 )),-;line $j"
 			done
 			echo "14,$((base + 100)),$(( up * 1000000 )),-;crownlte-diag: alive elapsed_ms=1 deadline_s=600 cache=1 sent=1 cache_dropped=$d kmsg_lost=0 kernel=x"
-			c=124; [ -e "$P/catrc" ] && read -r c < "$P/catrc"
-			echo "@m1d cat_rc=$c"
-		else	# a ring read that returns nothing before the timeout
-			echo "@m1d cat_rc=124"
+			[ -e "$P/catrc" ] && read -r c < "$P/catrc"
 		fi
 		read -r left < "$P/dumps_left"
 		left=$((left - 1)); echo $left > "$P/dumps_left"
 		if [ "$left" -le 0 ]; then
-			if [ -e "$P/kernel_after" ]; then read -r ka < "$P/kernel_after"; echo "$ka" > "$P/kernel"; else rm -f "$P/online"; fi
-		fi ;;
-	*modem_state*) echo "modem_state=ONLINE"; echo " 77: 12 0 mcu_ipc"; [ -e "$P/noend" ] || echo "@m1d end" ;;
-	*) ;;
-	esac ;;
+			x=0
+			for f in kernel boot uid model; do
+				[ -e "$P/${f}_after" ] && { read -r v < "$P/${f}_after"; echo "$v" > "$P/$f"; x=1; }
+			done
+			[ "$x" = 1 ] || rm -f "$P/online"
+		fi
+		return "$c"
+	}
+	grep() { [[ $* == *interrupts* ]] && echo "READ sample" >> "$P/calls.log"; command grep "$@"; }
+	export -f cat uname id kread grep
+	export P
+	if [ -e "$P/noend" ] && [[ $c == *modem_state* ]]; then	# a sample cut off before its end line
+		bash -c "$c" | command grep -v '^@m1d end$'
+	else
+		bash -c "$c"
+	fi ;;
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
 esac
 EOF
@@ -73,7 +110,7 @@ chmod +x "$W/ps" "$W/adb"
 touch "$W/helper.ps1"
 : > "$W/times"
 
-# setup <name>: a fresh phone and run dir
+# setup <name>: a fresh trial (the M1 DTB, 6.12, root, one boot) and run dir
 setup() {
 	T=$1
 	PHONE=$W/$T; export PHONE
@@ -82,26 +119,36 @@ setup() {
 	printf '[  1.0s] adapter ...\n[  2.0s] PASS tcp %s answers\n[  3.0s] PASS adb device %s\n' "$EP" "$EP" > "$PHONE/helper"
 	echo 0 > "$PHONE/helper_rc"
 	echo 6.12.93-crownlte-diag+ > "$PHONE/kernel"; echo 0 > "$PHONE/uid"; echo 3 > "$PHONE/dumps_left"
+	printf '%s\n' "$MODEL" > "$PHONE/model"; echo $BOOT1 > "$PHONE/boot"
 	touch "$PHONE/online"
 }
-# go <args>: run the script; TMAX (time limit, default 60 s: every case but
-# "timelimit" ends on its own within a few iterations) and TSLEEP (wait between
-# dumps, default 0) per case. Each case's duration goes to $W/times.
+# go <args>: run the script; TMAX (collection budget, default 60 s: every case
+# but the budget cases ends on its own within a few iterations) and TSLEEP
+# (wait between dumps, default 0) per case; 120 s hard stop. Each case's
+# duration goes to $W/times.
 go() {
 	local t0=$SECONDS
 	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
 	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=${TMAX:-60} CROWNLTE_M1D_SLEEPMAX=${TSLEEP:-0} CROWNLTE_M1D_SLEEPMIN=${TSLEEP:-0} \
-		bash "$S" "$@" > "$PHONE/out" 2>&1
+		timeout 120 bash "$S" "$@" > "$PHONE/out" 2>&1
 	echo $? > "$PHONE/rc"
-	echo "$T $((SECONDS - t0))" >> "$W/times"
+	DUR=$((SECONDS - t0))
+	echo "$T $DUR" >> "$W/times"
 }
 rc() { cat "$PHONE/rc"; }
 nshell() { grep -c ' shell ' "$PHONE/calls.log"; }
+nread() { grep -c '^READ kmsg$' "$PHONE/calls.log"; }
 nk() { grep -c "cmd kmsg-.* records=[1-9][0-9]* seq=" "$RUN/m1-adb/dumps.log" 2>/dev/null; }	# valid dumps
 nkf() { ls "$RUN/m1-adb"/kmsg-*.txt 2>/dev/null | wc -l; }
+nroot() { grep -c -- " root$" "$PHONE/calls.log"; }
+summ() { grep -q -- "$1" "$RUN/m1-adb/summary.txt"; }
 # every adb call except connect/disconnect is pinned to the endpoint
-pinned() { ! grep -v '^ps \|^connect \|^disconnect ' "$PHONE/calls.log" | grep -vqF -- "-s $EP "; }
+pinned() { ! grep -v '^ps \|^connect \|^disconnect \|^READ ' "$PHONE/calls.log" | grep -vqF -- "-s $EP "; }
 none49() { ! grep -q PHONE_SERIAL "$PHONE/calls.log"; }
+# the first identity command came before the first adb root
+id_before_root() { local f r; f=$(grep -n ' shell ' "$PHONE/calls.log" | head -1 | cut -d: -f1); r=$(grep -n -- ' root$' "$PHONE/calls.log" | head -1 | cut -d: -f1); [ -n "$f" ] && [ -n "$r" ] && [ "$f" -lt "$r" ]; }
+
+check '[ -n "$MODEL" ] && [[ $MODEL == "Samsung Note9 ROM-in-RAM v23a modem m1 ("* ]]' "MODEL not found in the script"
 
 setup absent; echo 1 > "$PHONE/helper_rc"; echo '[ 5.0s] FAIL no adbd reachable within 5s' > "$PHONE/helper"; rm -f "$PHONE/online"
 go "$RUN"
@@ -122,29 +169,46 @@ setup v4ep; printf '[ 3.0s] PASS adb device 169.254.42.1:5555\r\n' > "$PHONE/hel
 go "$RUN"
 check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ]' "IPv4 NCM endpoint (CRLF output) accepted"
 
-setup k49; echo 4.9.337-crownlte > "$PHONE/kernel"
+setup k49; echo 4.9.337-crownlte > "$PHONE/kernel"; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"
 go "$RUN"
-check '[ "$(rc)" = 1 ] && [ "$(nk)" = 0 ]' "4.9 kernel at the endpoint: refused, no dump"
-check '[ "$(grep -c "cat /dev/kmsg" "$PHONE/calls.log")" = 0 ]' "4.9 kernel: no kmsg read"
+check '[ "$(rc)" = 1 ] && [ "$(nread)" = 0 ] && [ "$(nroot)" = 0 ]' "4.9 kernel: refused before adb root, no read"
+
+setup m0model; printf '%s\n' "$M0MODEL" > "$PHONE/model"; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"
+go "$RUN"
+check '[ "$(rc)" = 1 ] && grep -q "does not run the M1 trial DTB" "$PHONE/out"' "M0 DTB refused"
+check '[ "$(nread)" = 0 ] && [ "$(nroot)" = 0 ]' "M0 DTB: no adb root, no read"
 
 setup noroot; echo 2000 > "$PHONE/uid"
 go "$RUN"
-check '[ "$(rc)" = 1 ] && [ "$(nk)" = 0 ]' "no root: refused"
+check '[ "$(rc)" = 1 ] && [ "$(nread)" = 0 ]' "no root: refused, no read"
+check 'id_before_root' "no root: identity checked before adb root"
 check 'grep -qF -- "-s $EP root" "$PHONE/calls.log"' "no root: adb root tried on the endpoint"
 
 setup rootok; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"
 go "$RUN"
-check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ]' "adb root then dumps"
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && id_before_root' "identity, adb root, then dumps"
+
+setup rootreboot; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"; echo $BOOT2 > "$PHONE/root_boot"
+go "$RUN"
+check '[ "$(rc)" = 1 ] && [ "$(nread)" = 0 ] && grep -q "not the same M1 trial boot" "$PHONE/out"' "another boot after adb root: refused, no read"
+
+setup alreadyroot
+go "$RUN"
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && [ "$(nroot)" = 0 ]' "adbd already root: no adb root sent"
+check 'grep -q "already runs as root" "$PHONE/out"' "adbd already root: noted"
 
 setup normal
 go "$RUN"
 check '[ "$(rc)" = 0 ]' "normal: rc 0"
-check '[ "$(nk)" = 3 ]' "normal: 3 dumps then disconnect (got $(nk))"
+check '[ "$(nk)" = 3 ] && [ "$(nread)" = 3 ]' "normal: 3 dumps then disconnect (got $(nk) / $(nread) reads)"
+check 'grep -q "^ps " "$PHONE/calls.log" && ! grep -q "^ps .*-Root" "$PHONE/calls.log"' "normal: helper called without -Root"
 check 'pinned' "normal: every adb call pinned with -s endpoint despite ANDROID_SERIAL"
 check 'none49' "normal: 4.9 serial never addressed"
-check 'grep -q "stop: trial disconnected" "$RUN/m1-adb/summary.txt"' "normal: stop reason disconnect"
-check 'grep -q "five-minute sample: sample-02, uptime 320.12 s, modem_state=ONLINE" "$RUN/m1-adb/summary.txt"' "normal: five-minute sample"
-check 'grep -q "coverage gaps (WARN): 0; cache_dropped increases (WARN): 0" "$RUN/m1-adb/summary.txt"' "normal: no WARN"
+check 'summ "stop: trial disconnected"' "normal: stop reason disconnect"
+check 'summ "identity: model_ok=1 boot=$BOOT1 uname=6.12.93-crownlte-diag+ uid=0"' "normal: identity in the summary"
+check 'summ "five-minute sample: sample-02, uptime 320.12 s, modem_state=ONLINE"' "normal: five-minute sample"
+check 'summ "usable samples: 3 " && summ "highest mcu_ipc rate: 10/s"' "normal: usable samples and the interrupt rate"
+check 'summ "coverage gaps (WARN): 0; cache_dropped increases (WARN, leads only): 0"' "normal: no WARN"
 check '[ "$(grep -c "cmd kmsg-.* rc=0 cat_rc=124 records=101 " "$RUN/m1-adb/dumps.log")" = 3 ]' "normal: statuses logged"
 check '! grep -q "line 5" "$PHONE/out"' "normal: no kmsg text on the terminal"
 check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log"' "normal: disconnects the endpoint"
@@ -157,44 +221,69 @@ for s in 3 4 5 6 7 8 9; do mkdir "$RUN/m1-adb-$s"; done
 go "$RUN"
 check '[ "$(rc)" = 1 ] && grep -q "cannot create a new m1-adb directory" "$PHONE/out"' "all ten series directories taken: refused"
 
+# identity changes mid-run: the phone-side guard skips the reads
+for c in kernel boot uid model; do
+	setup change-$c; echo 2 > "$PHONE/dumps_left"
+	case $c in
+	kernel) echo 4.9.337-crownlte > "$PHONE/kernel_after" ;;
+	boot) echo $BOOT2 > "$PHONE/boot_after" ;;
+	uid) echo 2000 > "$PHONE/uid_after" ;;
+	model) printf '%s\n' "$M0MODEL" > "$PHONE/model_after" ;;
+	esac
+	go "$RUN"
+	check '[ "$(rc)" = 0 ] && [ "$(nread)" = 2 ]' "$c change: only the 2 reads before it ($(nread))"
+	check '[ "$(grep -c "^READ sample" "$PHONE/calls.log")" = 2 ]' "$c change: sample read skipped"
+	check 'summ "stop: the endpoint no longer passes the identity check"' "$c change: stops"
+	check '[ "$(grep -c "cmd kmsg-.*INVALID" "$RUN/m1-adb/dumps.log")" = 1 ]' "$c change: one skipped dump"
+done
+
 setup drop; printf '0\n0\n4096\n' > "$PHONE/drops"
 go "$RUN"
 check '[ "$(grep -c "WARN cache_dropped 0 -> 4096" "$RUN/m1-adb/dumps.log")" = 1 ]' "cache_dropped increase warned"
-check 'grep -q "cache_dropped increases (WARN): 1" "$RUN/m1-adb/summary.txt"' "cache_dropped increase in summary"
+check 'summ "cache_dropped increases (WARN, leads only): 1"' "cache_dropped increase in summary"
 
 setup drop0; printf '512\n512\n512\n' > "$PHONE/drops"
 go "$RUN"
-check '[ "$(grep -c "WARN cache_dropped already 512 at the first dump" "$RUN/m1-adb/dumps.log")" = 1 ] && grep -q "increases (WARN): 1" "$RUN/m1-adb/summary.txt"' "cache_dropped > 0 at the first dump warned once"
+check '[ "$(grep -c "WARN cache_dropped already 512 at the first dump" "$RUN/m1-adb/dumps.log")" = 1 ] && summ "leads only): 1"' "cache_dropped > 0 at the first dump warned once"
 
 setup gap; echo 200 > "$PHONE/gapstep"
 go "$RUN"
 check '[ "$(grep -c "WARN dump coverage gap" "$RUN/m1-adb/dumps.log")" = 2 ]' "coverage gaps warned"
 check 'grep -q "seq 101-199 is in no dump" "$RUN/m1-adb/dumps.log"' "coverage gap range"
 
-setup kchange; echo 2 > "$PHONE/dumps_left"; echo 4.9.337-crownlte > "$PHONE/kernel_after"
+setup storm; echo 90000 > "$PHONE/irqstep"
 go "$RUN"
-check '[ "$(rc)" = 0 ] && [ "$(grep -c "cmd kmsg-.*INVALID" "$RUN/m1-adb/dumps.log")" = 1 ]' "kernel change: one invalid dump"
-check 'grep -q "stop: the endpoint no longer runs the trial kernel" "$RUN/m1-adb/summary.txt"' "kernel change: stops"
-check '[ "$(grep -c "cat /dev/kmsg" "$PHONE/calls.log")" = 3 ]' "kernel change: no further dump"
+check 'summ "highest mcu_ipc rate: 1500/s" && summ "1000/s or more (WARN): 2"' "mailbox interrupt storm warned"
+
+setup noirq; touch "$PHONE/noirq"
+go "$RUN"
+check '[ "$(nk)" = 3 ] && summ "usable samples: 0 " && summ "five-minute sample: none"' "samples without interrupt rows are not usable"
+
+setup nostate; touch "$PHONE/nostate"
+go "$RUN"
+check '[ "$(nk)" = 3 ] && summ "usable samples: 0 " && summ "five-minute sample: none"' "samples with a modem_state read error are not usable"
+
+setup sampletrunc; touch "$PHONE/noend"
+go "$RUN"
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && summ "five-minute sample: none"' "cut-off samples (no end line) are not usable"
 
 setup empty; touch "$PHONE/empty"; echo 99 > "$PHONE/dumps_left"
 go "$RUN"
 check '[ "$(rc)" = 2 ]' "no records: rc 2 (got $(rc))"
-check 'grep -q "stop: 3 failed iterations in a row" "$RUN/m1-adb/summary.txt"' "no records: stops after 3"
+check 'summ "stop: 3 failed iterations in a row"' "no records: stops after 3"
 
 setup catfail; echo 1 > "$PHONE/catrc"; echo 99 > "$PHONE/dumps_left"
 go "$RUN"
 check '[ "$(rc)" = 2 ] && [ "$(nk)" = 0 ]' "cat failing with records: no valid dump, rc 2"
 
-setup sampletrunc; touch "$PHONE/noend"
-go "$RUN"
-check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && grep -q "five-minute sample: none" "$RUN/m1-adb/summary.txt"' "cut-off samples (no end line) are not valid samples"
-check '[ "$(grep -c "cmd sample-.* valid=0" "$RUN/m1-adb/dumps.log")" -ge 3 ]' "cut-off samples logged as invalid"
-
-setup timelimit; echo 999 > "$PHONE/dumps_left"
+setup budget; echo 999 > "$PHONE/dumps_left"
 TMAX=3 TSLEEP=1 go "$RUN/"
-check '[ "$(rc)" = 0 ] && grep -q "stop: time limit 3s" "$RUN/m1-adb/summary.txt"' "a trial that never disconnects: stops at the time limit (run dir with a trailing slash)"
-check '[ "$(nk)" -ge 1 ] && [ "$(nk)" -le 4 ]' "time limit: 1-4 dumps in 3 s with 1 s waits (got $(nk))"
+check '[ "$(rc)" = 0 ] && summ "stop: collection budget 3s spent"' "a trial that never disconnects: stops when the budget is spent (run dir with a trailing slash)"
+check '[ "$(nk)" -ge 1 ] && [ "$(nk)" -le 4 ]' "budget: 1-4 dumps in 3 s with 1 s waits (got $(nk))"
+
+setup budgetcap; echo 999 > "$PHONE/dumps_left"
+TMAX=4 TSLEEP=40 go "$RUN"
+check '[ "$(rc)" = 0 ] && summ "stop: collection budget 4s spent" && [ "$DUR" -lt 30 ]' "the wait is capped to the remaining budget (took $DUR s with 40 s waits)"
 
 setup baddir
 go "$PHONE/pack"

@@ -23,26 +23,48 @@ mut() { # name sed-expression: the expression must change the script
 		killed=$((killed + 1))
 	fi
 }
+# transport (S34)
 mut unpinned 's/timeout 40 "\$A" -s "\$E" "\$@"/timeout 40 "$A" "$@"/'
+mut keeps-android-serial 's/^unset ANDROID_SERIAL$/:/; s/timeout 40 "\$A" -s "\$E" "\$@"/timeout 40 "$A" "$@"/'
 mut usb49-allowed 's/if \[ "\$E" = "\$USB49" \] || ! \[\[/if ! [[ $E = "$USB49" || /'
 mut any-endpoint 's/):5555\$ \]\]/):5555$|. ]]/'
 mut helper-rc-ignored 's/\[ "\$hrc" = 0 \] ||/true ||/'
-mut any-kernel 's/\^@m1d uname=6\\\.12\\\.\[\^ \]+ uid=0/^@m1d uname=[^ ]+ uid=0/'
-mut any-uid 's/\[\^ \]+ uid=0 up=/[^ ]+ uid=[0-9]+ up=/'
+# identity before root (S42)
+mut helper-root 's/-TimeoutSec "\$WAIT" > "\$O\/connect.log"/-TimeoutSec "$WAIT" -Root > "$O\/connect.log"/'
+mut pre-root-model-unchecked 's/\[ "\$IDM" = 1 \] ||/true ||/'
+mut pre-root-kernel-unchecked 's/\[\[ \$IDK == 6\.12\.\* \]\] ||/true ||/'
+mut post-root-boot-unchecked 's/\[ "\$IDB" = "\$B" \] && //'
+mut always-root 's/if \[ "\$IDU" = 0 \]; then/if false; then/'
+mut no-root-at-all 's/^\ta root >> "\$L" 2>&1$/\t:/'
+# the phone-side guard of every command (S42). The host-side header check
+# (HDR_RE) is defence in depth behind it: weakening HDR_RE alone is an
+# equivalent mutant while the guard skips the payload, so it is not listed.
+mut guard-no-kernel 's/ && case "\$k" in 6\.12\.\*) true ;; \*) false ;; esac; then/; then/'
+mut guard-no-boot 's/ && \[ "\$b" = "\$want_b" \]//'
+mut guard-no-uid 's/ && \[ "\$i" = 0 \]//'
+mut guard-no-model 's/if \[ "\$mm" = 1 \] && /if /'
+mut dump-unguarded 's/^DUMP="\$(pre "\$B")\$HEAD; \$GUARD"/DUMP="$(pre "$B")$HEAD; if true; then"/'
+mut sample-unguarded 's/^SAMPLE="\$(pre "\$B")\$HEAD; \$GUARD"/SAMPLE="$(pre "$B")$HEAD; if true; then"/'
+mut no-identity-stop 's/if \[\[ \$L1 == "@m1d model_ok="\* \]\] && ! hdr_ok "\$K"; then/if false; then/'
+# dumps
 mut no-cat-rc-check 's/{ \[ "\$crc" = 124 \] || \[ "\$crc" = 0 \]; } && //'
 mut empty-dump-ok 's/\[ "\$nrec" -gt 0 \] && kok=1/kok=1/'
 mut no-drop-warn 's/\[ "\$drop" -gt "\$prev_drop" \]/false/'
 mut no-first-drop-warn 's/\[ -z "\$prev_drop" \] && \[ "\$drop" -gt 0 \]/false/'
 mut no-gap-warn 's/\[ "\$first" -gt \$((prev_last + 1)) \]/false/'
 mut no-disconnect-stop 's/if \[ "\$st" != device \]; then/if false; then/'
-mut no-kernel-change-stop 's/if \[\[ \$L1 == "@m1d uname="\* \]\] && ! hdr_ok "\$K"; then/if false; then/'
 mut no-bad-limit 's/\[ "\$bad" -ge 3 \]/false/'
+mut rc0-without-dump 's/^exit 2$/exit 0/'
+# samples (S41)
+mut no-sample-end-check 's/hdr_ok "\$S" && \[ "\$send" = 1 \] && /hdr_ok "$S" \&\& /'
+mut sample-irq-not-required 's/ && \[ "\$rows" -gt 0 \] && sok=1/ \&\& sok=1/'
+mut sample-state-not-checked 's/ && \[\[ \$ms =~ \^\[A-Z\]\[A-Z_\]\*\$ \]\]//'
+mut no-storm-warn 's/\[ "\$rate" -ge 1000 \]/false/'
+mut no-five 's/-ge 300 \]; then/-ge 3000 ]; then/'
+# budgets (S43) and run directories
+mut no-budget-stop 's/if \[ "\$left" -le 0 \]; then reason/if false; then reason/'
+mut sleep-uncapped 's/\[ "\$wait_s" -gt "\$left" \] && wait_s=\$left/:/'
 mut overwrite-series 's/\[ -e "\$RUN\/m1-adb\$s" \] && continue/:/'
 mut no-run-dir-check 's/case "\$b" in run-\*) ;;/case x in x) ;;/'
-mut keeps-android-serial 's/^unset ANDROID_SERIAL$/:/; s/timeout 40 "\$A" -s "\$E" "\$@"/timeout 40 "$A" "$@"/'
-mut no-five 's/-ge 300 \]; then/-ge 3000 ]; then/'
-mut no-time-limit 's/-ge "\$MAXRUN" \]; then reason/-ge 999999 ]; then reason/'
-mut no-sample-end-check 's/hdr_ok "\$S" && \[ "\$send" = 1 \] && sok=1/hdr_ok "$S" \&\& sok=1/'
-mut rc0-without-dump 's/^exit 2$/exit 0/'
 echo "modem-m1-dumps-mutants: $killed/$total killed"
 [ "$killed" = "$total" ]
