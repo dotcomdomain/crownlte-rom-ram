@@ -16,6 +16,10 @@
  * verdict uses event_count, with power/wakeup_count counting or not.
  * build-54: rr_timer_wait(): EINTR (the freezer, every suspend attempt)
  * retried and not a tick, other errors fatal, both bounds; timer_eintr=.
+ * build-60: rr_fw_path_format() and rr_fw_path_readback_ok(), and the value
+ * through a model of the kernel's firmware_class.path set/get (6.12
+ * drivers/base/firmware_loader/main.c, 10 entries of 255 bytes) after the
+ * bootargs entry, after no entry, and after a longer bootargs list.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -250,6 +254,165 @@ static int seq_get(clockid_t id, struct timespec *ts)
 	ts->tv_sec = (time_t)(v / 1000000ULL);
 	ts->tv_nsec = (long)(v % 1000000ULL) * 1000L;
 	return 0;
+}
+
+/* -------------- a model of the kernel's firmware_class.path (build-60) ---- */
+#define K_COUNT 10
+#define K_SIZE 255
+static char k_para[K_COUNT][K_SIZE];
+
+/* strscpy(): copy at most size - 1 bytes, always terminated */
+static void k_strscpy(char *dst, const char *src, size_t size)
+{
+	size_t len = strnlen(src, size - 1);
+
+	memcpy(dst, src, len);
+	dst[len] = 0;
+}
+
+static int k_space(char ch)
+{
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+/* firmware_param_path_set(): strscpy, strim, split at ',', skip empty tokens */
+static void k_set(const char *val)
+{
+	static char strpath[K_SIZE * K_COUNT];
+	char *path, *end;
+	int i;
+
+	k_strscpy(strpath, val, sizeof(strpath));
+	path = strpath;
+	while (k_space(*path))
+		path++;
+	end = path + strlen(path);
+	while (end > path && k_space(end[-1]))
+		*--end = 0;
+	for (i = 0; path && i < K_COUNT; i++) {
+		end = strchr(path, ',');
+		if (end == path) {
+			i--;
+			path = ++end;
+			continue;
+		}
+		if (end != NULL)
+			*end = '\0';
+		else {
+			k_strscpy(k_para[i], path, K_SIZE);
+			break;
+		}
+		k_strscpy(k_para[i], path, K_SIZE);
+		path = ++end;
+	}
+}
+
+/* firmware_param_path_get() + param_attr_show()'s '\n' */
+static void k_show(char *buf, size_t n)
+{
+	size_t count = 0;
+
+	buf[0] = 0;
+	for (int i = 0; i < K_COUNT; i++)
+		if (strlen(k_para[i]) && count < n)
+			count += (size_t)snprintf(buf + count, n - count, "%s,", k_para[i]);
+	if (!count || count >= n)
+		return;
+	buf[count - 1] = '\n';
+}
+
+static int k_entry(int i, const char *want)
+{
+	return !strcmp(k_para[i], want);
+}
+
+static void fw_path_tests(void)
+{
+	char out[96], small[64], show[K_SIZE * K_COUNT + 2];
+	const char *want = "/vendor/firmware,/proc/1234/root/vendor/firmware";
+	int r;
+
+	/* the value */
+	memset(out, 'x', sizeof(out));
+	CHECK(rr_fw_path_format(out, sizeof(out), 1234) == 0);
+	CHECK(!strcmp(out, want));
+	CHECK(rr_fw_path_format(out, sizeof(out), 2) == 0);
+	CHECK(!strcmp(out, "/vendor/firmware,/proc/2/root/vendor/firmware"));
+	/* the longest pid fits the caller's 96 bytes and the kernel's entry size */
+	CHECK(rr_fw_path_format(out, sizeof(out), 9223372036854775807L) == 0);
+	CHECK(!strcmp(out, "/vendor/firmware,/proc/9223372036854775807/root/vendor/firmware"));
+	CHECK(strlen(out) < sizeof(out) && strlen(strchr(out, ',') + 1) < K_SIZE);
+	/* no container pid; pid 1 is PID1 itself */
+	for (long bad = -5; bad <= 1; bad++) {
+		memset(out, 'x', sizeof(out));
+		CHECK(rr_fw_path_format(out, sizeof(out), bad) == -EINVAL);
+		CHECK(out[0] == 0);
+	}
+	CHECK(rr_fw_path_format(NULL, sizeof(out), 1234) == -EINVAL);
+	out[0] = 'x';
+	CHECK(rr_fw_path_format(out, 0, 1234) == -EINVAL);
+	CHECK(out[0] == 'x');
+	/* exactly too short / exactly long enough (strlen(want) = 48) */
+	CHECK(strlen(want) == 48);
+	memset(small, 'x', sizeof(small));
+	CHECK(rr_fw_path_format(small, 48, 1234) == -ENAMETOOLONG);
+	CHECK(small[0] == 0);
+	CHECK(rr_fw_path_format(small, 49, 1234) == 0);
+	CHECK(!strcmp(small, want));
+	r = rr_fw_path_format(small, 1, 1234);
+	CHECK(r == -ENAMETOOLONG && small[0] == 0);
+
+	/* the read-back check */
+	CHECK(rr_fw_path_readback_ok(want, want));
+	CHECK(rr_fw_path_readback_ok("/vendor/firmware,/proc/1234/root/vendor/firmware\n", want));
+	CHECK(!rr_fw_path_readback_ok("/vendor/firmware,/proc/1234/root/vendor/firmware\n\n", want));
+	CHECK(!rr_fw_path_readback_ok("/vendor/firmware,/proc/1234/root/vendor/firmware,", want));
+	CHECK(!rr_fw_path_readback_ok("/vendor/firmware,/proc/1234/root/vendor/firmware,/c\n", want));
+	CHECK(!rr_fw_path_readback_ok("/vendor/firmware,/proc/123/root/vendor/firmware\n", want));
+	CHECK(!rr_fw_path_readback_ok("/vendor/firmware\n", want));
+	CHECK(!rr_fw_path_readback_ok("", want));
+	CHECK(!rr_fw_path_readback_ok(NULL, want));
+	CHECK(!rr_fw_path_readback_ok(want, NULL));
+	CHECK(!rr_fw_path_readback_ok("", ""));
+	CHECK(!rr_fw_path_readback_ok("\n", ""));
+
+	/* the kernel: bootargs firmware_class.path=/vendor/firmware, then PID1's write */
+	memset(k_para, 0, sizeof(k_para));
+	k_set("/vendor/firmware");
+	CHECK(k_entry(0, "/vendor/firmware") && !k_para[1][0]);
+	k_set(want);
+	k_show(show, sizeof(show));
+	CHECK(rr_fw_path_readback_ok(show, want));
+	CHECK(k_entry(0, "/vendor/firmware") && k_entry(1, "/proc/1234/root/vendor/firmware"));
+	for (int i = 2; i < K_COUNT; i++)
+		CHECK(!k_para[i][0]);
+	/* a trailing newline on the write (echo) is trimmed by the kernel */
+	{
+		char nl[100];
+
+		snprintf(nl, sizeof(nl), "%s\n", want);
+		memset(k_para, 0, sizeof(k_para));
+		k_set(nl);
+		k_show(show, sizeof(show));
+		CHECK(rr_fw_path_readback_ok(show, want));
+	}
+	/* an old DTB without the bootargs entry: the write alone gives the same */
+	memset(k_para, 0, sizeof(k_para));
+	k_set(want);
+	k_show(show, sizeof(show));
+	CHECK(rr_fw_path_readback_ok(show, want));
+	/* a longer bootargs list keeps its third entry: reported as MISMATCH */
+	memset(k_para, 0, sizeof(k_para));
+	k_set("/vendor/firmware,/a,/c");
+	k_set(want);
+	k_show(show, sizeof(show));
+	CHECK(!strcmp(show, "/vendor/firmware,/proc/1234/root/vendor/firmware,/c\n"));
+	CHECK(!rr_fw_path_readback_ok(show, want));
+	/* nothing written (write failed): the bootargs value alone is a MISMATCH */
+	memset(k_para, 0, sizeof(k_para));
+	k_set("/vendor/firmware");
+	k_show(show, sizeof(show));
+	CHECK(!rr_fw_path_readback_ok(show, want));
 }
 
 int main(void)
@@ -911,6 +1074,8 @@ int main(void)
 		CHECK(n1 > 0 && n1 < RR_LINE_MAX && RR_LINE_MAX + 4 <= 1024);
 		CHECK(n2 > 0 && n2 < RR_LINE_MAX);
 	}
+
+	fw_path_tests();
 
 	printf("romram-sleep-evidence-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;

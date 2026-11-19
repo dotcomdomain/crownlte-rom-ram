@@ -16,7 +16,9 @@
  * tick_freeze() suspends it too), read between two MONOTONIC reads so that
  * a delayed read is rejected (rr_clock_sample()). build-54: a wait the
  * freezer interrupts (EINTR, about once per suspend attempt) is retried,
- * not fatal, and counted (rr_timer_wait(); line 2 timer_eintr=). A window
+ * not fatal, and counted (rr_timer_wait(); line 2 timer_eintr=).
+ * build-60: PID1 adds the container's /vendor/firmware to the kernel's
+ * firmware search path (rr_fw_path_format(), end of this file). A window
  * between two ticks
  * that holds exactly one pm_suspend() and exactly one platform outcome is
  * one complete cycle: its suspended time is the exact gap growth, its start
@@ -651,5 +653,89 @@ static void rr_ev_collect_stats(struct rr_sleep_evidence *ev, const char *root)
 	rr_ev_read(root, "/sys/power/suspend_stats/last_failed_step", ev->failed_step,
 		   sizeof(ev->failed_step));
 	rr_ev_read(root, "/sys/class/rtc/rtc0/name", ev->rtc_name, sizeof(ev->rtc_name));
+}
+
+/* ------------------------------------ firmware_class.path (build-60) ---- */
+/*
+ * int16-sleepu-r2 on hardware: every suspend attempt aborted while freezing
+ * user space ("Last active Wakeup Source: eventpoll", errno -16, step
+ * freeze). At PM_SUSPEND_PREPARE the firmware cache (fw_pm_notify() ->
+ * device_cache_fw_images()) requests the Wi-Fi firmware again. A direct load
+ * failed with -2, so each request fell back to the sysfs user helper; its
+ * uevent (answered by the container's ueventd) woke an EPOLLWAKEUP listener
+ * (healthd's uevent socket), and pm_wakeup_pending() aborted the freeze.
+ *
+ * Where the kernel looks (6.12): fw_get_filesystem_firmware() reads
+ * "<entry>/<name>" for each firmware_class.path entry, then /lib/firmware*,
+ * through kernel_read_file_from_path_initns(), which opens the path relative
+ * to init_task's fs root (fs/kernel_read_file.c: get_fs_root(init_task.fs)),
+ * with kernel credentials (_request_firmware() overrides them with
+ * prepare_kernel_cred(&init_task)). init_task's fs_struct is this PID1's:
+ * kernel_init is started with CLONE_FS (init/main.c rest_init()) and PID1
+ * never chroots, pivots or unshares. Its root is the initramfs, in the
+ * initial mount namespace. The container was cloned without CLONE_FS and
+ * with CLONE_NEWNS, so VENDOR (mounted by the stage child at /rom/vendor,
+ * then its root after MS_MOVE + chroot) exists only in the container's
+ * namespace: the bootargs entry /vendor/firmware (DT, as on 4.9) names
+ * nothing for the kernel here.
+ *
+ * Fix: PID1 sets the parameter to "/vendor/firmware,/proc/<pid>/root/vendor/
+ * firmware", pid = the container's outer (global) pid. The second entry is
+ * resolved in PID1's /proc (initial PID namespace) and the magic link jumps
+ * into the container's root, i.e. its VENDOR mount: the directory ueventd
+ * serves from. PID1 already reads the container's files the same way
+ * (forward_poll(): /proc/<pid>/root/dev/crownlte/...). The link needs
+ * ptrace read access, which the kernel credentials have (CAP_SYS_PTRACE;
+ * Yama only restricts attach; SELinux is permissive in ROM-RAM). The first
+ * entry keeps the bootargs value, so the change is purely additive. Once
+ * the container is gone the second entry names a pid that is gone or one of
+ * PID1's own children (no other process exists then), whose root is the
+ * initramfs: -ENOENT, the same as the bootargs entry. Each entry must fit
+ * the kernel's PATH_SIZE (255 bytes, NUL included).
+ */
+#define RR_FW_PARAM		"/sys/module/firmware_class/parameters/path"
+#define RR_FW_DIR		"/vendor/firmware"
+#define RR_FW_ENTRY_SIZE	255
+
+/*
+ * @out = "/vendor/firmware,/proc/<pid>/root/vendor/firmware". 0, or -EINVAL
+ * (no buffer; pid <= 1: no container, and pid 1 is this PID1, whose root has
+ * no /vendor/firmware) or -ENAMETOOLONG; @out is "" on any error.
+ */
+static int rr_fw_path_format(char *out, size_t n, long pid)
+{
+	char entry[RR_FW_ENTRY_SIZE];
+	int len;
+
+	if (!out || !n)
+		return -EINVAL;
+	out[0] = 0;
+	if (pid <= 1)
+		return -EINVAL;
+	len = snprintf(entry, sizeof(entry), "/proc/%ld/root" RR_FW_DIR, pid);
+	if (len < 0 || (size_t)len >= sizeof(entry))
+		return -ENAMETOOLONG;
+	len = snprintf(out, n, RR_FW_DIR ",%s", entry);
+	if (len < 0 || (size_t)len >= n) {
+		out[0] = 0;
+		return -ENAMETOOLONG;
+	}
+	return 0;
+}
+
+/*
+ * The parameter as read back from sysfs (the kernel joins its non-empty
+ * entries with ',', sysfs appends '\n'): 1 if it is exactly @want, with or
+ * without that one newline; else 0 (an entry left over from the bootargs, a
+ * failed write, a short read).
+ */
+static int rr_fw_path_readback_ok(const char *got, const char *want)
+{
+	size_t n;
+
+	if (!got || !want || !*want)
+		return 0;
+	n = strlen(want);
+	return !strncmp(got, want, n) && (!got[n] || (got[n] == '\n' && !got[n + 1]));
 }
 #endif

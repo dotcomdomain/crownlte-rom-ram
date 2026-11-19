@@ -63,6 +63,11 @@
  * build-54: each suspend attempt freezes the timer child, and its wait
  * returns EINTR; that is retried (back to the deadline check, not a tick),
  * not a restart reason (rr_timer_wait() in romram-sleep-evidence.h).
+ * build-60: right after the container clone, PID1 sets firmware_class.path
+ * to "/vendor/firmware,/proc/<pid>/root/vendor/firmware" (fw_path_container()):
+ * the kernel reads firmware relative to init_task's root, which is this
+ * PID1's initramfs, not the container's VENDOR mount; without it every
+ * suspend's firmware cache fell back to a uevent that aborted the freeze.
  */
 #ifdef RR_SLEEP_OK
 #include <stdint.h>
@@ -552,6 +557,38 @@ static int timer_wake_alarm(const struct timespec *start, int *ep_out)
 }
 
 #include "romram-sleep-evidence.h"
+
+/*
+ * build-60: the container's /vendor/firmware in the kernel's firmware search
+ * path (why and how: romram-sleep-evidence.h, rr_fw_path_format()). Called
+ * once, right after the clone, long before Android runs (the stage child
+ * still has its UFS checks, mounts and rc hashing ahead). Its order against
+ * the child's VENDOR mount does not matter: the kernel resolves the path at
+ * each request. A failure is logged only; firmware requests then fall back
+ * to the container's ueventd as before build-60.
+ */
+static void fw_path_container(pid_t pid)
+{
+        char want[96], raw[512] = { 0 }, got[512];
+        int fd, error;
+        ssize_t n = -1;
+
+        error = rr_fw_path_format(want, sizeof(want), (long)pid);
+        if (!error)
+                error = put(RR_FW_PARAM, want);
+        fd = open(RR_FW_PARAM, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+                n = read(fd, raw, sizeof(raw) - 1);
+                close(fd);
+        }
+        if (n < 0)
+                n = 0;
+        raw[n] = 0;
+        rr_ev_clean(got, sizeof(got), raw, (size_t)n);
+        announce("firmware_class.path := %s errno=%d; reads %s: %s",
+                 want[0] ? want : "-", -error, got,
+                 rr_fw_path_readback_ok(raw, want) ? "match" : "MISMATCH");
+}
 
 static struct rr_cycles timer_cycles;
 static char timer_irqbuf[65536];
@@ -1069,6 +1106,9 @@ static void container_spawn(struct container *c, struct ufs_handshake *ufs,
         announce("ROMRAM container outer_pid=%ld started at %llu ms; SIGKILL at %u s; restart at %u s",
                  (long)c->pid, now, deadline_seconds - CONTAINER_MARGIN, deadline_seconds);
         shub_authorize(c, start);
+#ifdef RR_SLEEP_OK
+        fw_path_container(c->pid);      /* build-60, before Android starts */
+#endif
 }
 
 static void container_poll(struct container *c, const struct timespec *start)
