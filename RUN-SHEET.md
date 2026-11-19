@@ -1862,8 +1862,9 @@ While the phone sleeps:
 ### Exact PC steps
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
-2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r12 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+2. Git Bash (2026-11-19: the harness log is written fresh, and run-trial.sh's exit status is
+   appended to it):
+   `T=/c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r12; RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh $T 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1 > $T/run.log 2>&1; echo "run-trial exit $?" >> $T/run.log`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
@@ -1876,6 +1877,39 @@ While the phone sleeps:
      with `PHONE DID NOT RETURN`, the pmsg and reset-reason files of that attempt are missing, not
      stale. Run attempts one at a time, never two `run-trial.sh` at once.
    - `RETURN_SECS=600` gives the restarted phone 10 min to come back.
+   - **`run-trial.sh` since 2026-11-19 (modem rounds 13-14).** Every RECOVERY write is a
+     phone-side journaled operation (`rt-op.sh`, journal `/data/local/tmp/trial-journal`), and the
+     reboot request is journaled as pending. RECOVERY is restored only after a confirmed NEW 4.9
+     boot, or after a refusal that is definite before the request was sent.
+     - Its preflight also refuses when the phone journal is unwritable, or shows a write or a
+       reboot still open.
+     - It archives `trial-progress.log` and `journal-tail.txt` with the other files.
+     - The attempt also needs launch evidence: `done bytes=` above 0, `probeSent=True`, and the
+       device's own `ROMRAM container outer_pid=... started` record in this attempt's
+       `serial-ready.bin`.
+     - Exit status (the last line of `run.log`, `run-trial exit <n>`):
+
+       | rc | Meaning | RECOVERY |
+       |---|---|---|
+       | 0 | the trial ran | restored and verified |
+       | 1 | refused or failed before the reboot | normal, or restored |
+       | 2 | the phone did not return | STILL ARMED |
+       | 3 | RECOVERY not verified, including **TRIAL INDETERMINATE** (the reboot request may have been accepted but the old 4.9 boot was still there) | nothing restored under it |
+       | 4 | the reboot request was refused before it was sent | restored and verified |
+       | 5 | the capture failed or shows no launch evidence | restored and verified |
+       | 6 | the 4.9 boot id after the return was unreadable | not restored |
+       | 129/130/143 | interrupted (a write or the reboot request in flight is finished first) | see its log |
+   - **Before interpreting any evidence, and before any retry**, keep from the pack dir:
+     - `run.log`, with its final `RECOVERY restored` / `RECOVERY STILL ARMED` / `TRIAL ...`
+       lines and the `run-trial exit <n>` line;
+     - `trial-progress.log`, the PC's record of every write and reboot step;
+     - `journal-tail.txt`, the phone journal's tail, written when `run-trial.sh` ends.
+     Judge the evidence only after rc 0, and also after rc 5 (the trial ran, the capture is
+     incomplete).
+   - **rc 2, 3 or 6, a `RECOVERY STILL ARMED` line, or no `run-trial exit` line:** do not retry.
+     First restore RECOVERY with `bash /c/Users/Patrick/tools/restore-after-hang.sh`, after
+     `run-trial.sh` has exited (it refuses while one runs). It refuses on an open journal entry
+     until that entry is reviewed: see the modem RUN-SHEET, "M1: restore RECOVERY by hand".
 3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
    `powershell -ExecutionPolicy Bypass -File C:\Users\Patrick\tools\trial-romram-20261104\romram-sleepu.ps1`
    It:
@@ -1888,13 +1922,16 @@ While the phone sleeps:
 
    It must end with `PASS screen off (mWakefulness=Asleep)` (or `=Dozing`). Its log is
    `trial-romram-20261104\sleepu-<date>.log`.
-4. Do not touch the phone or the cable until `run-trial.sh` prints `RECOVERY restored`, about
-   8-10 min after step 2.
+4. Do not touch the phone or the cable until `run-trial.sh` has exited (the `run-trial exit <n>`
+   line in `run.log`), about 8-10 min after step 2. `RECOVERY restored` before it means
+   RECOVERY is normal again.
 5. Keep from the trial dir:
    - `serial-ready.bin` (capture);
    - `first-return-pmsg.bin` (the trial's last ~16 KB of console, read back on Lineage);
    - `reset-reason.txt`;
    - `capture.log`;
+   - `run.log` (with the `run-trial exit <n>` line), `trial-progress.log` and
+     `journal-tail.txt`;
    - the helper log.
 
 If the helper fails (no adb, screen still on): the plan still starts when the screen times out by
