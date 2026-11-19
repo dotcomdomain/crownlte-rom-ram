@@ -277,6 +277,10 @@ def efs_ro(src_dir):
                 raise SystemExit(f'{where}: K {path} -> {slot}: size {fsizes[path]} outside {lo}..{hi}')
             if slot in kslots:
                 raise SystemExit(f'{where}: duplicate kernel cal slot {slot}')
+            # R8 (Sol R3 S23): one slot per file (the copy check's exemption
+            # for live calibration assumes it; PID1 also checks it)
+            if any(l.split(' ')[1] == path for l in klines):
+                raise SystemExit(f'{where}: K {path}: the file is already fed to a slot')
             kslots.add(slot)
             klines.append(f'K {path} {slot}')
             report.append(f'EFS_RO K {path} -> kernel efs_cal/{slot} ({fsizes[path]} bytes)')

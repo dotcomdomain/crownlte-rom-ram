@@ -173,6 +173,19 @@ static int efs_copy_check(const char *fx)
                                 return fails + 1;
                         fails += copy_case(klines[i][1], list2, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
                 }
+                /*
+                 * R8 (Sol R3 S23): gyro_cal_data fed to its own slot and also to
+                 * calibration_data loses the exemption (its content is hashed).
+                 */
+                snprintf(t2, sizeof(t2), "%sK FactoryApp/gyro_cal_data calibration_data\n", text);
+                if (fx_write(list2, t2, strlen(t2)))
+                        return fails + 1;
+                fails += copy_case("live file fed to its slot and to calibration_data", list2, dst,
+                                   RR_EFS_CHECK_COPY, -EBADMSG, 2);
+                snprintf(t2, sizeof(t2), "K FactoryApp/gyro_cal_data calibration_data\n%s", text);
+                if (fx_write(list2, t2, strlen(t2)))
+                        return fails + 1;
+                fails += copy_case("the other slot listed first", list2, dst, RR_EFS_CHECK_COPY, -EBADMSG, 2);
                 /* the expected pair plus an extra K line for a changed plain file */
                 if (fx_poke(p_plain, 1, 'X'))
                         return fails + 1;

@@ -644,15 +644,24 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
                         { "FactoryApp/gyro_cal_data", "gyro_cal_data" },
                         { "FactoryApp/baro_delta", "baro_delta" },
                 };
-                for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
-                        char rel[256], slot[32];
-                        if (l[0] != 'K' || rr_efs_nlive >= RR_EFS_KCAL_MAX ||
-                            sscanf(l, "K %255s %31s", rel, slot) != 2)
-                                continue;
-                        for (size_t j = 0; j < sizeof(live) / sizeof(live[0]); j++)
-                                if (!strcmp(rel, live[j][0]) && !strcmp(slot, live[j][1]) &&
-                                    !rr_efs_is_live(rel))
-                                        memcpy(rr_efs_live[rr_efs_nlive++], rel, sizeof(rel));
+                /*
+                 * R8 (Sol R3 S23): a file is exempt only if it is fed to its
+                 * own slot and every K line naming it targets that slot.
+                 */
+                for (size_t j = 0; j < sizeof(live) / sizeof(live[0]); j++) {
+                        int canonical = 0, other = 0;
+                        for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+                                char rel[256], slot[32];
+                                if (l[0] != 'K' || sscanf(l, "K %255s %31s", rel, slot) != 2 ||
+                                    strcmp(rel, live[j][0]))
+                                        continue;
+                                if (!strcmp(slot, live[j][1]))
+                                        canonical = 1;
+                                else
+                                        other = 1;
+                        }
+                        if (canonical && !other && rr_efs_nlive < RR_EFS_KCAL_MAX)
+                                snprintf(rr_efs_live[rr_efs_nlive++], sizeof(rr_efs_live[0]), "%s", live[j][0]);
                 }
         }
 #endif

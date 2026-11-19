@@ -61,15 +61,19 @@ fi
 mkdir "$RAN" 2>/dev/null || { log "FAIL cannot record the first run"; exit 1; }
 
 if [ "$STAGE" = nv ]; then
-  # M1 NV watch, every 30 s until the 600 s deadline. Detection only: it
-  # starts at boot_completed and cannot prevent a first transmission; the
-  # NV reference match in PID1 (romram-nvref.h) is the barrier.
-  log "nv watch started (secondary check)"
+  # M1 NV watch, every 30 s. Detection only: it starts at boot_completed and
+  # cannot prevent a first transmission; the NV reference match in PID1
+  # (romram-nvref.h) is the barrier. R8 (Sol R3 S22): it polls until the
+  # namespace teardown kills it (575 s after PID1 start), so no late
+  # fallback line escapes, and every poll logs a numbered line: a PASS needs
+  # the start line and a poll within 60 s of the teardown line.
+  log "nv watch started (secondary check, every 30 s until the teardown)"
   i=0
-  while [ $i -lt 18 ]; do
+  while :; do
     n=$(nv_hits)
+    i=$((i + 1))
     case "$n" in
-      0) ;;
+      0) log "nv poll $i: NV fallback lines 0" ;;
       blind*)
         log "FAIL NV watch is blind ($n): M1 stops now"
         exit 1 ;;
@@ -78,10 +82,7 @@ if [ "$STAGE" = nv ]; then
         exit 1 ;;
     esac
     sleep 30
-    i=$((i + 1))
   done
-  log "ok no NV fallback line in 540 s"
-  exit 0
 fi
 
 # the last /proc/self/mounts line for a mount point: "dev type opts"

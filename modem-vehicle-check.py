@@ -265,7 +265,7 @@ check(mpart.count("rr_efs_kcal(") == 1, "V13 more than one calibration import in
 check("error = check == RR_EFS_CHECK_COPY && rr_efs_is_live(rel) ? rr_efs_size_is(fd, size)" in src,
       "V13 the live-calibration rule is not limited to the copy check")
 check(re.search(r"rr_efs_nlive = 0;\n\s*if \(check == RR_EFS_CHECK_COPY\) \{", src) is not None and
-      re.search(r"if \(l\[0\] != 'K' \|\| rr_efs_nlive >= RR_EFS_KCAL_MAX \|\|", src) is not None,
+      re.search(r"if \(l\[0\] != 'K' \|\| sscanf\(l, \"K %255s %31s\", rel, slot\) != 2 \|\|", src) is not None,
       "V13 live files not taken from the K lines of the copy check only")
 # R7 (Sol R2 S13): exactly the two path/slot pairs, both compared
 live_tab = re.search(r"static const char \*const live\[\]\[2\] = \{\n(.*?)\n\s*\};", src, re.S)
@@ -273,8 +273,19 @@ check(live_tab is not None and
       re.findall(r'\{ "([^"]+)", "([^"]+)" \}', live_tab.group(1)) ==
       [("FactoryApp/gyro_cal_data", "gyro_cal_data"), ("FactoryApp/baro_delta", "baro_delta")],
       "V13 the live-calibration pairs are not exactly gyro_cal_data and baro_delta")
-check("if (!strcmp(rel, live[j][0]) && !strcmp(slot, live[j][1]) &&" in src,
-      "V13 the live rule does not compare both the path and the slot")
+check(re.search(r"strcmp\(rel, live\[j\]\[0\]\)\)\n\s*continue;\n\s*if \(!strcmp\(slot, live\[j\]\[1\]\)\)\n"
+                r"\s*canonical = 1;\n\s*else\n\s*other = 1;", src) is not None and
+      "if (canonical && !other && rr_efs_nlive < RR_EFS_KCAL_MAX)" in src,
+      "V13 the live rule does not require every K use of the file to target its own slot (R8 S23)")
+
+# V15 (R8, Sol R3 S22): the M1 NV watch polls until the namespace teardown
+# kills it, and logs its start and every poll (positive evidence)
+nvb = re.search(r'if \[ "\$STAGE" = nv \]; then\n(.*?)\nfi\n', tpl, re.S)
+nvt = nvb.group(1) if nvb else ""
+check("\n  while :; do\n" in nvt and "sleep 30\n  done" in nvt and "exit 0" not in nvt,
+      "V15 the nv watch ends before the teardown")
+check('log "nv watch started' in nvt and re.search(r'0\) log "nv poll \$i: NV fallback lines 0" ;;', nvt)
+      is not None and "i=$((i + 1))" in nvt, "V15 the nv watch does not log its start and every poll")
 
 # V14 (R7, M0 HW r6): the boot-time checks and the M0 probe run once per boot;
 # a second start after a framework restart only says so and exits.
