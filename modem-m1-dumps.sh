@@ -38,6 +38,9 @@
 # valid dump.
 # CROWNLTE_M1D_ADB, _PS, _HELPER, _WAIT, _MAXRUN, _SLEEPMAX and _SLEEPMIN
 # exist for the host test (modem-m1-dumps-test.sh); leave them unset.
+# Few processes per iteration (Git Bash pays about 0.1 s per process start):
+# timestamps, header checks and arithmetic are bash builtins, and each
+# command's output is parsed by one awk.
 set -u
 export MSYS_NO_PATHCONV=1
 unset ANDROID_SERIAL
@@ -49,11 +52,12 @@ MAXRUN=${CROWNLTE_M1D_MAXRUN:-900}
 SLEEPMAX=${CROWNLTE_M1D_SLEEPMAX:-50}
 SLEEPMIN=${CROWNLTE_M1D_SLEEPMIN:-15}
 USB49=PHONE_SERIAL
-log() { echo "[$(date +%H:%M:%S)] modem-m1-dumps: $*"; }
+log() { printf '[%(%H:%M:%S)T] modem-m1-dumps: %s\n' -1 "$*"; }
 
 RUN=${1:-}
 [ -n "$RUN" ] && [ -d "$RUN" ] || { log "refused: usage: modem-m1-dumps.sh <run dir of modem-m1-run.sh>"; exit 1; }
-case "$(basename "$RUN")" in run-*) ;; *) log "refused: $RUN is not a modem-m1-run.sh run-<time> directory"; exit 1 ;; esac
+b=${RUN%/}; b=${b##*/}
+case "$b" in run-*) ;; *) log "refused: $RUN is not a modem-m1-run.sh run-<time> directory"; exit 1 ;; esac
 O=
 for s in "" -2 -3 -4 -5 -6 -7 -8 -9; do	# a series started again for the same run: m1-adb-2 ...
 	[ -e "$RUN/m1-adb$s" ] && continue
@@ -62,7 +66,8 @@ for s in "" -2 -3 -4 -5 -6 -7 -8 -9; do	# a series started again for the same ru
 done
 [ -n "$O" ] || { log "refused: cannot create a new m1-adb directory in $RUN"; exit 1; }
 L=$O/dumps.log
-note() { log "$*"; echo "[$(date +%H:%M:%S)] $*" >> "$L"; }
+stamp() { printf '[%(%H:%M:%S)T] %s\n' -1 "$*" >> "$L"; }
+note() { log "$*"; stamp "$*"; }
 [ -x "$A" ] || [ -f "$A" ] || { note "refused: adb $A missing"; exit 1; }
 [ -f "$HELPER" ] || { note "refused: NCM helper $HELPER missing"; exit 1; }
 
@@ -72,7 +77,11 @@ command -v cygpath >/dev/null 2>&1 && HW=$(cygpath -w "$HELPER")
 note "waiting up to ${WAIT}s for the trial's adb over NCM (romram-adb.ps1 -Root)"
 "$PS" -NoProfile -ExecutionPolicy Bypass -File "$HW" -TimeoutSec "$WAIT" -Root > "$O/connect.log" 2>&1
 hrc=$?
-E=$(tr -d '\r' < "$O/connect.log" | sed -n 's/.*PASS adb device \(.*\)$/\1/p' | tail -1)
+E=
+while IFS= read -r l || [ -n "$l" ]; do
+	l=${l%$'\r'}
+	[[ $l == *"PASS adb device "* ]] && E=${l##*PASS adb device }
+done < "$O/connect.log"
 note "helper rc=$hrc endpoint='$E'"
 [ "$hrc" = 0 ] || { note "refused: no trial adb over NCM (helper rc=$hrc; see connect.log)"; exit 1; }
 if [ "$E" = "$USB49" ] || ! [[ $E =~ ^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$ ]]; then
@@ -81,62 +90,75 @@ if [ "$E" = "$USB49" ] || ! [[ $E =~ ^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$
 fi
 a() { timeout 40 "$A" -s "$E" "$@"; }
 HDR='read u r < /proc/uptime; echo "@m1d uname=$(uname -r) uid=$(id -u) up=$u"'
-hdr_ok() { # file: the first line proves the trial kernel and root
-	head -1 "$1" | tr -d '\r' | grep -Eq '^@m1d uname=6\.12\.[^ ]+ uid=0 up=[0-9.]+$'
-}
+HDR_RE='^@m1d uname=6\.12\.[^ ]+ uid=0 up=[0-9.]+$'	# the trial kernel, root
+ROOTLESS_RE='^@m1d uname=6\.12\.[^ ]+ uid=[1-9]'	# the trial kernel, not root yet
+line1() { L1=; IFS= read -r L1 < "$1" 2>/dev/null; L1=${L1%$'\r'}; }	# L1 = the file's first line
+hdr_ok() { line1 "$1"; [[ $L1 =~ $HDR_RE ]]; }	# the first line proves the trial kernel and root
 
 # ---- 2. trial kernel and root ----------------------------------------------
 check_id() {
 	a shell "$HDR" > "$O/id.txt" 2> "$O/id.err"
 	local rc=$?
-	echo "[$(date +%H:%M:%S)] cmd id rc=$rc: $(head -1 "$O/id.txt" | tr -d '\r')" >> "$L"
+	line1 "$O/id.txt"
+	stamp "cmd id rc=$rc: $L1"
 	hdr_ok "$O/id.txt"
 }
 if ! check_id; then
-	if head -1 "$O/id.txt" | tr -d '\r' | grep -Eq '^@m1d uname=6\.12\.[^ ]+ uid=[1-9]'; then
+	if [[ $L1 =~ $ROOTLESS_RE ]]; then
 		note "not root yet: adb root on $E"
 		a root >> "$L" 2>&1
 		sleep 4
 		timeout 20 "$A" connect "$E" >> "$L" 2>&1
 		sleep 2
 	fi
-	check_id || { note "refused: $E is not the 6.12 trial kernel with a root shell ($(head -1 "$O/id.txt" | tr -d '\r'))"; timeout 20 "$A" disconnect "$E" >/dev/null 2>&1; exit 1; }
+	check_id || { note "refused: $E is not the 6.12 trial kernel with a root shell ($L1)"; timeout 20 "$A" disconnect "$E" >/dev/null 2>&1; exit 1; }
 fi
-note "endpoint $E: $(head -1 "$O/id.txt" | tr -d '\r' | sed 's/^@m1d //')"
+ID=${L1#@m1d }
+note "endpoint $E: $ID"
 
 # ---- 3. dumps and samples ----------------------------------------------------
 SAMPLE="$HDR"'; echo "modem_state=$(cat /sys/devices/platform/10000.mif_pdata/modem_state 2>&1)"; grep -E "mcu_ipc|cp_fail|cp_wdt" /proc/interrupts; echo "@m1d end"'
 DUMP="$HDR"'; timeout 3 cat /dev/kmsg; echo "@m1d cat_rc=$?"'
-START=$(date +%s)
+# sample: "<end marker 0|1> <uptime> <modem_state...>"
+SAWK='{ sub(/\r$/, "") }
+NR == 1 && match($0, / up=[0-9.]+$/) { u = substr($0, RSTART + 4) }
+/^modem_state=/ && !m { m = 1; ms = substr($0, 13) }
+$0 == "@m1d end" { e = 1 }
+END { print e + 0, (u == "" ? "-" : u), (m ? ms : "-") }'
+# dump: "<cat_rc> <records> <first seq> <last seq> <first us> <last us> <cache_dropped> <kmsg_lost>"
+KAWK='{ sub(/\r$/, "") }
+/^[0-9]+,[0-9]+,[0-9]+,/ { split($0, r, ","); if (!n) { f = r[2]; fu = r[3] } l = r[2]; lu = r[3]; n++ }
+/crownlte-diag: alive .*cache_dropped=[0-9]+ kmsg_lost=[0-9]+/ {
+	d = $0; sub(/.*cache_dropped=/, "", d); sub(/[^0-9].*/, "", d)
+	k = $0; sub(/.*kmsg_lost=/, "", k); sub(/[^0-9].*/, "", k) }
+/^@m1d cat_rc=[0-9]+$/ { c = substr($0, 13) }
+END { print (c == "" ? "none" : c), n + 0, (n ? f : "-"), (n ? l : "-"), (n ? fu : "-"), (n ? lu : "-"), (d == "" ? "-" : d), (k == "" ? "-" : k) }'
+START=$SECONDS
 i=0; good=0; bad=0; reason=; prev_last=; prev_drop=; five=; five_desc=
 gaps=0; drops=0
 while :; do
-	if [ $(( $(date +%s) - START )) -ge "$MAXRUN" ]; then reason="time limit ${MAXRUN}s"; break; fi
-	i=$((i + 1)); n=$(printf %02d "$i")
+	if [ $((SECONDS - START)) -ge "$MAXRUN" ]; then reason="time limit ${MAXRUN}s"; break; fi
+	i=$((i + 1)); printf -v n %02d "$i"
 	S=$O/sample-$n.txt; K=$O/kmsg-$n.txt
 	a shell "$SAMPLE" > "$S" 2> "$S.err"; src=$?
 	a shell "$DUMP" > "$K" 2> "$K.err"; krc=$?
 	sok=0; kok=0
-	hdr_ok "$S" && tr -d '\r' < "$S" | grep -q '^@m1d end$' && sok=1
-	crc=$(tr -d '\r' < "$K" | sed -n 's/^@m1d cat_rc=\([0-9]*\)$/\1/p' | tail -1)
-	nrec=$(tr -d '\r' < "$K" | grep -Ec '^[0-9]+,[0-9]+,[0-9]+,')
+	read -r send up ms <<< "$(awk "$SAWK" "$S")"
+	read -r crc nrec first last fup lup drop lost <<< "$(awk "$KAWK" "$K")"
+	[ "$drop" = - ] && drop=
+	[ "$lost" = - ] && lost=
+	hdr_ok "$S" && [ "$send" = 1 ] && sok=1
 	hdr_ok "$K" && { [ "$crc" = 124 ] || [ "$crc" = 0 ]; } && [ "$nrec" -gt 0 ] && kok=1
-	up=$(head -1 "$S" | tr -d '\r' | sed -n 's/.* up=\([0-9.]*\)$/\1/p')
-	ms=$(tr -d '\r' < "$S" | sed -n 's/^modem_state=//p' | head -1)
-	echo "[$(date +%H:%M:%S)] cmd sample-$n rc=$src valid=$sok up=$up modem_state=$ms" >> "$L"
-	if [ "$sok" = 1 ] && [ -z "$five" ] && awk -v u="$up" 'BEGIN { exit !(u >= 300) }'; then
+	stamp "cmd sample-$n rc=$src valid=$sok up=$up modem_state=$ms"
+	if [ "$sok" = 1 ] && [ -z "$five" ] && [[ ${up%%.*} =~ ^[0-9]+$ ]] && [ "${up%%.*}" -ge 300 ]; then
 		five=$n
 		five_desc="sample-$n, uptime ${up} s, modem_state=$ms"
 		note "five-minute sample: sample-$n at uptime ${up}s: modem_state=$ms"
 	fi
 	if [ "$kok" = 1 ]; then
 		good=$((good + 1)); bad=0
-		read -r first last fup lup <<< "$(tr -d '\r' < "$K" | awk -F, '/^[0-9]+,[0-9]+,[0-9]+,/ { if (f == "") { f = $2; fu = $3 } l = $2; lu = $3 } END { print f, l, fu, lu }')"
-		hb=$(tr -d '\r' < "$K" | grep -o 'crownlte-diag: alive .*cache_dropped=[0-9]* kmsg_lost=[0-9]*' | tail -1)
-		drop=$(echo "$hb" | sed -n 's/.*cache_dropped=\([0-9]*\).*/\1/p')
-		lost=$(echo "$hb" | sed -n 's/.*kmsg_lost=\([0-9]*\).*/\1/p')
-		span=$(awk -v a="$fup" -v b="$lup" 'BEGIN { printf "%.1f", (b - a) / 1e6 }')
-		echo "[$(date +%H:%M:%S)] cmd kmsg-$n rc=$krc cat_rc=$crc records=$nrec seq=$first-$last span=${span}s cache_dropped=${drop:-?} kmsg_lost=${lost:-?}" >> "$L"
+		ds=$(( (lup - fup) / 100000 )); span=$((ds / 10)).$((ds % 10))
+		stamp "cmd kmsg-$n rc=$krc cat_rc=$crc records=$nrec seq=$first-$last span=${span}s cache_dropped=${drop:-?} kmsg_lost=${lost:-?}"
 		log "dump $n: $nrec records, seq $first-$last (${span}s), cache_dropped=${drop:-?} kmsg_lost=${lost:-?}"
 		if [ -n "$prev_last" ] && [ "$first" -gt $((prev_last + 1)) ]; then
 			gaps=$((gaps + 1))
@@ -144,38 +166,44 @@ while :; do
 		fi
 		if [ -n "$drop" ] && [ -n "$prev_drop" ] && [ "$drop" -gt "$prev_drop" ]; then
 			drops=$((drops + 1))
-			note "WARN cache_dropped $prev_drop -> $drop: the serial capture lost bytes since dump $(printf %02d $((i - 1))) (kernel records: covered where these dumps join; logcat L; frames: not covered)"
+			printf -v pn %02d $((i - 1))
+			note "WARN cache_dropped $prev_drop -> $drop: the serial capture lost bytes since dump $pn (kernel records: covered where these dumps join; logcat L; frames: not covered)"
 		elif [ -n "$drop" ] && [ -z "$prev_drop" ] && [ "$drop" -gt 0 ]; then
 			drops=$((drops + 1))
 			note "WARN cache_dropped already $drop at the first dump: the serial capture lost bytes before it"
 		fi
 		[ -n "$drop" ] && prev_drop=$drop
 		prev_last=$last
-		wait_s=$(awk -v s="$span" -v lo="$SLEEPMIN" -v hi="$SLEEPMAX" 'BEGIN { w = int(s / 2) - 3; if (w > hi) w = hi; if (w < lo) w = lo; print w }')
+		wait_s=$(( (lup - fup) / 2000000 - 3 ))	# half the span the dump held, less the dump time
+		[ "$wait_s" -gt "$SLEEPMAX" ] && wait_s=$SLEEPMAX
+		[ "$wait_s" -lt "$SLEEPMIN" ] && wait_s=$SLEEPMIN
 	else
 		bad=$((bad + 1))
-		echo "[$(date +%H:%M:%S)] cmd kmsg-$n rc=$krc cat_rc=${crc:-none} records=$nrec INVALID" >> "$L"
-		st=$(timeout 20 "$A" -s "$E" get-state 2>/dev/null | tr -d '\r')
+		stamp "cmd kmsg-$n rc=$krc cat_rc=$crc records=$nrec INVALID"
+		st=$(timeout 20 "$A" -s "$E" get-state 2>/dev/null); st=${st%$'\r'}
 		if [ "$st" != device ]; then reason="trial disconnected (get-state '${st:-none}')"; break; fi
-		if head -1 "$K" | tr -d '\r' | grep -q '^@m1d uname=' && ! hdr_ok "$K"; then
-			reason="the endpoint no longer runs the trial kernel as root ($(head -1 "$K" | tr -d '\r'))"; break
+		line1 "$K"
+		if [[ $L1 == "@m1d uname="* ]] && ! hdr_ok "$K"; then
+			reason="the endpoint no longer runs the trial kernel as root ($L1)"; break
 		fi
 		[ "$bad" -ge 3 ] && { reason="3 failed iterations in a row"; break; }
-		note "WARN dump $n invalid (rc=$krc cat_rc=${crc:-none} records=$nrec); retrying"
+		note "WARN dump $n invalid (rc=$krc cat_rc=$crc records=$nrec); retrying"
 		wait_s=$SLEEPMIN
 	fi
-	sleep "$wait_s"
+	[ "$wait_s" -gt 0 ] && sleep "$wait_s"
 done
 timeout 20 "$A" disconnect "$E" >/dev/null 2>&1
 
 # ---- 4. summary -----------------------------------------------------------------
 {
 	echo "endpoint: $E"
-	echo "kernel/root: $(head -1 "$O/id.txt" | tr -d '\r' | sed 's/^@m1d //')"
+	echo "kernel/root: $ID"
 	echo "iterations: $i; valid dumps: $good; stop: $reason"
 	echo "five-minute sample: ${five_desc:-none (no valid sample at uptime >= 300 s)}"
 	echo "dump coverage gaps (WARN): $gaps; cache_dropped increases (WARN): $drops"
-	grep 'cmd kmsg-' "$L" | sed 's/^\[[0-9:]*\] cmd //'
+	while IFS= read -r l; do
+		[[ $l == *"] cmd kmsg-"* ]] && echo "${l#*] cmd }"
+	done < "$L"
 } > "$O/summary.txt"
 note "stopped: $reason; $good valid dumps, $gaps coverage gaps, $drops cache_dropped increases (summary: $O/summary.txt)"
 [ "$good" -gt 0 ] && exit 0

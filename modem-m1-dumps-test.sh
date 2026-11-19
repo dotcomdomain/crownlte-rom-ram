@@ -14,16 +14,19 @@ checks=0; fails=0
 check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); echo "FAIL [$T] $2"; fi; }
 
 # fake helper: prints what $PHONE/helper says, exits with $PHONE/helper_rc
+# The fakes use bash builtins only (no cat, sed, seq or cp): under Git Bash
+# every process start costs about 0.1 s, and a fake must stay instant.
 cat > "$W/ps" <<'EOF'
 #!/bin/bash
 echo "ps $*" >> "$PHONE/calls.log"
-cat "$PHONE/helper" 2>/dev/null
-exit "$(cat "$PHONE/helper_rc" 2>/dev/null || echo 1)"
+[ -e "$PHONE/helper" ] && while IFS= read -r l; do echo "$l"; done < "$PHONE/helper"
+rc=1; [ -e "$PHONE/helper_rc" ] && read -r rc < "$PHONE/helper_rc"
+exit "$rc"
 EOF
 # fake adb. State: online, kernel, uid, root_works, dumps_left (dumps before
 # the trial goes away), kernel_after (kernel once dumps_left reaches 0, instead
 # of going offline), empty (dumps without records), gapstep, drops (one
-# cache_dropped per dump).
+# cache_dropped per dump), catrc.
 cat > "$W/adb" <<'EOF'
 #!/bin/bash
 P=$PHONE
@@ -35,30 +38,32 @@ get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo offline; exit 1 
 root) [ -e "$P/root_works" ] && echo 0 > "$P/uid"; echo "restarting adbd as root"; exit 0 ;;
 shell)
 	[ -e "$P/online" ] || { echo "error: device offline" >&2; exit 1; }
-	k=$(cat "$P/k" 2>/dev/null || echo 0)
+	read -r k < "$P/k" 2>/dev/null || k=0
 	up=$((200 + 60 * (k + 1)))
-	echo "@m1d uname=$(cat "$P/kernel") uid=$(cat "$P/uid") up=$up.12"
+	read -r kern < "$P/kernel"; read -r uid < "$P/uid"
+	echo "@m1d uname=$kern uid=$uid up=$up.12"
 	case "$2" in
 	*"cat /dev/kmsg"*)
 		k=$((k + 1)); echo $k > "$P/k"
 		if [ ! -e "$P/empty" ]; then
-			step=$(cat "$P/gapstep" 2>/dev/null || echo 90)
-			d=$(sed -n "${k}p" "$P/drops" 2>/dev/null); d=${d:-0}
+			read -r step < "$P/gapstep" 2>/dev/null || step=90
+			d=0; [ -e "$P/drops" ] && { mapfile -t dl < "$P/drops"; d=${dl[k - 1]:-0}; }
 			base=$(( (k - 1) * step ))
-			for j in $(seq 0 99); do
+			for ((j = 0; j < 100; j++)); do
 				echo "6,$((base + j)),$(( (up - 60) * 1000000 + j * 600000 )),-;line $j"
 			done
 			echo "14,$((base + 100)),$(( up * 1000000 )),-;crownlte-diag: alive elapsed_ms=1 deadline_s=600 cache=1 sent=1 cache_dropped=$d kmsg_lost=0 kernel=x"
-			echo "@m1d cat_rc=$(cat "$P/catrc" 2>/dev/null || echo 124)"
+			c=124; [ -e "$P/catrc" ] && read -r c < "$P/catrc"
+			echo "@m1d cat_rc=$c"
 		else	# a ring read that returns nothing before the timeout
 			echo "@m1d cat_rc=124"
 		fi
-		left=$(cat "$P/dumps_left")
+		read -r left < "$P/dumps_left"
 		left=$((left - 1)); echo $left > "$P/dumps_left"
 		if [ "$left" -le 0 ]; then
-			if [ -e "$P/kernel_after" ]; then cp "$P/kernel_after" "$P/kernel"; else rm -f "$P/online"; fi
+			if [ -e "$P/kernel_after" ]; then read -r ka < "$P/kernel_after"; echo "$ka" > "$P/kernel"; else rm -f "$P/online"; fi
 		fi ;;
-	*modem_state*) echo "modem_state=ONLINE"; echo " 77: 12 0 mcu_ipc"; echo "@m1d end" ;;
+	*modem_state*) echo "modem_state=ONLINE"; echo " 77: 12 0 mcu_ipc"; [ -e "$P/noend" ] || echo "@m1d end" ;;
 	*) ;;
 	esac ;;
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
@@ -66,6 +71,7 @@ esac
 EOF
 chmod +x "$W/ps" "$W/adb"
 touch "$W/helper.ps1"
+: > "$W/times"
 
 # setup <name>: a fresh phone and run dir
 setup() {
@@ -78,11 +84,16 @@ setup() {
 	echo 6.12.93-crownlte-diag+ > "$PHONE/kernel"; echo 0 > "$PHONE/uid"; echo 3 > "$PHONE/dumps_left"
 	touch "$PHONE/online"
 }
+# go <args>: run the script; TMAX (time limit, default 60 s: every case but
+# "timelimit" ends on its own within a few iterations) and TSLEEP (wait between
+# dumps, default 0) per case. Each case's duration goes to $W/times.
 go() {
+	local t0=$SECONDS
 	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
-	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=60 CROWNLTE_M1D_SLEEPMAX=0 CROWNLTE_M1D_SLEEPMIN=0 \
+	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=${TMAX:-60} CROWNLTE_M1D_SLEEPMAX=${TSLEEP:-0} CROWNLTE_M1D_SLEEPMIN=${TSLEEP:-0} \
 		bash "$S" "$@" > "$PHONE/out" 2>&1
 	echo $? > "$PHONE/rc"
+	echo "$T $((SECONDS - t0))" >> "$W/times"
 }
 rc() { cat "$PHONE/rc"; }
 nshell() { grep -c ' shell ' "$PHONE/calls.log"; }
@@ -175,6 +186,16 @@ setup catfail; echo 1 > "$PHONE/catrc"; echo 99 > "$PHONE/dumps_left"
 go "$RUN"
 check '[ "$(rc)" = 2 ] && [ "$(nk)" = 0 ]' "cat failing with records: no valid dump, rc 2"
 
+setup sampletrunc; touch "$PHONE/noend"
+go "$RUN"
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && grep -q "five-minute sample: none" "$RUN/m1-adb/summary.txt"' "cut-off samples (no end line) are not valid samples"
+check '[ "$(grep -c "cmd sample-.* valid=0" "$RUN/m1-adb/dumps.log")" -ge 3 ]' "cut-off samples logged as invalid"
+
+setup timelimit; echo 999 > "$PHONE/dumps_left"
+TMAX=3 TSLEEP=1 go "$RUN/"
+check '[ "$(rc)" = 0 ] && grep -q "stop: time limit 3s" "$RUN/m1-adb/summary.txt"' "a trial that never disconnects: stops at the time limit (run dir with a trailing slash)"
+check '[ "$(nk)" -ge 1 ] && [ "$(nk)" -le 4 ]' "time limit: 1-4 dumps in 3 s with 1 s waits (got $(nk))"
+
 setup baddir
 go "$PHONE/pack"
 check '[ "$(rc)" = 1 ] && [ "$(nshell)" = 0 ] && [ ! -e "$PHONE/pack/m1-adb" ]' "pack dir (not run-*) refused"
@@ -188,4 +209,5 @@ ANDROID_SERIAL= CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPE
 echo $? > "$PHONE/rc"
 check '[ "$(rc)" = 1 ] && grep -q "NCM helper .* missing" "$PHONE/out"' "missing helper refused"
 
+echo "modem-m1-dumps-test: case durations (s): $(sort -k2,2nr "$W/times" | head -5 | tr '\n' ' ')(slowest first), total $SECONDS s"
 if [ "$fails" = 0 ]; then echo "modem-m1-dumps-test: PASS $checks checks"; else echo "modem-m1-dumps-test: FAIL $fails of $checks"; exit 1; fi
