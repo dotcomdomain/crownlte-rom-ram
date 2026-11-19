@@ -41,13 +41,31 @@ cat > "$W/adb" <<'EOF'
 #!/bin/bash
 P=$PHONE
 echo "$*" >> "$P/calls.log"
+tid=5; [ -e "$P/tid" ] && read -r tid < "$P/tid"
+ep='[fe80::1%12]:5555'; [ -e "$P/ep" ] && read -r ep < "$P/ep"	# the endpoint adb lists
 if [ "$1" = -s ]; then ser=$2; shift 2; else ser=; fi
+if [ "$1" = -t ]; then	# adb -t <transport id>: the trial's current transport, or another device
+	case "$2" in
+	"$tid") ;;
+	1|2) echo "OTHER DEVICE (transport $2): $*" >> "$P/calls.log"; echo "other device"; exit 0 ;;
+	*) echo "error: no device with transport id '$2'" >&2; exit 1 ;;
+	esac
+	shift 2
+fi
 case "$1" in
 connect|disconnect) echo "$1 $2"; exit 0 ;;
+devices)
+	echo "List of devices attached"
+	# other devices adb may list: the 4.9 phone's USB serial and an emulator (never to be used)
+	printf '%s device usb:1-1 product:crownltexx model:SM_N960F device:crownlte transport_id:1\n' PHONE_SERIAL
+	printf '%s device product:sdk model:sdk device:generic transport_id:2\n' emulator-5554
+	[ -e "$P/online" ] && [ ! -e "$P/no_tid" ] && printf '%s device product:crownlte model:SM_N960F device:crownlte transport_id:%s\n' "$ep" "$tid"
+	exit 0 ;;
 get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo offline; exit 1 ;;
 root)
 	[ -e "$P/root_works" ] && echo 0 > "$P/uid"
 	[ -e "$P/root_boot" ] && { read -r x < "$P/root_boot"; echo "$x" > "$P/boot"; }
+	echo $((tid + 1)) > "$P/tid"	# adbd restarts: a new transport
 	echo "restarting adbd as root"; exit 0 ;;
 shell)
 	[ -e "$P/online" ] || { echo "error: device offline" >&2; exit 1; }
@@ -148,7 +166,8 @@ nkf() { ls "$RUN/m1-adb"/kmsg-*.txt 2>/dev/null | wc -l; }
 nroot() { grep -c -- " root$" "$PHONE/calls.log"; }
 summ() { grep -q -- "$1" "$RUN/m1-adb/summary.txt"; }
 # every adb call except connect/disconnect is pinned to the endpoint
-pinned() { ! grep -v '^ps \|^connect \|^disconnect \|^READ ' "$PHONE/calls.log" | grep -vqF -- "-s $EP "; }
+# (R13 S62: identity and adb root go over -t <transport id>)
+pinned() { ! grep -v '^ps \|^connect \|^disconnect \|^READ \|^devices -l$' "$PHONE/calls.log" | grep -vF -- "-s $EP " | grep -vq -- '^-t [0-9][0-9]* '; }
 none49() { ! grep -q PHONE_SERIAL "$PHONE/calls.log"; }
 # the first identity command came before the first adb root
 id_before_root() { local f r; f=$(grep -n ' shell ' "$PHONE/calls.log" | head -1 | cut -d: -f1); r=$(grep -n -- ' root$' "$PHONE/calls.log" | head -1 | cut -d: -f1); [ -n "$f" ] && [ -n "$r" ] && [ "$f" -lt "$r" ]; }
@@ -170,7 +189,7 @@ setup otherep; echo '[ 3.0s] PASS adb device emulator-5554' > "$PHONE/helper"
 go "$RUN"
 check '[ "$(rc)" = 1 ] && [ "$(nshell)" = 0 ]' "non-NCM endpoint refused"
 
-setup v4ep; printf '[ 3.0s] PASS adb device 169.254.42.1:5555\r\n' > "$PHONE/helper"
+setup v4ep; printf '[ 3.0s] PASS adb device 169.254.42.1:5555\r\n' > "$PHONE/helper"; echo 169.254.42.1:5555 > "$PHONE/ep"
 go "$RUN"
 check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ]' "IPv4 NCM endpoint (CRLF output) accepted"
 
@@ -187,11 +206,23 @@ setup noroot; echo 2000 > "$PHONE/uid"
 go "$RUN"
 check '[ "$(rc)" = 1 ] && [ "$(nread)" = 0 ]' "no root: refused, no read"
 check 'id_before_root' "no root: identity checked before adb root"
-check 'grep -qF -- "-s $EP root" "$PHONE/calls.log"' "no root: adb root tried on the endpoint"
+check 'grep -q -- "^-t 5 root$" "$PHONE/calls.log"' "no root: adb root tried on the identified transport (-t 5)"
 
 setup rootok; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"
 go "$RUN"
 check '[ "$(rc)" = 0 ] && [ "$(nk)" = 3 ] && id_before_root' "identity, adb root, then dumps"
+# (R13 S62) identity and adb root over the same transport id; reacquired after the restart
+check 'grep -q -- "^-t 5 shell" "$PHONE/calls.log" && grep -q -- "^-t 5 root$" "$PHONE/calls.log" && grep -q -- "^-t 6 shell" "$PHONE/calls.log"' "identity/root not on -t 5, or the post-root check not on the new -t 6"
+check 'grep -qF "transport [fe80::1%12]:5555 after adb root: transport_id 6" "$RUN/m1-adb/dumps.log" && grep -q "^connect " "$PHONE/calls.log" && pinned' "transport not reacquired / reconnect missing / unpinned call"
+
+setup notid; touch "$PHONE/no_tid"
+go "$RUN"
+check '[ "$(rc)" = 1 ] && grep -q "refused: adb lists no transport id" "$PHONE/out" && [ "$(nread)" = 0 ] && [ "$(nroot)" = 0 ]' "no transport id: refused before anything"
+
+# (R13 S61) the helper connected, then failed: its endpoint is disconnected and that is logged
+setup helperfail; printf '[  2.0s] PASS tcp %s answers\n[ 22.0s] FAIL adb state unauthorized\n' "$EP" > "$PHONE/helper"; echo 2 > "$PHONE/helper_rc"
+go "$RUN"
+check '[ "$(rc)" = 1 ] && grep -qF -- "disconnect $EP" "$PHONE/calls.log" && grep -qF "disconnect $EP: rc=0" "$RUN/m1-adb/dumps.log" && [ "$(nshell)" = 0 ]' "helper failure: endpoint not disconnected or not logged"
 
 setup rootreboot; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works"; echo $BOOT2 > "$PHONE/root_boot"
 go "$RUN"
@@ -260,6 +291,14 @@ check 'grep -q "seq 101-199 is in no dump" "$RUN/m1-adb/dumps.log"' "coverage ga
 setup storm; echo 90000 > "$PHONE/irqstep"
 go "$RUN"
 check 'summ "highest mcu_ipc rate: 1500/s" && summ "1000/s or more (WARN): 2"' "mailbox interrupt storm warned"
+# (R13 S60) the threshold in integers: exactly 1000/s warns, 999.98/s does not
+setup rate1000; echo 60000 > "$PHONE/irqstep"
+go "$RUN"
+check 'summ "highest mcu_ipc rate: 1000/s" && summ "1000/s or more (WARN): 2"' "exactly 1000/s not warned"
+setup rate999; echo 59999 > "$PHONE/irqstep"
+go "$RUN"
+check 'summ "highest mcu_ipc rate: 999/s" && summ "1000/s or more (WARN): 0"' "999.98/s warned"
+check 'grep -qF "disconnect $EP: rc=0" "$RUN/m1-adb/dumps.log"' "normal end: disconnect not logged"
 
 setup nomcu; touch "$PHONE/nomcu"
 go "$RUN"
@@ -278,6 +317,9 @@ check 'summ "usable samples: 3; ONLINE intervals with a valid mcu_ipc rate: 0;"'
 go_sig() { # $1 signal, $2 file whose appearance is the moment, $3 grep pattern in it (or -)
 	local t0 i p
 	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
+	# --default-signal: SIGINT may arrive ignored (nohup, a background runner); a shell cannot
+	# trap a signal ignored at its start, so the script under test starts with it reset
+	env --default-signal=INT,TERM \
 	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
 	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=600 CROWNLTE_M1D_SLEEPMAX=60 CROWNLTE_M1D_SLEEPMIN=60 \
 		bash "$S" "$RUN" > "$PHONE/out" 2>&1 &

@@ -96,7 +96,7 @@ note() { log "$*"; stamp "$*"; }
 [ -f "$HELPER" ] || { note "refused: NCM helper $HELPER missing"; exit 1; }
 
 # state for the summary, also written on INT/TERM (R12 S50)
-E=; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
+E=; TID=; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
 gaps=0; drops=0; usable=0; pairs=0; badpairs=0; maxrate=-; storms=0
 NCM_RE='^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$'
 CHILD=
@@ -116,19 +116,35 @@ write_summary() {
 		done < "$L"
 	} > "$O/summary.txt"
 }
-on_signal() { # $1 name, $2 exit status: stop the running command, disconnect only this
-	trap - INT TERM	# script's own endpoint, write the partial summary
-	[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
-	if [ -z "$E" ] && [ -e "$O/connect.log" ]; then	# interrupted during discovery: the helper may have connected
+# (R13 S61) One cleanup for every exit after discovery started: disconnect only this script's
+# own NCM endpoint (from the helper's "PASS tcp <endpoint> answers" line when discovery did not
+# finish or failed after connecting), never the 4.9 serial, and log whether it worked.
+DROPPED=
+drop_endpoint() {
+	local l out rc
+	[ -n "$DROPPED" ] && return
+	DROPPED=1
+	if [ -z "$E" ] && [ -e "$O/connect.log" ]; then
 		while IFS= read -r l || [ -n "$l" ]; do
 			l=${l%$'\r'}
 			[[ $l == *"PASS tcp "*" answers"* ]] && { l=${l##*PASS tcp }; l=${l%% answers*}; [[ $l =~ $NCM_RE ]] && E=$l; }
 		done < "$O/connect.log"
 	fi
-	[ -n "$E" ] && [[ $E =~ $NCM_RE ]] && timeout 20 "$A" disconnect "$E" >/dev/null 2>&1
+	if [ -n "$E" ] && [[ $E =~ $NCM_RE ]]; then
+		out=$(timeout 20 "$A" disconnect "$E" 2>&1); rc=$?
+		out=${out//$'\r'/}; out=${out//$'\n'/ }
+		stamp "disconnect $E: rc=$rc ($out)"
+	else
+		stamp "disconnect: no NCM endpoint of this script to disconnect"
+	fi
+}
+on_signal() { # $1 name, $2 exit status: stop the running command, disconnect only this
+	trap - INT TERM	# script's own endpoint, write the partial summary
+	[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+	drop_endpoint
 	reason="interrupted ($1)"
 	write_summary
-	note "stopped: $reason; endpoint ${E:-none} disconnected; partial summary: $O/summary.txt"
+	note "stopped: $reason; endpoint ${E:-none} disconnect logged in dumps.log; partial summary: $O/summary.txt"
 	exit "$2"
 }
 trap 'on_signal INT 130' INT
@@ -146,14 +162,25 @@ while IFS= read -r l || [ -n "$l" ]; do
 	[[ $l == *"PASS adb device "* ]] && E=${l##*PASS adb device }
 done < "$O/connect.log"
 note "helper rc=$hrc endpoint='$E'"
-[ "$hrc" = 0 ] || { reason="refused: no trial adb over NCM"; note "refused: no trial adb over NCM (helper rc=$hrc; see connect.log)"; write_summary; exit 1; }
+[ "$hrc" = 0 ] || { reason="refused: no trial adb over NCM"; note "refused: no trial adb over NCM (helper rc=$hrc; see connect.log)"; E=; drop_endpoint; write_summary; exit 1; }
 if [ "$E" = "$USB49" ] || ! [[ $E =~ ^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$ ]]; then
 	note "refused: endpoint '$E' is not the trial's NCM adbd"
-	E=; reason="refused: not the trial's NCM endpoint"; write_summary
+	E=; reason="refused: not the trial's NCM endpoint"; drop_endpoint; write_summary
 	exit 1
 fi
 a() { bg timeout 40 "$A" -s "$E" "$@"; }
-quit() { reason="refused"; write_summary; timeout 20 "$A" disconnect "$E" >/dev/null 2>&1; exit "$1"; }
+at() { bg timeout 40 "$A" -t "$TID" "$@"; }	# the transport that passed the identity check (S62)
+quit() { reason="refused"; write_summary; drop_endpoint; exit "$1"; }
+# (R13 S62) the transport id adb gives this endpoint now (`adb devices -l`), or nothing
+tid_of() {
+	local l
+	TID=
+	while IFS= read -r l; do
+		l=${l%$'\r'}
+		{ [[ $l == "$E "* ]] || [[ $l == "$E"$'\t'* ]]; } && [[ $l =~ [[:space:]]transport_id:([0-9]+) ]] && TID=${BASH_REMATCH[1]}
+	done < <(timeout 20 "$A" devices -l 2>/dev/null)
+	[ -n "$TID" ]
+}
 
 # ---- remote commands: identity first, payload only if it matches ------------
 HEAD='read u r < /proc/uptime; m=$(cat /proc/device-tree/model 2>/dev/null); b=$(cat /proc/sys/kernel/random/boot_id); k=$(uname -r); i=$(id -u); mm=0; [ "$m" = "$want_m" ] && mm=1; echo "@m1d model_ok=$mm boot=$b uname=$k uid=$i up=$u"'
@@ -161,8 +188,9 @@ GUARD='if [ "$mm" = 1 ] && [ "$b" = "$want_b" ] && [ "$i" = 0 ] && case "$k" in 
 pre() { printf "want_m='%s'; want_b='%s'; " "$MODEL" "$1"; }
 ID_RE='^@m1d model_ok=([01]) boot=([0-9a-f-]{36}) uname=([^ ]+) uid=([0-9]+) up=[0-9.]+$'
 line1() { L1=; IFS= read -r L1 < "$1" 2>/dev/null; L1=${L1%$'\r'}; }	# L1 = the file's first line
-ident() { # -> IDM IDB IDK IDU from id.txt; 1 if unparsable
-	a shell "$(pre '')$HEAD" > "$O/id.txt" 2> "$O/id.err"
+tocs() { CS=; [[ $1 =~ ^([0-9]+)\.([0-9]{2})$ ]] && CS=$((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]})); }	# uptime -> centiseconds
+ident() { # -> IDM IDB IDK IDU from id.txt; 1 if unparsable. Over the transport $TID.
+	at shell "$(pre '')$HEAD" > "$O/id.txt" 2> "$O/id.err"
 	local rc=$?
 	line1 "$O/id.txt"
 	stamp "cmd id rc=$rc: $L1"
@@ -171,6 +199,8 @@ ident() { # -> IDM IDB IDK IDU from id.txt; 1 if unparsable
 }
 
 # ---- 2. identity before root, then root ---------------------------------------
+tid_of || { note "refused: adb lists no transport id for $E"; quit 1; }
+stamp "transport $E: transport_id $TID"
 ident || { note "refused: no identity line from $E ($L1)"; quit 1; }
 [ "$IDM" = 1 ] || { note "refused: $E does not run the M1 trial DTB (device tree model differs)"; quit 1; }
 [[ $IDK == 6.12.* ]] || { note "refused: $E runs kernel $IDK, not the 6.12 trial"; quit 1; }
@@ -179,13 +209,15 @@ if [ "$IDU" = 0 ]; then
 	note "identified: M1 trial DTB, kernel $IDK, boot $B; adbd already runs as root (no adb root sent)"
 else
 	note "identified: M1 trial DTB, kernel $IDK, boot $B, uid $IDU: adb root on $E"
-	# (R12 S52) `adb root` is addressed to this endpoint (-s); adbd restarts, so the
-	# transport changes anyway. The binding is the identity check right after it: the
-	# same model, the same boot id, 6.12 and uid 0, or the script refuses.
-	a root >> "$L" 2>&1
-	sleep 4
-	timeout 20 "$A" connect "$E" >> "$L" 2>&1
-	sleep 2
+	# (R13 S62) `adb root` goes to the same transport (-t) that passed the identity check.
+	# adbd restarts, so the transport is reacquired from `adb devices -l` and the identity
+	# check is repeated on the new one: the same model, the same boot id, 6.12 and uid 0.
+	at root >> "$L" 2>&1
+	bg sleep 4
+	bg timeout 20 "$A" connect "$E" >> "$L" 2>&1	# tracked like every other call (S61)
+	bg sleep 2
+	tid_of || { note "refused: adb lists no transport id for $E after adb root"; quit 1; }
+	stamp "transport $E after adb root: transport_id $TID"
 	ident || { note "refused: no identity line from $E after adb root ($L1)"; quit 1; }
 	[ "$IDM" = 1 ] && [ "$IDB" = "$B" ] && [[ $IDK == 6.12.* ]] && [ "$IDU" = 0 ] ||
 		{ note "refused: after adb root $E is not the same M1 trial boot with a root shell ($L1)"; quit 1; }
@@ -237,17 +269,20 @@ while :; do
 		usable=$((usable + 1))
 		# (R12 S48) the mcu_ipc rate of each interval between consecutive usable samples, both
 		# ONLINE (same boot: HDR_RE); valid only with increasing uptime and a nondecreasing count
+		# (R13 S60) integer arithmetic: uptimes in centiseconds (/proc/uptime has two
+		# decimals), the threshold as count * 100 >= 1000 * centiseconds: no rounding at 999/s
 		if [ -n "$pu" ] && [ "$pms" = ONLINE ] && [ "$ms" = ONLINE ]; then
-			read -r dt rate <<< "$(awk -v a="$pu" -v b="$up" -v c="$pt" -v d="$tot" 'BEGIN { s = b - a
-				if (s <= 0 || d < c) printf "%.1f invalid\n", s; else printf "%.1f %d\n", s, (d - c) / s }')"
-			if [ "$rate" = invalid ]; then
+			tocs "$pu"; c1=$CS; tocs "$up"; c2=$CS
+			dn=$((tot - pt)); dcs=0; [ -n "$c1" ] && [ -n "$c2" ] && dcs=$((c2 - c1))
+			if [ "$dcs" -le 0 ] || [ "$dn" -lt 0 ]; then
 				badpairs=$((badpairs + 1))
-				note "WARN mcu_ipc pair invalid (uptime or count not increasing) over ${dt}s (sample-$n)"
+				note "WARN mcu_ipc pair invalid (uptime or count not increasing; ${dcs} cs, ${dn} interrupts) (sample-$n)"
 			else
 				pairs=$((pairs + 1))
-				stamp "irq mcu_ipc rate ${rate}/s over ${dt}s (sample-$n)"
+				rate=$((dn * 100 / dcs)); printf -v dt '%d.%02d' $((dcs / 100)) $((dcs % 100))
+				stamp "irq mcu_ipc rate ${rate}/s (${dn} in ${dt}s) (sample-$n)"
 				{ [ "$maxrate" = - ] || [ "$rate" -gt "$maxrate" ]; } && maxrate=$rate
-				[ "$rate" -ge 1000 ] && { storms=$((storms + 1)); note "WARN mcu_ipc interrupts at ${rate}/s over ${dt}s (sample-$n)"; }
+				[ $((dn * 100)) -ge $((1000 * dcs)) ] && { storms=$((storms + 1)); note "WARN mcu_ipc interrupts at 1000/s or more: ${dn} in ${dt}s (sample-$n)"; }
 			fi
 		fi
 		pu=$up; pt=$tot; pms=$ms
@@ -296,7 +331,7 @@ while :; do
 	[ "$wait_s" -gt "$left" ] && wait_s=$left
 	[ "$wait_s" -gt 0 ] && bg sleep "$wait_s"
 done
-timeout 20 "$A" disconnect "$E" >/dev/null 2>&1
+drop_endpoint
 
 # ---- 4. summary -----------------------------------------------------------------
 write_summary
