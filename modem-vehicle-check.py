@@ -312,6 +312,15 @@ for i in range(2, len(sys.argv) - 1, 2):
     efs = os.path.join(root, "efs-ro")
     files = sorted(os.listdir(efs)) if os.path.isdir(efs) else []
     check(files in ([], ["list"]), "V6 %s: EFS bytes in the ramdisk: %s" % (b, files))
+    # V13 (R9, Sol R4 S30): the live-calibration selection in PID1 parses K lines
+    # more leniently than the importer (rr_efs_kcal: "K %255s %31s%n" and nothing
+    # after); every K line actually packed must be exactly "K <path> <slot>", one
+    # slot per path, so no shipped list can reach the difference.
+    if files == ["list"]:
+        kl = [l for l in open(os.path.join(efs, "list")).read().split("\n") if l.startswith("K")]
+        check(all(re.fullmatch(r"K [^\s]{1,255} [^\s]{1,31}", l) for l in kl),
+              "V13 %s: a packed K line is not exactly 'K <path> <slot>'" % b)
+        check(len({l.split(" ")[1] for l in kl}) == len(kl), "V13 %s: a packed file is fed to two slots" % b)
     check(open(os.path.join(root, "modem")).read().strip() == stage, "V6 %s: stage file" % b)
     probe = os.path.exists(os.path.join(root, "modem-m0-probe"))
     check(probe == (stage == "m0"), "V6 %s: probe presence" % b)
