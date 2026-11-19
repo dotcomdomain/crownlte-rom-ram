@@ -1952,7 +1952,7 @@ itself. Leave the run alone and report the helper log with the result.
   SY=$(grep -a -c "$M" serial-ready.bin); PY=$(grep -a -c "$M" first-return-pmsg.bin 2>/dev/null)
   grep -a "$M" serial-ready.bin first-return-pmsg.bin 2>/dev/null | cut -c1-240
   ND=$(grep -a -H -E 'crownlte-diag: sleep_ok evidence: |crownlte-diag: independent timer event=2 reason=' serial-ready.bin first-return-pmsg.bin 2>/dev/null | grep -a -v -E ' reason=deadline([^a-z_-]|$)|event=2 reason=1 ')
-  RR=$(grep -a -H -E 'independent timer restart returned|independent restart syscall returned|independent timer event=3 ' serial-ready.bin first-return-pmsg.bin 2>/dev/null)
+  RR=$(grep -a -H -E 'independent timer restart returned|independent restart syscall returned|independent timer event=3 |independent timer child reaped|independent timer child cannot be waited for' serial-ready.bin first-return-pmsg.bin 2>/dev/null)
   printf '%s\n' "$ND" | sed '/^$/d; s/^/NOT THE DEADLINE: /' | cut -c1-240
   printf '%s\n' "$RR" | sed '/^$/d; s/^/RESTART RETURNED: /' | cut -c1-240
   NDN=$(printf '%s' "$ND" | grep -c .); RRN=$(printf '%s' "$RR" | grep -c .)
@@ -2026,7 +2026,10 @@ itself. Leave the run alone and report the helper log with the result.
         `first-return-pmsg.bin`, any form): no evidence line 1 with another reason and no
         `independent timer event=2` with a reason other than 1 (printed as `NOT THE DEADLINE:
         <file>:<line>`), and no restart return: the timer child's `independent timer restart
-        returned`, or PID1's `independent timer event=3` / `independent restart syscall returned`
+        returned`, or PID1's `independent timer event=3` / `independent restart syscall returned`,
+        or (Sol R5 S26) PID1's `independent timer child reaped` / `independent timer child cannot be
+        waited for`: the child exits only after `reboot()` returned (`init.c:780`, `:872`), so its
+        reap proves the restart failed even when the three return records were lost in a gap
         (printed as `RESTART RETURNED: <file>:<line>`). A sleep-error restart is not a PASS here (the
         sleep verdict FAILs it);
       - the last window may be open (cut by the restart) only when that deadline restart follows
@@ -2053,8 +2056,11 @@ itself. Leave the run alone and report the helper log with the result.
       window)`, verdict INCONCLUSIVE (no marker lines; the 9-record gap 1785 -> 1795 after init).
       Both end with the deadline restart in order, with no other reason and no restart return in
       either capture;
-    - 43 synthetic logs as expected (int16-tools/synth12.py; each of 20 rule mutants fails at least
-      one, int16-tools/wmut12.py). Sol's cases, replayed with the r11 check and this one:
+    - 46 synthetic logs as expected (int16-tools/synth12b.py; each of 22 rule mutants fails at least
+      one, int16-tools/wmut12b.py). Sol R5 (S26): both deadline markers and PID1's `independent
+      timer child reaped status=0` with the return records lost in a 1-record and in a 2-record gap:
+      the check before S26 `PASS`, this one `INCONCLUSIVE` (`RESTART RETURNED`); also the ECHILD
+      form only in the pmsg. Earlier cases, replayed with the r11 check and this one:
       - R4 (S24): both deadline markers followed by PID1's `independent timer event=3` and
         `independent restart syscall returned`: r11 `PASS`, r12 `INCONCLUSIVE` with `RESTART
         RETURNED`; the timer child's `restart returned` only in `first-return-pmsg.bin`: r11
