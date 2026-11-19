@@ -43,6 +43,9 @@ MUT=(
 'record-not-written|s/\ndd if="\$RUN\/nvref.rec" of="\$PATCHED"[^\n]*//'
 'clean-exit-stays-armed-quiet|s/\t\t\tARMED=0\n\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/\t\t\tVERIFIED=1\n\t\t\tlog "RECOVERY verified/'
 'hash-printed|s/sha256 kept out of logs\)"/sha256 \$NVSHA)"/'
+'r11-serial-not-pinned|s/\nexport ANDROID_SERIAL=PHONE_SERIAL\t[^\n]*//'
+'r11-capture-frames-unchecked|s/grep -q "CROWNLTE-UFS-PROBE-1" "\$CAP" && grep -q "CROWNLTE-ROMRAM-START-1" "\$CAP" \|\|/true ||/'
+'r11-capture-secs-unchecked|s/\[ "\$SECS" -ge 700 \] && \[ "\$SECS" -le 900 \] \|\|/true ||/'
 )
 n=0; c=0
 for m in "${MUT[@]}"; do

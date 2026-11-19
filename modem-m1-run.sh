@@ -4,7 +4,8 @@
 # independent check that RECOVERY is the normal image again.
 #
 # usage (PC, Git Bash; the phone runs 4.9 Lineage with root adb):
-#   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds] [capture-script]
+#   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds (720)] [capture-script
+#     (trial-romram-20261104/romram-capture.ps1)]
 #   modem-m1-run.sh --make-record <nv-sha256> <nv-size> <out-file>   (tests)
 #
 # 1. Refuses unless M1_GO=1 (owner D1: M0 passed with the NV guard, Sol
@@ -34,10 +35,23 @@
 #    (R4 S11); otherwise "RECOVERY MAY STILL BE ARMED", including every
 #    refusal before that check (an earlier, interrupted M1 may have left its
 #    image). A preflight refusal never writes anything.
+# 6. (R11) Every adb command of this script and of run-trial.sh goes to the
+#    4.9 phone by its USB serial (ANDROID_SERIAL=PHONE_SERIAL, exported
+#    unconditionally): the trial's NCM adb that modem-m1-dumps.sh connects
+#    must never receive them or make them fail with "more than one device".
+# 7. (R11, Sol R6 S37) The capture must send READY, PROBE and START (the
+#    ROM-RAM PID1 starts the container only after all three):
+#    romram-capture.ps1 by default, as in M0; a capture script without the
+#    PROBE and START frames is refused. capture-seconds: 720 by default,
+#    700-900 accepted (M0 r8 reached its return at 635 s; a shorter capture
+#    cuts the teardown and CP stop evidence). romram-capture.ps1 writes and
+#    reads done.flag next to its -Out file, i.e. in this run's new
+#    run-<time>-<pid> directory; the script refuses if one is there.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL and CROWNLTE_M1_SAMPLE_SECS exist
 # for the host test (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
+export ANDROID_SERIAL=PHONE_SERIAL	# the 4.9 phone, never a trial's NCM adb (R11)
 A=${CROWNLTE_M1_ADB:-/c/Users/Patrick/tools/platform-tools/adb.exe}
 RT=${CROWNLTE_M1_RUN_TRIAL:-/c/Users/Patrick/tools/run-trial.sh}
 SAMPLE=${CROWNLTE_M1_SAMPLE_SECS:-10}
@@ -129,14 +143,18 @@ trap 'log "terminated (TERM)"; exit 143' TERM
 
 # ---- preconditions --------------------------------------------------------
 D=${1:?usage: M1_GO=1 modem-m1-run.sh <modem-m1 dir> [secs] [capture-script]}
-SECS=${2:-600}
-CAP=${3:-/c/Users/Patrick/tools/ready-capture-auto.ps1}
+SECS=${2:-720}
+CAP=${3:-/c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1}
 [ "${M1_GO:-}" = 1 ] || { log "refused: set M1_GO=1 only after M0 PASSED (NV guard passes) and Sol approved M1"; exit 1; }
 (cd "$D" && sha256sum -c --quiet SHA256SUMS) || { log "pack does not match SHA256SUMS"; exit 1; }
 SZ=$(stat -c %s "$D/recovery.img")
 [ $((SZ % 4096)) = 0 ] || { log "image size not 4 KiB aligned"; exit 1; }
 [ "$(tail -c 4096 "$D/recovery.img" | tr -d '\000' | wc -c)" = 0 ] || { log "image tail is not zero padding"; exit 1; }
 [ -f "$CAP" ] || { log "capture script $CAP missing"; exit 1; }
+grep -q "CROWNLTE-UFS-PROBE-1" "$CAP" && grep -q "CROWNLTE-ROMRAM-START-1" "$CAP" ||
+	{ log "capture script $CAP does not send PROBE and START (the container would never start): use romram-capture.ps1"; exit 1; }
+[[ $SECS =~ ^[0-9]+$ ]] && [ "$SECS" -ge 700 ] && [ "$SECS" -le 900 ] ||
+	{ log "capture-seconds '$SECS': use 700-900 (720; M0 r8 reached its return at 635 s)"; exit 1; }
 grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8}: refusing"; exit 1; }
 grep -q "RECOVERY STILL ARMED" "$RT" || { log "$RT has no verified restore (EXIT trap): refusing"; exit 1; }
 
@@ -170,6 +188,8 @@ rm -f "$RUN/nvref.rec"
 [ "$(stat -c %s "$PATCHED")" = "$SZ" ] && cmp -s -n $((SZ - 4096)) "$D/recovery.img" "$PATCHED" ||
 	{ log "patched image check failed"; exit 1; }
 
+# romram-capture.ps1 ends the capture early on <dir of its -Out>/done.flag = $RUN/done.flag
+[ ! -e "$RUN/done.flag" ] || { log "$RUN/done.flag exists: refusing (it would end the capture early)"; exit 1; }
 log "running run-trial.sh on $RUN (image = pack + NV reference record); RECOVERY armed until verified"
 VERIFIED=0	# from here RECOVERY may change: only a new verification counts
 ARMED=1

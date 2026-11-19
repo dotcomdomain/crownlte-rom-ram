@@ -20,6 +20,7 @@ cat > "$W/adb" <<'EOF'
 # fake adb: state in $PHONE (online, kernel, recovery, bright, nv, nv2, dd_works)
 P=$PHONE
 echo "adb $*" >> "$P/calls.log"
+echo "${ANDROID_SERIAL-unset}" >> "$P/serial.log"	# R11: every call pinned to the 4.9 phone
 case "$1" in
 get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo "error: no devices" >&2; exit 1 ;;
 shell)
@@ -80,7 +81,10 @@ mkpack() { # dir
 	(cd "$1" && sha256sum recovery.img manifest.json > SHA256SUMS)
 }
 mkpack "$W/pack"
-: > "$W/cap.ps1"
+# R11 S37: a capture that sends READY, PROBE and START (as romram-capture.ps1)
+printf '%s\n' CROWNLTE-UFS-READY-1 CROWNLTE-UFS-PROBE-1 CROWNLTE-ROMRAM-START-1 > "$W/cap.ps1"
+printf '%s\n' CROWNLTE-UFS-READY-1 > "$W/cap-ready-only.ps1"
+CSECS=720
 
 # a fresh phone: online on 4.9, normal RECOVERY and bright image, stable NV
 mkphone() { # rt mode
@@ -93,16 +97,16 @@ mkphone() { # rt mode
 	echo "$1" > "$P/rt_mode"
 }
 PACK=$W/pack; RTF=$W/run-trial.sh; SAMPLE=0
-wenv() { echo PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE"; }
+wenv() { echo ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE"; }
 runw() { # $1: extra env (M1_GO=1 or empty)
 	runs0=$(nruns)
-	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" 60 "$W/cap.ps1" > "$W/out" 2>&1
+	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" "$CSECS" "${CAPF:-$W/cap.ps1}" > "$W/out" 2>&1
 	RC=$?
 }
 runw_kill() { # $1 env, $2 signal, $3 file that shows the moment has come
 	runs0=$(nruns)
 	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
-	env $(wenv) $1 bash "$WR" "$PACK" 60 "$W/cap.ps1" > "$W/out" 2>&1 &
+	env $(wenv) $1 bash "$WR" "$PACK" "$CSECS" "${CAPF:-$W/cap.ps1}" > "$W/out" 2>&1 &
 	local p=$! i
 	set +m
 	for i in $(seq 1 100); do [ -e "$3" ] && break; sleep 0.1; done
@@ -130,6 +134,8 @@ check '[ -e "$P/trial_removed" ]' "staged trial image not removed on the phone"
 check '[ "$(ndd)" = 0 ]' "restore without need"
 check '! grep -q UNEXPECTED "$P/calls.log"' "unexpected adb call"
 check '! grep -q "$NVSHA" "$W/out"' "the NV hash was printed"
+check '[ -s "$P/serial.log" ] && ! grep -qv "^PHONE_SERIAL$" "$P/serial.log"' "an adb call not pinned to the 4.9 phone: $(sort -u "$P/serial.log" | tr "\n" " ")"
+check 'grep -q "^run-trial .*/run-[^ ]* 720 .*cap.ps1$" "$P/calls.log"' "run-trial not given 720 s and the capture script"
 
 T=restore-fails; mkphone restore_fail; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
@@ -282,6 +288,18 @@ check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 T=capture-script-missing; mkphone ok; CAPSAVE=1; mv "$W/cap.ps1" "$W/cap.ps1.away"; runw M1_GO=1; mv "$W/cap.ps1.away" "$W/cap.ps1"
 check '[ $RC = 1 ]' "rc $RC"
 check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+
+# R11 S37: a capture without PROBE/START, or too short or too long, is refused before any write
+T=capture-ready-only; mkphone ok; CAPF=$W/cap-ready-only.ps1; runw M1_GO=1; CAPF=
+check '[ $RC = 1 ] && has "does not send PROBE and START"' "READY-only capture not refused (rc $RC)"
+check '[ $(nruns) = $runs0 ] && ! started' "READY-only capture: trial started"
+check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+for c in 600 699 901 abc; do
+	T=capture-secs-$c; mkphone ok; CSECS=$c; runw M1_GO=1; CSECS=720
+	check '[ $RC = 1 ] && has "capture-seconds" && [ $(nruns) = $runs0 ] && ! started' "capture-seconds $c not refused (rc $RC)"
+done
+T=capture-secs-700; mkphone ok; CSECS=700; runw M1_GO=1; CSECS=720
+check '[ $RC = 0 ] && started' "capture-seconds 700 refused (rc $RC)"
 
 # after a trial the RESULT line keeps its meaning
 T=success-result-text; mkphone ok; runw M1_GO=1
