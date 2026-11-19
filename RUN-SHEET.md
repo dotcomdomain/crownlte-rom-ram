@@ -1739,13 +1739,30 @@ limits, and for checked wakeup registration; and the daily now keeps 4.9's USB h
 verdict could PASS with a whole window lost in a capture gap or with a `yes` line whose entry frame was
 lost (S6), and asked for daily fixes in the USB state reporting (S9, S10), the USB host-session hold
 (S7, S8, S11; the owner then chose the design below) and the RTC wakeup unwind (S12), and for an RTC
-alarm record tied to its suspend (S13). Run `int16-sleepu-r10`.
+alarm record tied to its suspend (S13).
 
-**Pack:** `int16-sleepu-r10` (PC: `trial-romram-20261104\int16-sleepu-r10`, recovery.img `c6c4bc7c`,
-68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r10`). It is `int16-sleepu-r9` with only the
+**Do not run `int16-sleepu-r10`** (recovery `c6c4bc7c`) either: Sol 6.2 R3 on r10 found a
+use-after-free in its USB state uevent retry (S14), host-session reads applied after newer host
+activity (S15), and a USB verdict that a suspend count, a non-deadline restart or a bare pmsg could
+turn into PASS (S16, S17). Run `int16-sleepu-r11`.
+
+**Pack:** `int16-sleepu-r11` (PC: `trial-romram-20261104\int16-sleepu-r11`, recovery.img `9dc20013`,
+68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r11`). It is `int16-sleepu-r10` with only the
 kernel Image replaced (DTB, ramdisk, shim and parent identical; checked by unpacking and by rebuilding
 the shim, PROVENANCE.txt):
-- kernel `crownlte-integration-16` `10cc953f2`, Image `6ce66eca`: r9's kernel plus
+- kernel `crownlte-integration-16` `3606b5f13`, Image `25b316a3`: r10's kernel plus
+  - `c589153ca`: the USB state uevent work no longer retries a failed send (the retry could run on a
+    freed gadget); the reported state still advances only on a successful send, and the next state
+    change sends what is missing; the work is queued only while the device exists, and the teardown
+    cancels it;
+  - `d79490c37`: the host-session hold's BC_STATUS reads carry a generation, so a read started
+    before a host control request never ends the session; a disconnect drops the cached read; a read
+    the hold asks for runs at once; an SDP port with a DCD timeout (no data contact, 4.9
+    TIMEOUT_OPEN) is not a host session; the MUIC publishes and tears down in order. The trial still
+    leaves the hold unregistered;
+  - `3606b5f13`: the RTC alarm record takes the arm number at handler entry, and a new arm waits
+    for a handler still running (`synchronize_irq()`).
+- r10's kernel (`10cc953f2`):
   - `8285a3a40`: the daily's USB host-session hold (wakeup source `max77705-usb-host`, 4.9's
     `dwc3-otg` wakelock) is now taken by real host activity (a control request from the host, with
     VBUS and no charger class in the last BC_STATUS read) and released by the gadget's disconnect or
@@ -1754,7 +1771,7 @@ the shim, PROVENANCE.txt):
     on the PC cable;
   - `75067e5ae`: the android `configured` flag follows `cdev->config` (SET_CONFIGURATION 0 or a
     failed one is unconfigured); the USB state user space was told follows the last uevent actually
-    sent, and a failed send is retried up to 3 times;
+    sent (r10 also retried a failed send; r11 removes that);
   - `10cc953f2`: a failed RTC wakeup init fully disables the RTC alarm; the PMIC arm line is numbered,
     `crownlte trial: PMIC IRQ wake armed for this suspend #N (irq M, gpa0-1)`, and every RTC alarm 0
     interrupt logs `crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #N (wake still
@@ -1806,7 +1823,7 @@ the UFS device suspend (SSU POWERDOWN, link off, PHY isolation) and, at resume, 
 init (spm_lvl 5, as 4.9). If UFS does not come back, Android's SYSTEM/VENDOR reads fail (it runs from
 UFS, read-only): expect a crash or a hang until PID1's deadline restart. Report it (UFS verdict below).
 
-**If the phone hangs (r4-r10):** if `run-trial.sh` stops with `PHONE DID NOT RETURN` and the phone is
+**If the phone hangs (r4-r11):** if `run-trial.sh` stops with `PHONE DID NOT RETURN` and the phone is
 still hung (no screen, no adb, no restart), hold **Power + Volume Down** for about 10 s until it
 restarts; let it boot Lineage (4.9, BOOT); then restore by hand as at the end of `run-trial.sh`:
 `bright-recovery.img` to RECOVERY, and check the RECOVERY sha256 reads
@@ -1832,7 +1849,7 @@ While the phone sleeps:
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
 2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r10 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r11 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
@@ -1881,11 +1898,11 @@ itself. Leave the run alone and report the helper log with the result.
     actual attempt lines (`trial plan: step N/2 attempt K: ...`), whatever they say (r7, with no wake
     RTC: s2idle attempts `RETRY: woken-before-the-alarm` with 0 ms suspended, the deep attempt
     `aborted+1`).
-  - (r9, r10) `TRIAL ONLY (samsung,trial-deep-on-usb-host): no USB host-session wakeup hold (4.9
+  - (r9-r11) `TRIAL ONLY (samsung,trial-deep-on-usb-host): no USB host-session wakeup hold (4.9
     dwc3-otg); the system may sleep with a USB host attached` (from the MUIC), and **no**
     `wakeup source max77705-usb-host held` line: `grep -a "max77705-usb-host" serial-ready.bin`. A
     `held` line means the trial switch did not reach the MUIC and the hold keeps the phone awake
-    while the PC is attached (in r10 it would be taken at the PC's first control request): report it
+    while the PC is attached (since r10 it would be taken at the PC's first control request): report it
     (the plan then shows no sleep).
 - **PMIC interrupt armed (r8, S-RTC):** all of
   `grep -a -E "PMIC IRQ armed on irq|PMIC IRQ not armed|IRQ mask (TOP|PMIC)\[|alarm IRQ NOT wired|wake alarms through the PMIC interrupt|wake enabled for irq [0-9]+ \(gpa0-1\)|PMIC interrupt:" serial-ready.bin`
@@ -1904,61 +1921,64 @@ itself. Leave the run alone and report the helper log with the result.
     interrupt after PMIC wake arm #N` record carries that window's arm number (Sol R2 S13: the record
     comes from the PMIC's IRQ thread, which can run after `PM: suspend exit`, so it is tied to its
     suspend by #N, not by where it lands; `wake still armed` means the thread ran before the PMIC's
-    resume callback, `disarmed, after resume` after it). The rate-limited `PMIC interrupt: ... (RTC
-    alarm 0)` line is only a hint now.
+    resume callback, `disarmed, after resume` after it). r11 (Sol R3 S18): the thread takes the arm
+    number and that state when it starts, a new arm waits for a running thread, and the check rejects
+    a record that appears after a later arm line. The rate-limited `PMIC interrupt: ... (RTC alarm
+    0)` line is only a hint now.
   A failure here is a finding (report the lines); the sleep verdict's alarm items then cannot PASS.
-- **Per-window markers (r10): USB state uevent during a suspend, PMIC wake arm, RTC alarm (Sol 6.2
-  R2 S6, S13).** Run in the trial dir: it reads `serial-ready.bin` and `first-return-pmsg.bin`; the
-  window part uses the same deduplicated kernel-frame stream as the UFS check.
+- **Per-window markers (r11): USB state uevent during a suspend, PMIC wake arm, RTC alarm (Sol 6.2
+  R2 S6, S13; R3 S16-S18).** Run in the trial dir: it reads `serial-ready.bin` and
+  `first-return-pmsg.bin`; the window part uses the same deduplicated kernel-frame stream as the UFS
+  check.
   ```
   M='crownlte trial: android_usb uevent .*during system suspend: yes'
-  SY=$(grep -a -c "$M" serial-ready.bin); PY=$(grep -a -c "$M" first-return-pmsg.bin 2>/dev/null); PM=0; test -s first-return-pmsg.bin && PM=1
+  SY=$(grep -a -c "$M" serial-ready.bin); PY=$(grep -a -c "$M" first-return-pmsg.bin 2>/dev/null)
   grep -a "$M" serial-ready.bin first-return-pmsg.bin 2>/dev/null | cut -c1-240
-  grep -a -E '^[0-9]+,[0-9]+,[0-9]+,[^;]*;' serial-ready.bin | sort -t, -k2,2n -u | awk -F, -v sy="${SY:-0}" -v py="${PY:-0}" -v pm="$PM" '
-    function restart(p) { return p ~ /^crownlte-diag: (sleep_ok evidence: |independent timer event=2 |diagnostic deadline reached)/ || p ~ /restart: armed for [0-9]+ s and no longer petted/ }
+  grep -a -E '^[0-9]+,[0-9]+,[0-9]+,[^;]*;' serial-ready.bin | sort -t, -k2,2n -u | awk -F, -v sy="${SY:-0}" -v py="${PY:-0}" '
     function num(p, key,   v) { v = p; if (!sub(".*" key, "", v)) return -1; sub(/[^0-9].*/, "", v); return v == "" ? -1 : v + 0 }
     BEGIN { prev = -1 }
     { seq = $2 + 0; miss = seq - prev - 1; prev = seq; p = substr($0, index($0, ";") + 1) }
     miss > 0 && inw { gap[w] = 1 }
-    miss >= 3 && !inw { if (ev) { late++; print "GAP of " miss " records outside a window after the evidence line, before: " substr($0, 1, 160) } else if (init) og++; else pre++ }
+    miss >= 3 && !inw { if (init) { og++; print "GAP of " miss " records outside the windows, before: " substr($0, 1, 160) } else pre++ }
     p ~ /^Run .* as init process/ { init = 1 }
     p ~ /^PM: suspend entry/ { if (inw) unp[w] = 1; w++; inw = 1; lastent = NR; if (!ev) ent++ }
     p ~ /^crownlte trial: android_usb uevent / { marks++; if (p ~ /during system suspend: yes/) { if (inw) yw[w]++; print (inw ? "w" w : "outside every window:") " USB STATE UEVENT DURING SUSPEND: " substr($0, 1, 200) } }
     inw && p ~ /crownlte trial: PMIC IRQ wake armed for this suspend #[0-9]/ { k = num(p, "for this suspend #"); arm[w] = k; armw[k] = w }
-    p ~ /crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #[0-9]/ { k = num(p, "after PMIC wake arm #"); if (!(k in how)) { how[k] = p ~ /wake still armed/ ? "still armed" : "after resume"; recs[++nr] = k } }
+    p ~ /crownlte trial: PMIC IRQ wake armed for this suspend #[0-9]/ { k = num(p, "for this suspend #"); if (k > maxarm) maxarm = k }
+    p ~ /crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #[0-9]/ { k = num(p, "after PMIC wake arm #"); if (k < maxarm) { if (!(k in cross)) cross[k] = maxarm } else if (!(k in how)) { how[k] = p ~ /wake still armed/ ? "still armed" : "after resume"; recs[++nr] = k } }
     inw && p ~ /trial plan: step [0-9]+\/[0-9]+ attempt [0-9]+:/ { plan[w] = p; s2[w] = (p ~ / wake irq [0-9]+ s2mps18-irq /) }
-    !ev && p ~ /^crownlte-diag: sleep_ok evidence 2: / { a = num(p, " suspend_success="); b = num(p, " suspend_fail="); if (a >= 0 && b >= 0) { ev = 1; tot = a + b; evopen = inw } }
-    restart(p) { lastrs = NR; rsret = 0 }
+    !ev && p ~ /^crownlte-diag: sleep_ok evidence 2: / { a = num(p, " suspend_success="); b = num(p, " suspend_fail="); if (a >= 0 && b >= 0) { ev = 1; tot = a + b } }
+    p ~ /^crownlte-diag: sleep_ok evidence: / { if (p ~ / reason=deadline( |$)/) dl1 = NR; else { nondl = 1; print "NOT THE DEADLINE: " substr($0, 1, 200) } }
+    p ~ /^crownlte-diag: independent timer event=2 reason=/ && p !~ /event=2 reason=1 / { nondl = 1; print "NOT THE DEADLINE: " substr($0, 1, 200) }
+    p ~ /^crownlte-diag: diagnostic deadline reached/ { dlr = NR }
     p ~ /^crownlte-diag: independent timer restart returned/ { rsret = 1 }
     p ~ /^PM: suspend exit/ { if (inw) closed[w] = 1; else { orphan++; print "EXIT WITHOUT AN ENTRY: " substr($0, 1, 160) } inw = 0 }
     END {
-      tail = lastrs > lastent && !rsret
+      tail = dl1 > lastent && dlr > lastent && !nondl && !rsret
       for (i = 1; i <= w; i++) {
         r = ""
         if (gap[i]) r = r "; sequence gap in the window"
         if (unp[i]) r = r "; exit missing before the next entry"
-        if (!closed[i] && !unp[i] && !tail) r = r "; exit missing, no restart after it"
-        if (!closed[i] && !unp[i] && tail && !pm) r = r "; cut by the restart, no first-return-pmsg.bin for its tail"
-        u = yw[i] ? "FAIL" : r != "" ? "INCONCLUSIVE (" substr(r, 3) ")" : closed[i] ? "PASS" : "PASS (ended by the deadline restart; tail in the pmsg)"
+        if (!closed[i] && !unp[i] && !tail) r = r "; exit missing and no deadline restart after its entry"
+        u = yw[i] ? "FAIL" : r != "" ? "INCONCLUSIVE (" substr(r, 3) ")" : closed[i] ? "PASS" : "PASS (cut by the deadline restart; serial gap-free from its entry through the restart lines)"
         if (u == "FAIL") nf++; else if (u !~ /^PASS/) ni++
         k = arm[i]
-        if (s2[i]) rw = (k && (k in how)) ? "corroborated (arm #" k ", " how[k] ")" : "INCONCLUSIVE (" (k ? "no RTC alarm record for arm #" k : "no PMIC wake arm line in this window") ")"
+        if (s2[i]) rw = (k && (k in how)) ? "corroborated (arm #" k ", " how[k] ")" : "INCONCLUSIVE (" (!k ? "no PMIC wake arm line in this window" : (k in cross) ? "the RTC alarm record for arm #" k " comes after arm #" cross[k] : "no RTC alarm record for arm #" k) ")"
         else rw = plan[i] == "" ? "- (no plan line)" : "- (not an s2mps18-irq wake)"
         printf "window %d: USB state uevent during suspend: %s; PMIC wake arm: %s; RTC alarm record: %s; RTC wake: %s\n", i, u, k ? "#" k : "none", k && (k in how) ? "#" k " " how[k] : "none", rw
         if (plan[i] != "") print "  " substr(plan[i], 1, 240)
       }
       for (j = 1; j <= nr; j++) if (!(recs[j] in armw)) print "RTC alarm record for arm #" recs[j] " (" how[recs[j]] "): no window shows that arm line"
+      for (k in cross) print "RTC alarm record for arm #" k " after arm #" cross[k] ": rejected (crosses a later arm)"
       why = ""
       if (!marks) why = why "; no android_usb marker line in the whole capture"
       if (orphan) why = why "; " orphan " exit line(s) without an entry"
-      if (ev && tot != ent && !(evopen && tot == ent - 1)) why = why "; suspend_stats counts " tot " suspends, the capture shows " ent " entries before PID1 evidence line 2"
-      if (!ev && og) why = why "; no suspend_stats count and " og " gap(s) of 3+ records outside the windows after init"
-      if (!ev && !init && pre) why = why "; no suspend_stats count, no init line and " pre " gap(s) of 3+ records"
-      if (late) why = why "; " late " gap(s) of 3+ records outside the windows after PID1 evidence line 2"
-      if (w && !tail) why = why "; the capture does not end with the deadline restart after the last entry"
+      if (og) why = why "; " og " gap(s) of 3+ records outside the windows after init"
+      if (!init && pre) why = why "; no init line and " pre " gap(s) of 3+ records"
+      if (w && !tail) why = why "; no deadline restart after the last entry (evidence line 1 reason=deadline and diagnostic deadline reached, nothing else, no restart returned)"
       if (ni) why = why "; " ni " window(s) INCONCLUSIVE"
       if (!w) why = why "; no window"
-      printf "suspend_stats: %s; entries before it %d; yes lines: serial %d, pmsg %d%s\n", ev ? tot " suspends" : "no count", ent, sy, py, pm ? "" : " (no first-return-pmsg.bin)"
+      printf "diagnostic only: suspend_stats %s, entries before PID1 evidence line 2: %d; yes lines: serial %d, pmsg %d\n", ev ? tot " suspends" : "not printed", ent, sy, py
       printf "USB state uevent verdict: %s (windows %d, android_usb marker lines %d)\n", (sy || py || nf) ? "FAIL" : why != "" ? "INCONCLUSIVE (" substr(why, 3) ")" : "PASS", w, marks + 0
     }'
   ```
@@ -1969,53 +1989,64 @@ itself. Leave the run alone and report the helper log with the result.
     - **FAIL** if any `during system suspend: yes` line appears anywhere: in a window, outside every
       window (its entry frame lost), as a logcat copy, or in `first-return-pmsg.bin`. All such lines
       are printed first.
-    - **PASS** only with all of: no `yes` line; at least one marker line (the boot's
-      `USB_STATE=CONFIGURED ... during system suspend: no` is expected); every window closed by its own
-      exit with no sequence gap inside it (the last one may instead be cut by the deadline restart,
-      when a restart line follows its entry and `first-return-pmsg.bin` is there to hold its tail);
-      no exit line without an entry; no window that a gap could hide (next item); and the capture
-      ends with the deadline restart after the last entry, with no `restart returned` after it.
-    - **No hidden window.** The kernel counts every `PM: suspend entry` exactly once in
-      `/sys/power/suspend_stats` (success or fail, in `pm_suspend()`), and PID1's deadline evidence
-      line 2 prints the counts (`suspend_success=`, `suspend_fail=`). Their sum must equal the entries
-      seen before that line, or one less when a window is open at that line (PID1 may read the
-      counters before the open suspend is counted). After that line, a gap of 3 or more records
-      outside the windows makes the verdict INCONCLUSIVE (3 = entry, `yes` line, exit: the smallest
-      window that could hide a FAIL). Without line 2, or with unreadable counts, every such gap after
-      the kernel's `Run /init as init process` does (no user space, no suspend, before it; with no
-      init line in the capture, every such gap counts).
+    - **PASS** only with all of:
+      - no `yes` line, and at least one marker line (the boot's `USB_STATE=CONFIGURED ... during
+        system suspend: no` is expected);
+      - every window closed by its own exit, with no sequence gap inside it, and no exit line
+        without an entry;
+      - no gap of 3 or more records outside the windows after the kernel's `Run /init as init
+        process` (3 = entry, `yes` line, exit: the smallest window that could hide a FAIL; before
+        init there is no user space and no suspend; with no init line in the capture, every such
+        gap counts). r11 (S16): this holds whatever the suspend count says; the count
+        (`suspend_stats` from PID1's evidence line 2) is printed as a diagnostic only;
+      - the deadline restart after the last entry (S17): evidence line 1 with `reason=deadline`,
+        then `crownlte-diag: diagnostic deadline reached`, no evidence line 1 with another reason,
+        no `independent timer event=2` with a reason other than 1, and no `restart returned`. A
+        sleep-error restart is not a PASS here (the sleep verdict FAILs it);
+      - the last window may be open (cut by the restart) only when that deadline restart follows
+        its entry and the serial has no gap from its entry through it: PID1 prints those lines
+        after the thaw, when `pm_suspend_target_state` is already back to on, and the reboot then
+        blocks any further suspend, so nothing after them can say `yes`. `first-return-pmsg.bin`
+        alone does not prove the tail (S17); it is only searched for `yes` lines.
     - **INCONCLUSIVE** otherwise; the reasons are on the verdict line and the window lines.
   - **RTC wake** per window: `corroborated (arm #N, still armed|after resume)` when the attempt's plan
-    line says `wake irq N s2mps18-irq` and the RTC alarm record with that window's arm number exists;
-    `INCONCLUSIVE (no RTC alarm record for arm #N)` or `INCONCLUSIVE (no PMIC wake arm line in this
-    window)` when the plan line says s2mps18-irq without that record: the step's `wake irq
-    s2mps18-irq` is then not shown to be the RTC alarm, and the sleep verdict cannot PASS on that step
-    (Verdicts). `RTC alarm record for arm #N ...: no window shows that arm line` (for example `#0`, an
-    alarm before the first suspend) is information.
+    line says `wake irq N s2mps18-irq` and the RTC alarm record with that window's arm number exists
+    and was logged before any later arm line; otherwise, with that plan line, `INCONCLUSIVE (no RTC
+    alarm record for arm #N)`, `INCONCLUSIVE (the RTC alarm record for arm #N comes after arm #M)`
+    (S18) or `INCONCLUSIVE (no PMIC wake arm line in this window)`: the step's `wake irq s2mps18-irq`
+    is then not shown to be the RTC alarm, and the sleep verdict cannot PASS on that step (Verdicts).
+    `RTC alarm record for arm #N ...: no window shows that arm line` (for example `#0`, an alarm
+    before the first suspend) is information.
   - **Checked (2026-11-19, this exact command):**
     - `int16-sleepu-r7` -> `USB state uevent verdict: INCONCLUSIVE (no android_usb marker line in the
-      whole capture; 1 exit line(s) without an entry; suspend_stats counts 4 suspends, the capture
-      shows 3 entries before PID1 evidence line 2)`: the count finds the attempt-2 window whose entry
-      was lost;
+      whole capture; 1 exit line(s) without an entry; 2 gap(s) of 3+ records outside the windows
+      after init)`: the gaps 10353 -> 10358 and 10476 -> 10480 around the lost attempt-2 entry
+      (diagnostic: 4 suspends, 3 entries);
     - `int16-sleepu-r3` -> windows 1 and 3 PASS, window 2 `INCONCLUSIVE (sequence gap in the
-      window)`, 3 suspends = 3 entries (its boot-time gaps do not count), verdict INCONCLUSIVE (no
-      marker lines: r3 predates them);
-    - 32 synthetic logs as expected (int16-tools/synth10.py; each of 11 rule mutants fails at least
-      one, int16-tools/wmut10.py), among them Sol's two R2 cases, both of which the r9 check
-      passes:
-      - a whole window (entry, `yes` line, exit) lost in a gap: r9 `PASS`; r10 `INCONCLUSIVE`, with
-        the count (`suspend_stats counts 3 suspends, the capture shows 2 entries`) and without it
-        (`1 gap(s) of 3+ records outside the windows after init`);
-      - a `yes` line whose entry frame was lost: r9 `PASS`; r10 `FAIL` (`outside every window: USB
-        STATE UEVENT DURING SUSPEND`, `EXIT WITHOUT AN ENTRY`);
-    - the others: PASS with the count, with small gaps, with a boot gap before init (with and without
-      the count), with a final window cut by the restart (INCONCLUSIVE without the pmsg), with an
-      evidence line that counted the open window (INCONCLUSIVE when two short, or one short with every
-      window closed); FAIL with `yes` only in the pmsg or only as a logcat copy; INCONCLUSIVE with a gap
-      in a window, a lost exit, an entry lost in a 1-record gap without the count, no restart, `restart
-      returned`, an early capture end, a gap after the evidence line, no marker, unreadable counts, a
-      lost init line; the RTC cases (no record, a record after the resume and after the exit, a record
-      of another window, `#0`, no arm line); continuation records and unanchored text.
+      window)`, verdict INCONCLUSIVE (no marker lines, r3 predates them; the 9-record gap 1785 ->
+      1795 after init);
+    - both end with the deadline restart (`reason=deadline`, `diagnostic deadline reached`);
+    - 36 synthetic logs as expected (int16-tools/synth11.py; each of 14 rule mutants fails at least
+      one, int16-tools/wmut11.py). Sol's cases, replayed with the r10 check and this one:
+      - R2: a whole window lost in a gap: r10 INCONCLUSIVE, r11 INCONCLUSIVE (the gap rule); a `yes`
+        line whose entry was lost: both FAIL;
+      - R3 trace 1, a gap of 3 records after an exit while the suspend count matches: r10 `PASS`
+        (the count rescued it), r11 `INCONCLUSIVE (1 gap(s) of 3+ records outside the windows after
+        init)`;
+      - R3 trace 2, a sleep-error restart (evidence `reason=sleep-error`, `independent timer
+        event=2 reason=5`): r10 `PASS`, r11 `INCONCLUSIVE` with `NOT THE DEADLINE` lines;
+      - R3 trace 3, an open final window with only a watchdog restart line and a non-empty pmsg: r10
+        `PASS`, r11 `INCONCLUSIVE (exit missing and no deadline restart after its entry)`;
+      - S18, an RTC alarm record for arm #1 logged after arm #2: r10 corroborated window 1, r11
+        rejects it;
+    - the others: PASS with small gaps, a boot gap before init, a final window cut by the deadline
+      restart (no pmsg needed), a suspend count that differs (diagnostic only); FAIL with `yes` only in
+      the pmsg or only as a logcat copy; INCONCLUSIVE with a gap in a window or in a cut final window, a
+      lost exit, an entry lost in a 1-record gap, no restart, line 1 without `diagnostic deadline
+      reached`, full deadline evidence plus a sleep-error line 1 or plus a timer reason 5, `restart
+      returned`, an early capture end, a deadline before the last entry, a gap after the evidence, no
+      marker, a lost init line; the RTC cases (no record, a record after the resume and after the exit,
+      a record of another window, `#0`, no arm line); continuation records and unanchored text.
   The RTM_NEWLINK lines for `crownadb0` (carrier lost when the NCM function disconnects) in the netlink
   log are expected and held no wakeup in r7.
 - The plan (serial; the summary is also repeated near the end of the pmsg):
@@ -2119,7 +2150,7 @@ itself. Leave the run alone and report the helper log with the result.
     after the read; a failed resume; a SYNC CACHE reject with the sd suspend error; another guard
     reject in the window; not reached).
   - Report the whole output, the `look` lines included, with the result.
-- **Wakeup source names (r4-r10 diagnostic; information for the next step, no verdict):** same frame
+- **Wakeup source names (r4-r11 diagnostic; information for the next step, no verdict):** same frame
   filter (`grep -a -E '^[0-9]+,[0-9]+,[0-9]+,[^;]*;' serial-ready.bin | sort -t, -k2,2n -u | ...`):
   - on: `grep -a "crownlte trial: epoll wakeup sources named"` (one boot line);
   - every abort: `grep -a -E "Pending Wakeup Sources:|Last active Wakeup Source:|Abort:|crownlte trial: pending wakeup source:"`.
@@ -2143,7 +2174,7 @@ itself. Leave the run alone and report the helper log with the result.
     the nlmsg type (RTM_NEWLINK 16 / RTM_DELLINK 17 also with ifindex, the interface name from the
     message, e.g. `crownadb0`, flags and change). At most 32 lines per 5 s;
   - report all of them with the result. If the sleep steps now PASS, NETLINK did not abort on its own.
-- **The firmware fix held (r3, checked again in r4-r10)**, all of (r6: the kernel-frame filter in
+- **The firmware fix held (r3, checked again in r4-r11)**, all of (r6: the kernel-frame filter in
   these commands keeps continuation records, `[^;]*;` instead of `-;`, so it makes no gap itself; on
   the r3 log the old filter reported `GAP` in windows 1-3, the new one only in window 2, a real gap,
   sequence 10318 -> 10328):
@@ -2205,8 +2236,8 @@ When the plan is done:
   - **step 2:** `slept+1` (the platform completed deep), suspended >= 115000 ms, back within the
     same window, wake irq `s2mps18-irq`, `wdt armed 60 s`. A sleep longer than the 60 s the
     watchdog was armed for, resumed in the same boot, means no watchdog reset.
-- (r10, Sol R2 S13) the window check above shows `RTC wake: corroborated (arm #N, ...)` for the PASS
-  attempt of step 1 and of step 2: the S-RTC alarm of that very suspend woke it.
+- (r10-r11, Sol R2 S13, R3 S18) the window check above shows `RTC wake: corroborated (arm #N, ...)` for
+  the PASS attempt of step 1 and of step 2: the S-RTC alarm of that very suspend woke it.
 - the serial shows, for step 2:
   - `PM: suspend entry (deep)`, `s3c2410-wdt ...: suspend: kept armed, timeout 60 s`,
     `sleep: deep: CPU_SUSPEND ...`;
@@ -2256,7 +2287,7 @@ sleep verdict is unaffected), any of:
     `usb-phy-not-isolated`;
   - `woken-before-the-alarm`: another wake source, three times;
   - `not-run`: the deadline came first.
-- **`RTC wake: INCONCLUSIVE (...)`** (r10) on the window of a step's PASS attempt: the summary may
+- **`RTC wake: INCONCLUSIVE (...)`** (r10-r11) on the window of a step's PASS attempt: the summary may
   say PASS, but the alarm wake is not corroborated; the sleep verdict is INCONCLUSIVE.
 - **The summary is missing** from the serial capture and the pmsg, with no reset in between:
   Android did not suspend. Report the helper log; its `wake locks held` shows the holder.
@@ -2277,7 +2308,7 @@ sleep verdict is unaffected), any of:
   though line 1 says `verdict=INCONCLUSIVE:not-the-deadline`: the timer still ended the trial early.
   Report with `timer_eintr=`, and the errno from `independent timer event=2 reason=5 errno=N` if it
   was captured (PID1 may not print it before the restart; then the errno is unknown). The fix did
-  not hold, or the wrong pack ran: check `recovery.img` is `c6c4bc7c`.
+  not hold, or the wrong pack ran: check `recovery.img` is `9dc20013`.
 - **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
-  or not back at all within `RETURN_SECS`: follow **If the phone hangs (r4-r10)** above (Power +
+  or not back at all within `RETURN_SECS`: follow **If the phone hangs (r4-r11)** above (Power +
   Volume Down if it is still hung, boot Lineage, restore RECOVERY by hand and verify `8763860c`).
