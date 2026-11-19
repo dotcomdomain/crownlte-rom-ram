@@ -1708,13 +1708,24 @@ failed in device suspend: the UFS read-only guard rejected sd's SYNCHRONIZE CACH
 (`diagnostic rejects SCSI opcode 35` four times, `scsi_bus_suspend returns -5`,
 `last_failed_dev=0:0:0:0`, errno -5, step suspend), and each time `PM: Pending Wakeup Sources:
 NETLINK` appeared about 10 ms after dwc3's `crownlte system suspend entry` (cable in, gadget
-configured). Run `int16-sleepu-r4`.
+configured).
 
-**Pack:** `int16-sleepu-r4` (PC: `trial-romram-20261104\int16-sleepu-r4`, recovery.img `492003cf`,
-68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r4`). It is `int16-sleepu-r3` with the kernel
-Image and the DTB replaced (ramdisk, shim and parent identical; checked by unpacking and by rebuilding
+**Do not run `int16-sleepu-r4`** (recovery `492003cf`) either: Sol 6.2 R1 on r4 found that the
+suspend-abort text, which holds wakeup-source names (with the r4 trial names a task's comm), was used as
+a format string, and asked for positive UFS evidence. Run `int16-sleepu-r5`.
+
+**Pack:** `int16-sleepu-r5` (PC: `trial-romram-20261104\int16-sleepu-r5`, recovery.img `bdc4477d`,
+68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r5`). It is `int16-sleepu-r4` with only the
+kernel Image replaced (DTB, ramdisk, shim and parent identical; checked by unpacking and by rebuilding
 the shim, PROVENANCE.txt):
-- kernel `crownlte-integration-16` `0e751c999`, Image `4357fabd`:
+- kernel `crownlte-integration-16` `007758178`, Image `0994ee65`: r4's kernel plus
+  - `246f3245e`: the abort text is logged with `"%s"`; at an abort the trial diagnostic also prints
+    every active wakeup source on its own line (`PM: crownlte trial: pending wakeup source: ...`);
+  - `ff8c163fa`: the trial netlink log checks its rate limit first, shows a uevent's `action@devpath`
+    only for kernel uevents, reads the interface name from the message itself;
+  - `007758178`: trial lines `crownlte: UFS W-LU system suspend ...`, `... system resume ...` and
+    `crownlte: UFS first read after system resume ...` for the UFS verdict below.
+- r4's kernel changes, still in:
   - `970a82adb`: the UFS read-only guard completes SYNCHRONIZE CACHE(10) 0x35 and (16) 0x91, in exactly
     sd's form (all bytes after the opcode 0, no data), locally with GOOD; they are never sent. Nothing
     else in the guard changed;
@@ -1722,16 +1733,24 @@ the shim, PROVENANCE.txt):
     property below): epoll wakeup sources are named after the task that registered them, and netlink
     deliveries during a suspend's device phases are logged. The NETLINK source is **not** silenced:
     r4 is the run that names it;
-- DTB `romram-v23a-int16-sleepu` `09d59e45` = r3's `5d2f63d9` plus one TEST-ONLY property,
+- DTB `romram-v23a-int16-sleepu` `09d59e45` (r4's) = r3's `5d2f63d9` plus one TEST-ONLY property,
   `/chosen crownlte,trial-wakeup-names`: the int14 r6 rtc-deep trial (S-RTC open for testing, deep the
   default mem_sleep, G-CHG-RESTART open), the three TEST-ONLY sleep switches and the firmware bootargs
   (integration-16.md sections 9-11);
 - ramdisk **build-60** `2ff23fe1` (as r3).
 
-**New in r4, never run on hardware before:** with the SYNCHRONIZE CACHE completed, a suspend now goes
-on to the UFS device suspend (SSU POWERDOWN, link off, PHY isolation) and, at resume, a full UFS reset
-and init (spm_lvl 5, as 4.9). If UFS does not come back, Android's SYSTEM/VENDOR reads fail (it runs from
-UFS, read-only): expect a crash or a hang until PID1's deadline restart. Report it (greps below).
+**New since r4, never run on hardware:** with the SYNCHRONIZE CACHE completed, a suspend now goes on to
+the UFS device suspend (SSU POWERDOWN, link off, PHY isolation) and, at resume, a full UFS reset and
+init (spm_lvl 5, as 4.9). If UFS does not come back, Android's SYSTEM/VENDOR reads fail (it runs from
+UFS, read-only): expect a crash or a hang until PID1's deadline restart. Report it (UFS verdict below).
+
+**If the phone hangs (r4/r5):** if `run-trial.sh` stops with `PHONE DID NOT RETURN` and the phone is
+still hung (no screen, no adb, no restart), hold **Power + Volume Down** for about 10 s until it
+restarts; let it boot Lineage (4.9, BOOT); then restore by hand as at the end of `run-trial.sh`:
+`bright-recovery.img` to RECOVERY, and check the RECOVERY sha256 reads
+`8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e`. Keep `serial-ready.bin` (and
+`first-return-pmsg.bin` if it was read) and report. If it loops into RECOVERY, use Odin with
+`bright-recovery.tar`.
 
 **What runs by itself:**
 - the PC helper turns the screen off after `sys.boot_completed`, then disconnects adb;
@@ -1751,7 +1770,7 @@ While the phone sleeps:
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
 2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r4 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r5 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - Each attempt is judged only on its own files (Sol sleepu-r2 R1 S1): `romram-capture.ps1`
      appends to `serial-ready.bin`, so `run-trial.sh` (2026-11-19) first moves any earlier
@@ -1809,36 +1828,90 @@ itself. Leave the run alone and report the helper log with the result.
 - Mode, watchdog, charger:
   `grep -aE "PM: suspend (entry|exit)|deep request:|kept armed|resume: armed|resume: found WTCON|deep cycle:|CPU_SUSPEND|G-CHG-RESTART|charger wdt kick" serial-ready.bin`
 - Reset cause: `cat reset-reason.txt`.
-- **The UFS fix held (r4)**, all of (kernel frames, deduplicated as in the firmware item below):
-  - the local completion line, at least once per suspend attempt that reached device suspend:
-    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | grep -a "diagnostic completes SCSI opcode"`
-    shows `exynos9810-ufs 11120000.ufs: diagnostic completes SCSI opcode 35 locally with GOOD, not
-    sent to the device (no host write reached it: nothing to flush) #N` (`91` instead of `35` is
-    also fine; N counts up; the line is rate-limited, so a missing line next to an increasing N is
-    not a finding);
-  - no sd suspend failure and no SYNCHRONIZE CACHE reject:
-    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | grep -a -c -E 'scsi_bus_suspend returns|Synchronize Cache\(10\) failed|diagnostic rejects SCSI opcode (35|91)'`
-    prints 0;
-  - the UFS suspend SSU passed and UFS came back: no `diagnostic rejects SCSI opcode 1b`, and
-    `grep -aE "diagnostic rejects SCSI opcode|exynos9810-ufs.*(fail|error|timeout)|ufshcd.*(fail|error|timeout)|I/O error, dev sd|EXT4-fs error|failed to suspend|failed to resume" serial-ready.bin`
-    shows nothing after the first `PM: suspend entry`. After each `PM: suspend exit` that followed a
-    completed device suspend, the UFS re-init lines (`device reset done`, `power mode: ...`) are
-    expected (full init at resume).
-  Any of these failing is a finding: report the lines and the `suspend_stats` of evidence line 2.
-- **Wakeup source names (r4 diagnostic; information for the next step, no verdict):**
-  - on: `grep -a "crownlte trial: epoll wakeup sources named" serial-ready.bin` (one boot line);
-  - the full names on every abort:
-    `grep -aE "Pending Wakeup Sources:|Last active Wakeup Source:|Abort:" serial-ready.bin`
+- **UFS verdict (r5), stated separately from the sleep verdict.** One kernel-frame stream (no logcat
+  `L;` copies), deduplicated by sequence number and in sequence order, as for the firmware item below.
+  Each window runs from a `PM: suspend entry` to its `PM: suspend exit`. `PM: suspend exit` is printed
+  after the resume callbacks (and after user space is thawed), so the UFS W-LU suspend and resume lines
+  and the UFS re-init lines (`device reset done`, `power mode: ...`, `hibern8 enter ...`) belong inside
+  the window. The first read after the resume may come before or after the exit; it is accepted up to
+  the next `PM: suspend entry`.
+  ```
+  grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | awk -F, '
+    function ufs(l) { return l ~ /11120000\.ufs|[ []0:0:0:[0-9]|dev sd[a-z]|\[sd[a-z]\]|\(sd[a-z][0-9]*\)/ && l !~ /by-name\// }
+    function bad(l) { return l ~ /fail|FAIL|timeout|rejects|returns -|Sense Key|I\/O error|EXT4-fs error|error -[0-9]|err=-|Error / && l !~ /errors PA=|CAL errors 0/ }
+    { seq = $2 + 0; g = (prev && seq != prev + 1); prev = seq }
+    /PM: suspend entry/ { if (pend) pend = 0; if (inw) open_[w] = 1; w++; inw = 1; g = 0 }
+    inw && g { gap[w] = 1 }
+    !inw && g && w { pgap[w] = 1 }
+    inw && ufs($0) && bad($0) { fail[w]++; print "w" w " UFS FAILURE: " $0 }
+    !inw && w && ufs($0) && bad($0) && $0 !~ /diagnostic rejects/ { pfail[w]++; print "w" w " UFS FAILURE after the window: " $0 }
+    inw && /diagnostic completes SCSI opcode/ { loc[w]++ }
+    inw && /crownlte: UFS W-LU system suspend/ { sus[w] = ($0 ~ /suspend done: ret 0, dev pwr mode 3, link state 0/) ? "ok" : ($0 ~ /skipped/ ? "skip" : "bad"); print "w" w " " $0 }
+    inw && /crownlte: UFS W-LU system resume/ { res[w] = ($0 ~ /resume done: ret 0, dev pwr mode 1, link state 1/) ? "ok" : ($0 ~ /skipped/ ? "skip" : "bad"); if (res[w] == "ok") pend = w; print "w" w " " $0 }
+    /crownlte: UFS first read after system resume/ { if (pend) { rd[pend] = 1; print "w" pend " " $0; pend = 0 } }
+    /PM: suspend exit/ { if (inw) closed[w] = 1; inw = 0 }
+    END {
+      if (inw) open_[w] = 1
+      for (i = 1; i <= w; i++) {
+        v = ""
+        if (fail[i] || sus[i] == "bad" || res[i] == "bad" || (res[i] == "ok" && !rd[i] && pfail[i])) v = "FAIL"
+        else if (!closed[i] && i == w) v = "cut by the capture end or restart (not judged)"
+        else if (!closed[i]) v = "INCONCLUSIVE (window not closed)"
+        else if (sus[i] == "") v = gap[i] ? "INCONCLUSIVE (gap; W-LU suspend line may be lost)" : "not reached (no UFS W-LU suspend in this attempt)"
+        else if (gap[i]) v = "INCONCLUSIVE (frame gap in the window)"
+        else if (sus[i] == "skip" || res[i] == "skip") v = "INCONCLUSIVE (W-LU runtime-suspended)"
+        else if (res[i] == "") v = "INCONCLUSIVE (no W-LU resume line)"
+        else if (!rd[i]) v = pgap[i] ? "INCONCLUSIVE (no read line; frame gap after the window)" : "INCONCLUSIVE (no read after resume seen)"
+        else v = "PASS"
+        printf "UFS window %d: %s (W-LU suspend %s, resume %s, read %s, local SYNC CACHE lines %d)\n", i, v, sus[i] ? sus[i] : "-", res[i] ? res[i] : "-", rd[i] ? "yes" : "no", loc[i] + 0
+        if (v == "FAIL") nf++; else if (v == "PASS") np++; else if (v ~ /^INCONCLUSIVE/) ni++
+      }
+      printf "UFS verdict: %s (windows %d: PASS %d, FAIL %d, INCONCLUSIVE %d)\n", nf ? "FAIL" : (np && !ni ? "PASS" : "INCONCLUSIVE"), w, np + 0, nf + 0, ni + 0
+    }'
+  ```
+  - **Failure lines** count only when they name the UFS host or its SCSI devices
+    (`11120000.ufs`, `0:0:0:<n>` incl. the W-LU `0:0:0:49488`, `[sdX]`, `dev sdX`, `(sdX..)`; not the
+    modem's `/dev/block/.../by-name/` paths) and say fail/timeout/rejects/`returns -`/Sense Key/I/O
+    error/EXT4-fs error/`error -N`/`err=-`. Inside a window every such line counts (a guard denial
+    there is a finding); after the window only I/O failures count, and only to tell a missing read
+    (INCONCLUSIVE) from a broken UFS (FAIL); guard denials outside windows are ignored.
+  - **Per window:** `PASS` = `UFS W-LU system suspend done: ret 0, dev pwr mode 3, link state 0`
+    (POWERDOWN, link off) and `UFS W-LU system resume done: ret 0, dev pwr mode 1, link state 1`
+    (ACTIVE, link active) in the window, `UFS first read after system resume: ... GOOD` before the
+    next entry, no failure line, no sequence gap. `FAIL` = a failure line in the window, a `FAILED`
+    or wrong-state W-LU line, or no read and UFS failures after the window. `not reached` = no W-LU
+    suspend line in a closed window without a gap (the attempt stopped before UFS suspended).
+    `INCONCLUSIVE` = a sequence gap, a window not closed (other than the last), a missing resume line
+    or a missing read line (missing evidence is never a PASS). The last window, cut by the capture end
+    or the deadline restart, is not judged unless it has a failure line.
+  - **Overall:** `UFS verdict: FAIL` if any window FAILs; `PASS` if at least one window PASSes and
+    none is INCONCLUSIVE; otherwise `INCONCLUSIVE` (also when no window reached the UFS suspend).
+  - `local SYNC CACHE lines` per window is information only: the guard's counter is global and
+    rate-limited; it does not identify the attempt or the LUN.
+  - **Checked on old logs (2026-11-19):** `int16-sleepu-r3` -> windows 1-3 `FAIL` (4x `diagnostic
+    rejects SCSI opcode 35`, `Synchronize Cache(10) failed`, `Sense Key`, `scsi_bus_suspend returns -5`,
+    `failed to suspend async: error -5` each), `UFS verdict: FAIL`; `int16-sleepu-r2` -> 4x `not
+    reached`, `UFS verdict: INCONCLUSIVE`.
+  - Report the whole output with the result.
+- **Wakeup source names (r4/r5 diagnostic; information for the next step, no verdict):** same frame
+  filter (`grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | ...`):
+  - on: `grep -a "crownlte trial: epoll wakeup sources named"` (one boot line);
+  - every abort: `grep -a -E "Pending Wakeup Sources:|Last active Wakeup Source:|Abort:|crownlte trial: pending wakeup source:"`.
+    The `Pending Wakeup Sources:` summary is cut at 256 bytes, so with long names it can be
+    truncated and hide a source; the `crownlte trial: pending wakeup source: <name> (event_count N
+    active_count M)` lines list every active source (up to 32) in full. `none active (an event was
+    counted)` means the abort came from a wakeup event with no source still active.
     Names read `<name>[-<netlink protocol>]:<comm>:<tgid>[/<global tgid>]`, e.g.
     `NETLINK-15:healthd:412/1735` (protocol 15 = NETLINK_KOBJECT_UEVENT, uevents; 0 = NETLINK_ROUTE,
     link and address changes), or `eventpoll:<comm>:<tgid>` for an epoll set's own source. The tgid
     is the one the process sees (logcat and Android init use it); `/<n>` is the global one;
-  - the netlink deliveries while devices suspend:
-    `grep -a "crownlte trial: netlink during suspend" serial-ready.bin`
-    each with the receiving protocol and portid, the sender, and a uevent's `action@devpath` or the
-    nlmsg type (for RTM_NEWLINK/RTM_DELLINK also the interface and its flags, e.g. `crownadb0`);
-  - report all three with the result. If the sleep steps now PASS, NETLINK did not abort on its own.
-- **The firmware fix held (r3, checked again in r4)**, all of:
+  - the netlink deliveries while devices suspend: `grep -a "crownlte trial: netlink during suspend"`.
+    Each line has the receiving protocol and portid, the sender portid (`(kernel)` for 0), the group,
+    and for a kernel uevent its `action@devpath` (others: `uevent not from the kernel, N bytes`), else
+    the nlmsg type (RTM_NEWLINK 16 / RTM_DELLINK 17 also with ifindex, the interface name from the
+    message, e.g. `crownadb0`, flags and change). At most 32 lines per 5 s;
+  - report all of them with the result. If the sleep steps now PASS, NETLINK did not abort on its own.
+- **The firmware fix held (r3, checked again in r4 and r5)**, all of:
   - PID1 set the path: `grep -a "firmware_class.path :=" serial-ready.bin` shows
     `firmware_class.path := /vendor/firmware,/proc/<pid>/root/vendor/firmware errno=0; reads
     /vendor/firmware,/proc/<pid>/root/vendor/firmware: match` (the same pid twice);
@@ -1965,7 +2038,7 @@ sleep verdict is unaffected), any of:
   though line 1 says `verdict=INCONCLUSIVE:not-the-deadline`: the timer still ended the trial early.
   Report with `timer_eintr=`, and the errno from `independent timer event=2 reason=5 errno=N` if it
   was captured (PID1 may not print it before the restart; then the errno is unknown). The fix did
-  not hold, or the wrong pack ran: check `recovery.img` is `492003cf`.
+  not hold, or the wrong pack ran: check `recovery.img` is `bdc4477d`.
 - **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
   or not back at all within `RETURN_SECS` (then boot it with Power and restore by hand, as for
   int16-poweroff).
