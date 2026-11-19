@@ -1078,10 +1078,23 @@ EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 build.sh rom-ram/build-37`
 With a kernel without the sensor hub S2 driver the SHUB_S2 runtime steps only log
 (Yama absent: the hub stays closed; no efs_cal import node).
 
-## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s; build-44/45/47: evidence lines)
+## SLEEP_OK: sleep-capable ramdisk (build-42, 2026-11-16; build-43: 420 s; build-44/45/47: evidence lines; build-54: EINTR fix)
 
-Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default). **build-47**
-(current; build-46 is not used on this branch) = build-45 with bracketed clock samples, disproven
+**build-54 (2026-11-19) is the only SLEEP_OK ramdisk to run.** Builds 42-47 end every trial at
+Android's first suspend attempt: the freezer interrupts the timer child's `epoll_wait()` with EINTR,
+and those builds took that as a restart reason (`independent timer event=2 reason=5 errno=4`,
+`verdict=INCONCLUSIVE:not-the-deadline reason=sleep-error`; seen on the 2026-11-19 int16-sleepu run,
+restart at 111 s). build-54 = build-47 plus one change (5622e60): an EINTR goes straight back to the
+deadline check (not a tick, so the deadline is never missed), bounded at 20000 in a row or 200000 in
+all, and is counted as `timer_eintr=` on evidence line 2. Every pack on builds 42-47 has the flaw
+(the int14 sleep packs named below included); only int16-sleepu has been repacked
+(`int16-sleepu-r2`). Non-SLEEP_OK PID1 is unchanged.
+Build: build-41's options plus `SLEEP_OK=1` (`-DRR_SLEEP_OK`; never the default), from
+/mnt/ssd/host-builds/kernel-upgrade with an absolute `ADB_PUBKEY`
+(`ADB=1 ADB_ROOT=1 ADB_PUBKEY=/mnt/ssd/host-builds/kernel-upgrade/rom-ram/adb-host-key/adbkey.pub
+EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5 SHUB_S2=1 AUDIO_A5=1 SLEEP_OK=1 build.sh rom-ram/build-54`; build.sh
+changes into the build dir first, so a relative key path fails silently). **build-47**
+(build-46 is not used on this branch) = build-45 with bracketed clock samples, disproven
 transients dropped, and the RTC alarm counted from the RTC wakeup source's `event_count` (below; Sol R4
 on build-45); build-45 = build-44 with per-cycle deadline evidence and a verdict (Sol R3 on build-44);
 build-44 = build-43 plus the first evidence line; build-43 = build-42 with the deadline 420 s (7 min):
@@ -1150,8 +1163,10 @@ What changes:
   - `crownlte-diag: sleep_ok evidence 2: boottime_ms=... monotonic_ms=... suspended_ms=...
     cycles_suspended_ms=... pending=... suspend_success=... suspend_fail=... last_failed_dev=...
     last_failed_errno=... last_failed_step=... pmsg=... rtc0=<driver>_<device> clock_rejects=...
-    transients=... older=[<kind>/<mode> t_prev..t_next Nms],...` (`rtc0` must read
-    `s2mps18-acpm-rtc_...`; `clock_rejects` and `transients` are counts over the boot, normally 0)
+    transients=... timer_eintr=... older=[<kind>/<mode> t_prev..t_next Nms],...` (`rtc0` must read
+    `s2mps18-acpm-rtc_...`; `clock_rejects` and `transients` are counts over the boot, normally 0;
+    `timer_eintr` (build-54) counts the timer child's waits the freezer interrupted, about one per
+    suspend attempt, aborted ones included, so at least the number of suspends)
     (up to three older cycles, newest first).
   The kernel logs no per-cycle line of its own: `deep cycle: slept ...` is rate-limited and
   `deep request: ...` is logged only when the veto set changes, so neither is used; the per-cycle
@@ -1661,12 +1676,19 @@ This replaces the attended `int14-sleep-rtc-deep-r6` session above. One boot pro
 
 That decides S-RTC for the daily (owner gate).
 
-**Pack:** `int16-sleepu` (PC: `trial-romram-20261104\int16-sleepu`):
+**Do not run `int16-sleepu`** (recovery `b8be4471`, ramdisk build-47): it ends at Android's first
+suspend attempt (the 2026-11-19 run: PID1's timer restarted the phone at 111 s with `reason=5 errno=4`,
+an EINTR from the freezer; SLEEP_OK section above). Run `int16-sleepu-r2`.
+
+**Pack:** `int16-sleepu-r2` (PC: `trial-romram-20261104\int16-sleepu-r2`, recovery.img `c5b4c98c`,
+68149248 bytes; on gekko `rom-ram/pack-romram-int16-sleepu-r2`). It is `int16-sleepu` with only the
+ramdisk replaced (Image, DTB, shim and parent identical; checked by unpacking, PROVENANCE.txt):
 - kernel `crownlte-integration-16` `6f8054904`, Image `6ad02f3f`;
 - DTB `romram-v23a-int16-sleepu` `e32b147d`: the int14 r6 rtc-deep trial (S-RTC open for testing,
   deep the default mem_sleep, G-CHG-RESTART open) plus three TEST-ONLY switches
   (integration-16.md section 9);
-- ramdisk **build-47** (SLEEP_OK, ADB root, 420 s deadline, deadline evidence lines; unchanged).
+- ramdisk **build-54** `fc0b5221` (build-47 + the timer child's EINTR retry; SLEEP_OK, ADB root,
+  420 s deadline, deadline evidence lines).
 
 **What runs by itself:**
 - the PC helper turns the screen off after `sys.boot_completed`, then disconnects adb;
@@ -1686,7 +1708,7 @@ While the phone sleeps:
 1. Phone in Lineage, on the PC USB port (the usual `adb devices` entry), screen unlocked or locked,
    either is fine.
 2. Git Bash:
-   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
+   `RETURN_SECS=600 bash /c/Users/Patrick/tools/run-trial.sh /c/Users/Patrick/tools/trial-romram-20261104/int16-sleepu-r2 470 /c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1`
    - 470 s of capture covers the 420 s deadline plus the boot.
    - `RETURN_SECS=600` gives the restarted phone 10 min to come back.
 3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
@@ -1722,6 +1744,11 @@ itself. Leave the run alone and report the helper log with the result.
   `grep -a "trial plan:" serial-ready.bin; grep -a "trial plan: done" first-return-pmsg.bin | tail -1`
 - PID1's deadline cycle (the third sleep: deep, the deadline alarm):
   `grep -a "sleep_ok evidence" first-return-pmsg.bin`
+  - line 2's `timer_eintr=` is normally at least 3: one per suspend attempt (aborted ones and Android
+    retries add more; a freeze that finds the timer child awake adds none). Information only.
+- The build-47 failure must be gone: line 1 reads `reason=deadline`, and
+  `grep -a "independent timer event=2" serial-ready.bin first-return-pmsg.bin` (PID1 may not get to
+  print it before the restart) shows only `reason=1` (the deadline), never `reason=5` (sleep error).
 - Mode, watchdog, charger:
   `grep -aE "PM: suspend (entry|exit)|deep request:|kept armed|resume: armed|resume: found WTCON|deep cycle:|CPU_SUSPEND|G-CHG-RESTART|charger wdt kick" serial-ready.bin`
 - Reset cause: `cat reset-reason.txt`.
@@ -1750,7 +1777,8 @@ When the plan is done:
     `PM: suspend exit`;
   - for step 1, `PM: suspend entry (s2idle)` and `PM: suspend exit`.
 - line 1 of `sleep_ok evidence` has `verdict=PASS`: the third sleep was deep, the deadline alarm
-  woke it, `reason=deadline` (the existing build-47 criteria in the SLEEP_OK section above).
+  woke it, `reason=deadline` (the build-47 criteria in the SLEEP_OK section above, unchanged in
+  build-54).
   `older=` on line 2 should show the two plan sleeps (`single/s2idle ...`, `single/deep-slept ...`).
 - Charging came back (Sol sleepu R1 S1: a resumed kick alone is NOT enough), all of:
   - after step 2's `PM: suspend exit`, a successful restart line:
@@ -1797,6 +1825,9 @@ When the plan is done:
   - the phone came back to Lineage about 60-70 s after the deep entry (shim bounce), not at the
     deadline;
   - `reset-reason.txt` shows the watchdog reset.
+- **PID1's `reason=sleep-error`** in the evidence (or `independent timer event=2 reason=5`): the
+  timer still ended the trial early. Report with `timer_eintr=` and the errno; the fix did not hold
+  (or the wrong pack ran: check `recovery.img` is `c5b4c98c`).
 - **Any other reset or hang:** the phone back before the deadline without the PID1 evidence lines,
   or not back at all within `RETURN_SECS` (then boot it with Power and restore by hand, as for
   int16-poweroff).
