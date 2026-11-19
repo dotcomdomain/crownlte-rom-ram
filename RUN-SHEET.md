@@ -1794,14 +1794,32 @@ itself. Leave the run alone and report the helper log with the result.
   - PID1 set the path: `grep -a "firmware_class.path :=" serial-ready.bin` shows
     `firmware_class.path := /vendor/firmware,/proc/<pid>/root/vendor/firmware errno=0; reads
     /vendor/firmware,/proc/<pid>/root/vendor/firmware: match` (the same pid twice);
-  - no firmware fallback once Android tries to suspend. Kernel frames only (logcat `L;` copies of
-    kernel lines arrive late and out of order):
-    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | awk '/PM: suspend entry/{s=1} s && /Falling back to sysfs fallback/'`
-    prints nothing. (Before the first suspend, fallbacks for `regulatory.db` and `logstrs.bin` are
-    expected: those files do not exist in /vendor/firmware. The Wi-Fi files `nvram.txt_r02b_b2`,
-    `bcmdhd_sta.bin_b2` and `bcmdhd_clm.blob` and the abox files should not fall back at all:
-    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | grep -cE 'Falling back to sysfs fallback for: (nvram|bcmdhd|calliope|dsm|AP_AUDIO)'`
-    prints 0);
+  - no firmware fallback while Android is suspending (Sol sleepu-r3 R1 S2). Kernel frames only
+    (logcat `L;` copies of kernel lines arrive late and out of order), deduplicated by sequence
+    number (a USB replug can replay frames); a window runs from each `PM: suspend entry` to its
+    `PM: suspend exit`; a sequence gap inside a window makes that window unjudgeable:
+    ```
+    grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | awk -F, '
+      { seq = $2 + 0 }
+      /PM: suspend entry/ { s = 1; n++; gap = 0 }
+      s && prev && seq != prev + 1 { gap = 1 }
+      s && /Falling back to sysfs fallback/ { print "FALLBACK in window " n ": " $0 }
+      /PM: suspend exit/ { if (s && gap) print "GAP in window " n; if (s) done++; s = 0 }
+      { prev = seq }
+      END { print "windows " n ", closed " done + 0; if (s) print "window " n " not closed (capture ended)" }'
+    ```
+    PASS for this item: no `FALLBACK` and no `GAP` line, and `closed` equals `windows`. A `GAP` or
+    an unclosed window (other than the last one, cut by the deadline restart) with no `FALLBACK` line
+    is INCONCLUSIVE for this item; any `FALLBACK` line is a FAIL (the fix did not hold).
+  - no fallback at any time (boot or suspend) for the Wi-Fi or audio (abox) firmware (Sol sleepu-r3 R1 S1: in r2, ueventd
+    served four abox files, `APBargeIn_AUDIO_SLSI.bin`, `SoundBoosterParam.bin`,
+    `APDV_AUDIO_SLSI.bin`, `APBiBF_AUDIO_SLSI.bin`, from /vendor/firmware). Match the abox device
+    prefix and the three Wi-Fi names explicitly:
+    `grep -a -E '^[0-9]+,[0-9]+,[0-9]+,-;' serial-ready.bin | sort -t, -k2,2n -u | grep -a 'Falling back to sysfs fallback for:' | grep -a -c -E 'exynos9810-abox-boot|nvram\.txt_r02b_b2|bcmdhd_sta\.bin_b2|bcmdhd_clm\.blob'`
+    prints 0. Before the first suspend, fallbacks for `regulatory.db` and `logstrs.bin` are
+    expected (those files do not exist in /vendor/firmware; a failed load does not enter the
+    firmware cache), so they are not counted; an awake-time `logstrs.bin` retry after a
+    `PM: suspend exit` is outside every window above and is also not a finding.
   - suspends completed: `grep -a "sleep_ok evidence 2" first-return-pmsg.bin` shows
     `suspend_success=` greater than 0, and the plan lines are present
     (`grep -a "trial plan:" serial-ready.bin` as above).
