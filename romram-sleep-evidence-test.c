@@ -14,6 +14,8 @@
  * and BOOTTIME, then a valid deep sleep ending at 420 s) and its variants;
  * a transient gap fed past the sampler is dropped once disproven; the RTC
  * verdict uses event_count, with power/wakeup_count counting or not.
+ * build-54: rr_timer_wait(): EINTR (the freezer, every suspend attempt)
+ * retried and not a tick, other errors fatal, both bounds; timer_eintr=.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -780,6 +782,63 @@ int main(void)
 		CHECK(system(cmd) == 0);
 	}
 
+	/*
+	 * build-54: the timer child's wait. EINTR (the freezer's fake signal at
+	 * each suspend attempt) is retried and not a tick; any other error ends
+	 * the loop; the bounds: more than RR_EINTR_RUN_MAX in a row, more than
+	 * RR_EINTR_MAX in all.
+	 */
+	{
+		static struct rr_cycles s;
+		static const int fatal[] = { EBADF, EINVAL, EFAULT, ENOMEM, EPERM, -1 };
+		int ok;
+
+		memset(&s, 0, sizeof(s));
+		CHECK(rr_timer_wait(&s, 0) == RR_WAIT_TICK && s.eintr == 0 && s.eintr_run == 0);
+		/* the int16-sleepu case: one freeze at 111 s, the wait loop goes on */
+		CHECK(rr_timer_wait(&s, EINTR) == RR_WAIT_RETRY && s.eintr == 1 && s.eintr_run == 1);
+		CHECK(rr_timer_wait(&s, 0) == RR_WAIT_TICK && s.eintr == 1 && s.eintr_run == 0);
+		for (unsigned int i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) {
+			struct rr_cycles f = s;
+
+			CHECK(rr_timer_wait(&f, fatal[i]) == RR_WAIT_FAIL && f.eintr == 1 && f.eintr_run == 0);
+		}
+		/* exactly RR_EINTR_RUN_MAX in a row are retried; one more ends the loop */
+		memset(&s, 0, sizeof(s));
+		ok = 1;
+		for (unsigned int i = 0; i < RR_EINTR_RUN_MAX; i++)
+			ok &= rr_timer_wait(&s, EINTR) == RR_WAIT_RETRY;
+		CHECK(ok && s.eintr_run == RR_EINTR_RUN_MAX);
+		{
+			struct rr_cycles f = s;
+
+			CHECK(rr_timer_wait(&f, EINTR) == RR_WAIT_FAIL && f.eintr == RR_EINTR_RUN_MAX + 1);
+		}
+		/* a completed wait restarts the run, not the total */
+		CHECK(rr_timer_wait(&s, 0) == RR_WAIT_TICK && s.eintr_run == 0 && s.eintr == RR_EINTR_RUN_MAX);
+		CHECK(rr_timer_wait(&s, EINTR) == RR_WAIT_RETRY && s.eintr_run == 1);
+		/* many freezes with ticks between: retried up to RR_EINTR_MAX in all */
+		memset(&s, 0, sizeof(s));
+		ok = 1;
+		for (unsigned int i = 0; i < 2 * RR_EINTR_MAX && s.eintr < RR_EINTR_MAX; i++) {
+			ok &= rr_timer_wait(&s, EINTR) == RR_WAIT_RETRY;
+			if (s.eintr % 7 == 0)
+				ok &= rr_timer_wait(&s, 0) == RR_WAIT_TICK;
+		}
+		CHECK(ok && s.eintr == RR_EINTR_MAX && s.eintr_run < 7);
+		CHECK(rr_timer_wait(&s, 0) == RR_WAIT_TICK);
+		CHECK(rr_timer_wait(&s, EINTR) == RR_WAIT_FAIL && s.eintr == RR_EINTR_MAX + 1);
+		/* the bounds stay far above a real run: 900 s of attempts every 10 ms */
+		CHECK(RR_EINTR_MAX > 900U * 100U && RR_EINTR_RUN_MAX >= 20000U);
+		/* the count is in line 2 */
+		memset(&s, 0, sizeof(s));
+		memset(&ev, 0, sizeof(ev));
+		ev.reason = "deadline";
+		s.eintr = 3;
+		rr_ev_format2(l2, sizeof(l2), &ev, &s);
+		CHECK(strstr(l2, " transients=0 timer_eintr=3 older=none") != NULL);
+	}
+
 	/* the lines: the pass case, then the worst case under the kmsg limit */
 	rtc_run(&m, 365000, DEEP, 1, RR_RTC_IRQ_NAME);
 	memset(&ev, 0, sizeof(ev));
@@ -802,6 +861,7 @@ int main(void)
 	CHECK(strstr(l1, "verdict=PASS ") && strstr(l1, "single/deep-slept") &&
 	      strstr(l1, "irq_name=s2mps18-irq") && strstr(l1, "last_mode=deep") && !strchr(l1, '\n'));
 	CHECK(strstr(l2, "older=[single/deep-slept") && !strchr(l2, '\n'));
+	CHECK(strstr(l2, " timer_eintr=0 older=") != NULL);
 	for (char *p = l1; *p; p++)
 		CHECK(*p >= 0x20 && *p < 0x7f);
 
@@ -828,7 +888,7 @@ int main(void)
 		s.n = ~0U;
 		s.sum_gap_us = ~0ULL;
 		s.pending = 1;
-		s.clock_rejects = s.transients = ~0U;
+		s.clock_rejects = s.transients = s.eintr = s.eintr_run = ~0U;
 		for (int i = 0; i < RR_RING; i++) {
 			struct rr_cycle *c = &s.ring[i];
 

@@ -14,7 +14,10 @@
  * handler reports each alarm) and CLOCK_BOOTTIME minus CLOCK_MONOTONIC
  * (grows only while timekeeping is suspended: deep sleep AND s2idle, whose
  * tick_freeze() suspends it too), read between two MONOTONIC reads so that
- * a delayed read is rejected (rr_clock_sample()). A window between two ticks
+ * a delayed read is rejected (rr_clock_sample()). build-54: a wait the
+ * freezer interrupts (EINTR, about once per suspend attempt) is retried,
+ * not fatal, and counted (rr_timer_wait(); line 2 timer_eintr=). A window
+ * between two ticks
  * that holds exactly one pm_suspend() and exactly one platform outcome is
  * one complete cycle: its suspended time is the exact gap growth, its start
  * is at most (tick after) - (suspended time). Anything else (two cycles in
@@ -184,6 +187,8 @@ struct rr_cycles {
 	unsigned long long sum_gap_us;		/* over the closed windows */
 	unsigned int clock_rejects;		/* clock reads rejected (rr_clock_sample) */
 	unsigned int transients;		/* gap growths disproven by a later sample */
+	unsigned int eintr;			/* timer waits ended by EINTR (rr_timer_wait()) */
+	unsigned int eintr_run;			/* of them in a row, no completed wait between */
 	struct rr_cycle ring[RR_RING];		/* ring[(n - 1) % RR_RING] = the newest */
 };
 
@@ -343,6 +348,41 @@ static struct rr_cycle *rr_cycles_tick(struct rr_cycles *s, const struct rr_coun
 	s->base_t = t;
 	s->pending = 0;
 	return y;
+}
+
+/* ------------------------------------------------ the timer's waits --- */
+/*
+ * build-54: the timer child's 100 ms wait (epoll_wait() on the deadline
+ * alarm; nanosleep() where the alarm is not armed). Every suspend attempt
+ * freezes user space, and the freezer wakes a task sleeping in epoll_wait()
+ * with a fake signal: ep_poll() returns plain -EINTR, which is not restarted
+ * (nanosleep() is, through its restart_block). Builds 42-47 took that EINTR
+ * as fatal (TIMER_SLEEP_ERROR) and restarted the phone at Android's first
+ * suspend attempt (int16-sleepu, 2026-11-19: reason=5 errno=4 at 111 s).
+ * An EINTR is now retried: the caller goes straight back to its deadline
+ * check, so the deadline is never missed, and it is not a 100 ms tick (a
+ * burst of freezes must not trip the tick bound early). @error: the wait's
+ * errno, 0 if it completed (timeout or alarm). Bounded, so the loop keeps a
+ * clock-independent end: more than RR_EINTR_RUN_MAX EINTRs in a row or
+ * RR_EINTR_MAX in all end it (TIMER_SLEEP_ERROR, errno EINTR). A suspend
+ * attempt gives about one; 900 s (the longest deadline) of attempts every
+ * 10 ms would be 90000 in all.
+ */
+#define RR_EINTR_RUN_MAX	20000U
+#define RR_EINTR_MAX		200000U
+enum rr_wait { RR_WAIT_TICK, RR_WAIT_RETRY, RR_WAIT_FAIL };
+
+static enum rr_wait rr_timer_wait(struct rr_cycles *s, int error)
+{
+	if (!error) {
+		s->eintr_run = 0;
+		return RR_WAIT_TICK;
+	}
+	if (error != EINTR)
+		return RR_WAIT_FAIL;
+	s->eintr++;
+	s->eintr_run++;
+	return s->eintr_run > RR_EINTR_RUN_MAX || s->eintr > RR_EINTR_MAX ? RR_WAIT_FAIL : RR_WAIT_RETRY;
 }
 
 /* ------------------------------------------------- text helpers ----- */
@@ -581,11 +621,12 @@ static int rr_ev_format2(char *out, size_t n, const struct rr_sleep_evidence *ev
 	int len = snprintf(out, n,
 		"crownlte-diag: sleep_ok evidence 2: boottime_ms=%llu monotonic_ms=%llu suspended_ms=%llu "
 		"cycles_suspended_ms=%llu pending=%d suspend_success=%s suspend_fail=%s last_failed_dev=%s "
-		"last_failed_errno=%s last_failed_step=%s pmsg=%d rtc0=%s clock_rejects=%u transients=%u older=",
+		"last_failed_errno=%s last_failed_step=%s pmsg=%d rtc0=%s clock_rejects=%u transients=%u "
+		"timer_eintr=%u older=",
 		ev->boot_ms, ev->mono_ms, ev->boot_ms >= ev->mono_ms ? ev->boot_ms - ev->mono_ms : 0,
 		s->sum_gap_us / 1000ULL, ev->pending || s->pending, ev->success, ev->fail,
 		ev->failed_dev, ev->failed_errno, ev->failed_step, ev->pmsg, ev->rtc_name,
-		s->clock_rejects, s->transients);
+		s->clock_rejects, s->transients, s->eintr);
 
 	for (unsigned int i = 2; i <= RR_RING && i <= s->n && len > 0 && (size_t)len < n; i++) {
 		const struct rr_cycle *y = &s->ring[(s->n - i) % RR_RING];

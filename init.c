@@ -60,6 +60,9 @@
  * arms a CLOCK_BOOTTIME_ALARM at the deadline, which wakes the system for
  * the restart where alarmtimer has a wake-capable RTC (the S-RTC DTBs);
  * elsewhere the restart waits for the next wake (press Power).
+ * build-54: each suspend attempt freezes the timer child, and its wait
+ * returns EINTR; that is retried (back to the deadline check, not a tick),
+ * not a restart reason (rr_timer_wait() in romram-sleep-evidence.h).
  */
 #ifdef RR_SLEEP_OK
 #include <stdint.h>
@@ -697,9 +700,14 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
                 if (ep >= 0) {
                         struct epoll_event ev;
                         int n = epoll_wait(ep, &ev, 1, 100);
+                        int wait_error = n < 0 ? errno : 0;
+                        enum rr_wait outcome = rr_timer_wait(&timer_cycles, wait_error);
 
-                        if (n < 0) {
-                                error = errno;
+                        /* EINTR: the freezer (a suspend attempt); check again, no tick */
+                        if (outcome == RR_WAIT_RETRY)
+                                continue;
+                        if (outcome == RR_WAIT_FAIL) {
+                                error = wait_error;
                                 reason = TIMER_SLEEP_ERROR;
                                 break;
                         }
@@ -715,9 +723,16 @@ static void timer_child(int fd, const struct timespec *start, int clock_failed)
 #endif
                 if (nanosleep(&delay, NULL)) {
                         error = errno;
+#ifdef RR_SLEEP_OK
+                        if (rr_timer_wait(&timer_cycles, error) == RR_WAIT_RETRY)
+                                continue;
+#endif
                         reason = TIMER_SLEEP_ERROR;
                         break;
                 }
+#ifdef RR_SLEEP_OK
+                (void)rr_timer_wait(&timer_cycles, 0);
+#endif
                 ticks++;
         }
 #ifdef RR_SLEEP_OK
