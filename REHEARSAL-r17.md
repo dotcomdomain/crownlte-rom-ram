@@ -1,0 +1,150 @@
+# Round 17 harness: real-device and Windows rehearsal (plan; not run)
+
+Sol 6.2 R10c asked for this before any further trial (sleep or M1). The mocks of
+`run-trial-test.sh` model the phone and Windows; this plan checks the same things on the real
+phone (4.9 Lineage, mksh, toybox) and on the PC. **Nothing here runs without the owner's
+approval**; the owner is present for part C.
+
+Rules for parts A and B:
+- **No RECOVERY write.** Every phone step uses a rehearsal copy of `rt-op.sh` (A0) whose device
+  paths all point into `/data/local/tmp/rt-rh/`. The partition path becomes a scratch file there.
+- **No `reboot recovery`.** The only real reboot is a normal one (A7). It boots BOOT, the normal
+  4.9 system.
+- **Logging:** every step logs to `rehearsal-<date>/` on the PC, and every command and its
+  output is kept.
+- **Any unexpected result stops the rehearsal.** It is reported; nothing is improvised.
+
+## A. The phone (scratch files only)
+
+A0. **Setup.**
+- Push the installed `rt-op.sh` to `/data/local/tmp/rt-rh/rt-op.sh` and check its sha256.
+- Make the rehearsal copy on the PC with `sed`. It maps:
+  - `D`, `J`, `M` and `PRIV` into `/data/local/tmp/rt-rh/`;
+  - `T` to `/data/local/tmp/rt-rh/fake-recovery.img`;
+  - `RB` to `/data/local/tmp/rt-rh/fake-reboot.sh`, which only logs.
+- Push the copy and check it:
+  - `grep -n '/dev/block\|^RB=reboot' rt-rh-op.sh` prints nothing;
+  - `grep -n 'rt-rh' rt-rh-op.sh` shows every path line.
+- Read back its sha256 on the phone.
+
+A1. **Primitives** (mksh R59, toybox), one line each, output kept:
+- `ln -s` exclusivity: 20 rounds, each starting 6 background `ln -s "$i:x" lk` at once. Exactly one
+  `ln` succeeds per round, and `readlink lk` names it.
+- An `ln -s` over an existing dangling symlink fails, and `rm -f` removes a symlink in one step.
+- `setsid sh -c 'sleep 30 & sleep 2' &`: when the leader exits, `kill -0 -- -<pgid>` still
+  succeeds while the background sleep lives, and fails after it.
+- toybox details:
+  - `tail -n 4 | grep -qxF -- <line>`;
+  - `sha256sum` output is exactly `<64 hex>  <path>`;
+  - `dd conv=fsync` to a scratch file;
+  - `cp`, `chmod 700`, `mkdir -p`, `rm -rf`;
+  - `read -r` on an unterminated last line returns non-zero with the text kept;
+  - `set -f; set -- $line` splits on single spaces.
+
+A2. **Competing claims.**
+- In a fresh rehearsal journal (`rt-rh-op.sh init <id>`), dispatch two restores, `a` then `b`, with
+  a scratch source of the right hash.
+- Launch both execs at the same instant, 10 times.
+- Each time: exactly one `start`, never `a`'s; `a` ends `failed superseded`, `cancelled` or
+  `rejected busy`.
+- `rt-rh-op.sh state` shows `clear` after each round.
+
+A3. **A killed writer whose process group lives on.**
+- Make the scratch `dd` slow: a 1 GiB source written with `bs=4k`.
+- Kill -9 only the `rt-rh-op.sh` shell, not its group.
+- While its `dd` runs:
+  - `state` shows the op `running`;
+  - a second exec is `rejected busy`;
+  - `abandon` is refused (writer alive).
+- After the `dd` ends: `dead`, `abandon` works, and the next exec breaks the stale lock.
+
+A4. **Lock crash windows.**
+- The owner is published with the lock in one `ln -s`, and released by one `rm`, so there is no
+  window between creating the lock and publishing its pid, nor between removing the pid and
+  removing the lock.
+- On the device:
+  - a lock left by a dead pid (created by hand) is broken;
+  - a lock whose target is not a pid stays busy;
+  - a stale `.brk` stays busy (fails closed);
+  - each is removed by hand afterwards (literal paths).
+
+A5. **Terminal journal failures.**
+- `chattr +i` the rehearsal journal (toybox `chattr`; if the filesystem refuses, record that and
+  skip) at three moments:
+  - before `dispatch`: refused, nothing launched;
+  - after `start`, during a slow scratch `dd`: the write completes, no `done` appears, the op
+    stays open and becomes `dead`;
+  - before `requested` of a reboot op: `failed journal` is attempted and the fake reboot is
+    never called.
+- `chattr -i` afterwards.
+
+A6. **Damage.**
+- Append each damaged-line form of the test suite to a copy of the rehearsal journal:
+  - a truncated verb;
+  - a confirm on the same boot;
+  - an unterminated last line;
+  - a boot going back;
+  - a dispatch id reused.
+- `state` must say `damaged` each time. A missing journal with its marker present must say
+  `damaged`; without the marker, `uninitialized`.
+
+A7. **A delayed request across a normal reboot.**
+- In the rehearsal journal, dispatch a `reboot-recovery` op on boot B0 and do NOT launch it.
+- Normal reboot: `adb -s <SERIAL> reboot`.
+- On B1:
+  - launch the B0 dispatch's exec; it must journal `failed reboot-recovery stale-boot` (or
+    `rejected`) and the fake reboot must log nothing;
+  - `state` treats the B0 dispatch as dead, and an earlier `requested` entry (made with the fake
+    reboot) as `reboot-happened`, closed by `confirm`.
+
+## B. Windows (the PC; no phone needed)
+
+B1. **Survivor identification.**
+- Run the supervisor (a copy of `run-trial.sh`'s `cap_start` / `sup_result` in a scratch script)
+  over a PowerShell stub that:
+  - opens the serial adapter's COM port;
+  - writes with no reader (or `Start-Sleep` in a `try`/`finally` that never finishes);
+  - starts a child `ping -t`.
+- At the deadline:
+  - one `taskkill /PID <its Windows pid> /T /F`, never a bash pid;
+  - the record names the Windows pids of any survivors;
+  - `tasklist` agrees.
+
+B2. **COM reopen.**
+- After B1 (and after ending any survivor by its Windows pid), the installed
+  `romram-capture.ps1` opens the same COM port at once.
+- If it cannot, record the time until it can: the run sheet's "end the survivor before the next
+  attempt" rule depends on it.
+
+B3. **Private copies.** One `run-trial.sh` dry start with a phone that is absent: it refuses in
+the preflight; check that it left no `rt-cap.*` directory in `%TEMP%`.
+
+## C. Attended end-to-end rehearsal (owner present; not M1)
+
+C1. **Pack.** A pack that has run before and returns by itself: `modem-m0-r8` (warm PASS
+2026-11-19).
+- `restore-after-hang.sh --init-journal` once, right after a normal reboot, over a verified normal
+  RECOVERY.
+- Then the agent's full pre-check, including `--status`.
+
+C2. **Run.** `run-trial.sh <copy of modem-m0-r8> 600 romram-capture.ps1 <its recovery.img sha256>`
+with `EXPECT_CAP_SHA256` set. Watch:
+- the dispatch, start, done and requested lines of the phone journal;
+- the supervisor record;
+- the return;
+- the confirm and restore lines.
+
+C3. **Independent read-back.** After rc 0:
+- `sha256sum /dev/block/by-name/RECOVERY`;
+- a second path: `dd if=/dev/block/by-name/RECOVERY bs=4194304 | sha256sum`;
+- both read as root over the USB serial.
+
+Both must be `8763860c…`, and `--status` must say nothing is open. Keep the journal
+(`journal-tail.txt`) and every log.
+
+C4. **Interruption.** One more run of the same pack, with `kill -TERM` sent to `run-trial.sh` (not
+to its children) during the flash write.
+- It must finish the write, restore, verify, and exit 143.
+- The journal must show `done flash`, then a `done restore`, and nothing open.
+
+Only after A, B and C pass do the sleep trials and M1 resume.
