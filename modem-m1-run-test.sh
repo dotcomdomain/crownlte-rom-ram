@@ -31,6 +31,10 @@ shell)
 	c="${*:2}"
 	case "$c" in
 	"cat /proc/sys/kernel/random/boot_id") cat "$P/boot" ;;
+	# (R15) the whole journal, its end marker only after a good read; appends confirmed with @rtj-ok
+	*"if [ -f $J ]; then cat $J && printf"*) if [ -f "$P/journal" ]; then cat "$P/journal"; printf '\n@rtj-end\n'; else echo @rtj-missing; fi ;;
+	*"echo \""*"\" >> $J && sync && echo @rtj-ok"*) l=${c#*echo \"}; l=${l%%\" >> *}; echo "$l" >> "$P/journal"; echo @rtj-ok ;;
+	# the round-14 forms (so this test can also be run against the round-14 library)
 	*"tail -n 80 $J"*) touch "$P/journal"; tail -n 80 "$P/journal"; echo @rtj-end ;;
 	*"echo \""*"\" >> $J && sync"*) l=${c#*echo \"}; l=${l%%\" >> *}; echo "$l" >> "$P/journal" ;;
 	*"kill -0 "*"echo alive="*) p=${c#*kill -0 }; p=${p%% *}; kill -0 "$p" 2>/dev/null && echo alive=0 || echo alive=1 ;;
@@ -38,7 +42,12 @@ shell)
 	*"setsid sh /data/local/tmp/rt-op.sh restore "*)
 		a=${c#*rt-op.sh restore }; a=${a%% </dev/null*}; read -r id src sha <<< "$a"
 		echo dd >> "$P/dd.log"
-		( echo "$id restore start $BASHPID $(cat "$P/boot")" >> "$P/journal"; sleep 0.3
+		# (R15) like rt-op.sh: a restore cancels the other open dispatches first
+		( grep " dispatched " "$P/journal" | while read -r i o _ _; do
+			[ "$i" = "$id" ] && continue
+			grep -q "^$i $o \(start\|done\|failed\|cancelled\|abandoned\)" "$P/journal" || echo "$i $o cancelled $id" >> "$P/journal"
+		  done
+		  echo "$id restore start $BASHPID $(cat "$P/boot")" >> "$P/journal"; sleep 0.3
 		  if [ "$(cat "$P/bright")" = "$sha" ]; then
 			[ -e "$P/dd_works" ] && cp "$P/bright" "$P/recovery"
 			echo "$id restore done $(cat "$P/recovery")" >> "$P/journal"
@@ -87,6 +96,11 @@ uncertain)	# a flash whose writer never ends (within the test)
 	sleep 60 > /dev/null 2>&1 < /dev/null &
 	echo "x-f flash start $! $(cat "$P/boot")" >> "$P/journal"
 	exit 3 ;;
+diesdispatched)	# (R15 B1) killed after journaling a flash dispatch whose launch may still arrive
+	echo "12:00:00 flash-start" >> "$D/trial-progress.log"
+	cp "$P/bright" "$P/recovery"
+	echo "x-f flash dispatched $(cat "$P/boot")" >> "$P/journal"
+	exit 143 ;;
 pending)	# a reboot request that may still be pending on this boot
 	echo "x reboot pending $(cat "$P/boot")" >> "$P/journal"; exit 3 ;;
 indeterminate) cp "$P/bright" "$P/recovery"; exit 6 ;;	# restored; boot id unreadable
@@ -355,6 +369,10 @@ T=dies-mid-flash; mkphone diesmidflash; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 143 ] && last | grep -qF "RESULT: rc=143; $VERIFIED_OK"' "in-flight flash not awaited / not restored (rc $RC): $(last)"
 jl() { grep -n -- "$1" "$P/journal" | head -1 | cut -d: -f1; }
 check '[ "$(ndd)" = 1 ] && [ -n "$(jl " restore start ")" ] && [ "$(jl "x-f flash done")" -lt "$(jl " restore start ")" ]' "the restore did not follow the flash's end: $(tr "\n" "|" < "$P/journal")"
+# (R15 B1) an open dispatch with RECOVERY still normal is not "verified": a journaled restore
+# (which cancels the dispatch on the phone) is written first
+T=dies-dispatched; mkphone diesdispatched; touch "$P/dd_works"; runw M1_GO=1
+check '[ $RC = 143 ] && last | grep -qF "RESULT: rc=143; $VERIFIED_OK" && [ "$(ndd)" = 1 ] && has "x-f flash dispatched on this boot without a start: a restore cancels it"' "an open dispatch taken as verified (rc $RC, $(ndd) writes): $(last)"
 T=write-uncertain; mkphone uncertain; TOPW=3 runw M1_GO=1
 check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (the phone journal shows a write in flight or unfinished, or a reboot pending)"' "uncertain write (rc $RC): $(last)"
 check '[ "$(ndd)" = 0 ] && has "is still running"' "written while a write ran"
