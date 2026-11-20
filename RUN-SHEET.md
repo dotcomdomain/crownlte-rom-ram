@@ -1891,6 +1891,12 @@ While the phone sleeps:
      - The attempt also needs launch evidence: `done bytes=` above 0, `probeSent=True`, and the
        device's own `ROMRAM container outer_pid=... started` record in this attempt's
        `serial-ready.bin`.
+     - (Round 16) The capture is supervised: past 470 + 15 s, `run-trial.sh` logs `capture timed
+       out after <n>s`, requests termination of the capture's process tree, waits at most 5 s,
+       and goes on with the RECOVERY steps; that is rc 5. If it logs `capture still running ...:
+       left alone`, end that PowerShell (`taskkill /PID <pid> /T /F`) before the next attempt: it
+       holds the serial port. An optional 4th argument (or `EXPECT_IMG_SHA256`) names the
+       expected `recovery.img` sha256; `EXPECT_CAP_SHA256` the capture script's.
      - Exit status (the last line of `run.log`, `run-trial exit <n>`):
 
        | rc | Meaning | RECOVERY |
