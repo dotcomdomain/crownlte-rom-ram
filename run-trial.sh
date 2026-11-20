@@ -27,22 +27,29 @@
 #      grace period), or the 4.9 boot id did not change after the return: nothing is restored
 #      under a reboot that may still happen; only a new boot ends it
 #      (restore-after-hang.sh --reboot-first <id>)
-#   4  the trial did not run: the reboot request was refused definitely before the reboot was
-#      issued (rt-op.sh refused it, it never started and the restore cancelled it, or the reboot
-#      command itself failed); RECOVERY restored and verified
+#   4  the trial did not run: the reboot request was refused definitely before the reboot
+#      command was started (rt-op.sh refused it, or it never started and the restore cancelled
+#      it); RECOVERY restored and verified. (R17b e) A reboot command that started and then
+#      failed or was killed may have queued the reboot: that is rc 3 (TRIAL INDETERMINATE)
 #   5  the capture failed, timed out or shows no launch evidence; RECOVERY restored and verified
 #   6  indeterminate: the 4.9 boot id after the return was unreadable, so the new boot cannot be
 #      confirmed; RECOVERY is then NOT restored (RECOVERY STILL ARMED). Precedence: 4, then 6,
 #      then 5 (an unknown return identity outranks a failed capture)
 #   129/130/143  interrupted by HUP/INT/TERM. A signal is deferred while a write or the reboot
 #      request is in flight and consumed after the restore: then the signal's status, unless
-#      RECOVERY is not verified (2, 3 and 6 stay)
+#      RECOVERY is not verified (2, 3 and 6 stay). (R17b) Once the reboot op was launched, a
+#      signal does not end the run: the capture is stopped, the phone is followed through its
+#      reboot and return, and RECOVERY is restored and verified as usual (or 2, 3, 6 as usual).
+#      A SECOND signal (during the reboot step or after it) stops at once: the exit restore runs
+#      only where the journal allows it, and if RECOVERY is not verified the exit status is 3
+#      with a "RECOVERY MAY BE ARMED" line naming the run sheet step and the reboot's journal id
 #
 # (R14-R17) The phone's rt-op.sh is the one authority over RECOVERY writes AND reboot requests
 # (rt-journal.sh is its PC side): each op is dispatched with a fresh nonce, journaled before its
 # launch, admitted on the phone under a lock against the current boot, and its result comes only
 # from the phone's journal and validator; a write counts only when this script's own RECOVERY
-# read-back matches. The reboot is the rt-op.sh op reboot-recovery, bound to the boot the trial
+# read-back matches, (R17b) inside a fenced verification (rt-journal.sh rtj_verify: under the
+# phone's lock, nothing dispatched or open, the journal unchanged around the read-back). The reboot is the rt-op.sh op reboot-recovery, bound to the boot the trial
 # was armed on. Every adb call is bounded (timeout -k), every wait has an elapsed-time deadline.
 # Steps are also appended to <trial-dir>/trial-progress.log on the PC.
 # (R16-R17, capture-loss 16.2) The capture is launched and supervised by a background supervisor
@@ -53,8 +60,14 @@
 # happens later; a surviving capture's files are snapshotted (*.at-stop.*) and only the snapshot
 # is judged. The journal, the reboot request, the return wait and the RECOVERY restore are
 # unchanged by it.
+# (R17b, Sol R11c f) A capture counts as ended only when its whole Windows process tree has
+# exited: the supervisor follows the tree by Windows pid (Win32_Process ParentProcessId, each child
+# no older than its parent), snapshotted while the capture runs and again at its end. A member
+# still running when the capture exits (a native child MSYS does not see) is terminated by its
+# Windows pid and reported, and the capture is a failure (rc 5); so is a tree that cannot be
+# checked (no Windows pid, or the process query failed).
 # RUN_TRIAL_ADB, RUN_TRIAL_PS, RUN_TRIAL_CYGPATH, RUN_TRIAL_REBOOT_GRACE, RUN_TRIAL_TOOLS,
-# RUN_TRIAL_TASKKILL, RUN_TRIAL_WINPROC, RTJ_OPWAIT and RTJ_POLL exist for the host test
+# RUN_TRIAL_TASKKILL, RUN_TRIAL_WINPROC, RUN_TRIAL_WINPS, RTJ_OPWAIT and RTJ_POLL exist for the host test
 # (run-trial-test.sh); leave
 # them unset.
 set -u
@@ -68,6 +81,8 @@ TK=${RUN_TRIAL_TASKKILL:-taskkill.exe}
 WINPROC=${RUN_TRIAL_WINPROC:-/proc}	# where <pid>/winpid gives a process's Windows pid
 CAP_MARGIN=15	# the capture deadline: capture-seconds + this, from the capture's start
 CAP_GRACE=5	# after the termination request, wait at most this long for the capture to exit
+CAP_SNAP=10	# (R17b f) while the capture runs, its Windows process tree is snapshotted this often
+WINPS=${RUN_TRIAL_WINPS:-}	# the test's process query; else PowerShell CIM (Win32_Process)
 # The phone by its USB serial: another adb device (an emulator, the NCM link of a trial) must never
 # receive these commands or make them fail with "more than one device".
 export ANDROID_SERIAL=${ANDROID_SERIAL:-PHONE_SERIAL}
@@ -126,11 +141,23 @@ P=$D/trial-progress.log
 progress() { echo "$(date +%H:%M:%S) $*" >> "$P"; }
 
 # ---- HUP/INT/TERM: deferred while a write or the reboot request is in flight --------------
-CRIT=; STOPSIG=; SUP=
+CRIT=; STOPSIG=; SUP=; REQ=0; NR=
 sigrc() { case $STOPSIG in HUP) echo 129 ;; INT) echo 130 ;; *) echo 143 ;; esac; }
 on_sig() {
   if [ -n "$CRIT" ]; then
-    [ -z "$STOPSIG" ] && log "interrupted ($1) during $CRIT: finishing it first"
+    # (R17b) after the reboot request, a second signal stops at once (on_exit: RECOVERY MAY BE
+    # ARMED unless its restore verifies); the first one is deferred through the return
+    if { [ "$CRIT" = return ] || [ "$CRIT" = reboot ]; } && [ -n "$STOPSIG" ]; then
+      STOPSIG=$1
+      log "interrupted again ($1) during the reboot step: stopping now, without following the phone's return"
+      exit "$(sigrc)"
+    fi
+    if [ -z "$STOPSIG" ]; then
+      case $CRIT in
+      return) log "interrupted ($1) after the reboot request: following the phone through its reboot and return to restore RECOVERY first (the capture is stopped; a second signal stops at once, RECOVERY MAY BE ARMED)" ;;
+      *) log "interrupted ($1) during $CRIT: finishing it first" ;;
+      esac
+    fi
     STOPSIG=$1; return
   fi
   STOPSIG=$1
@@ -161,8 +188,8 @@ BOOT0=$(boot_id)
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "refused: rt-op.sh could not be placed on the phone"; exit 1; }
 # the journal: valid, initialized, and nothing open (checked before RECOVERY is read)
 rtj_ready "$BOOT0" || { log "refused: $RTJ_WHY (resolve it first: run sheet, restore-after-hang.sh)"; exit 1; }
-RH0=$(rtj_recovery_sha)
-[ "$RH0" = "$RESTORE" ] || { log "refused: RECOVERY is not the normal image before the trial (${RH0:-unreadable}); restore it first"; exit 1; }
+# (R17b) fenced: under the phone's lock, nothing dispatched or open, own read-back in between
+rtj_verify "$BOOT0" "$RESTORE" || { log "refused: RECOVERY is not the normal image before the trial (not verified: $RTJ_WHY); restore it first"; exit 1; }
 bright_ok || { log "refused: $BRIGHT on the phone is missing or not the normal image; re-stage it first"; exit 1; }
 
 log "push"
@@ -225,21 +252,86 @@ cap_tree() {
   CAPTREE=$all
 }
 winpid() { local w=; read -r w 2>/dev/null < "$WINPROC/$1/winpid"; echo "$w"; }
+# (R17b f) the Windows process table: "<pid> <parent pid> <creation (FILETIME)>" lines; 1: no answer
+winps() {
+  local o
+  if [ -n "$WINPS" ]; then o=$(timeout -k 2 20 "$WINPS" 2>/dev/null) || return 1
+  else o=$(timeout -k 2 30 "$PSH" -NoProfile -NonInteractive -Command 'Get-CimInstance Win32_Process | ForEach-Object { "{0} {1} {2}" -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.ToFileTimeUtc() }' 2>/dev/null) || return 1
+    [ -n "$o" ] || return 1; fi	# a real Windows table is never empty
+  printf '%s\n' "${o//$'\r'/}"
+}
+wsnap() { WSNAP=$(winps); }	# the query's own status (an empty table is an answer)
+# wtree: WTREE = from WSNAP, every process ("<pid>:<creation>") descending from the capture's
+# Windows pid w (creation wc) or from a member already seen; a child no older than its parent (a
+# reused pid is not followed). The capture's own entry is not a member.
+wtree() {
+  local nodes=" $w:${wc:-0} $seen " found= more=1 pid pp cr x
+  while [ "$more" = 1 ]; do
+    more=0
+    while read -r pid pp cr; do
+      [[ $pid =~ ^[0-9]+$ && $pp =~ ^[0-9]+$ && $cr =~ ^[0-9]+$ ]] || continue
+      [[ $nodes == *" $pid:$cr "* ]] && continue
+      for x in $nodes; do
+        if [ "$pp" = "${x%%:*}" ] && [ "$cr" -ge "${x#*:}" ]; then nodes+="$pid:$cr "; found+=" $pid:$cr"; more=1; break; fi
+      done
+    done <<< "$WSNAP"
+  done
+  WTREE=$found
+}
+# wtrack: wc (from the first snapshot that has w) and seen (every member found so far)
+wtrack() {
+  local l x
+  if [ -z "$wc" ]; then while read -r l; do set -f; set -- $l; set +f; [ "${1:-}" = "$w" ] && { wc=${3:-}; break; }; done <<< "$WSNAP"; fi
+  wtree; for x in $WTREE; do [[ " $seen " == *" $x "* ]] || seen+=" $x"; done
+}
+# walive: WALIVE = the Windows pids of the members (seen, or found now) still in WSNAP
+walive() {
+  local x; WALIVE=
+  wtrack
+  for x in $seen; do
+    grep -qx -- "${x%%:*} [0-9]* ${x#*:}" <<< "$WSNAP" && [[ " $WALIVE " != *" ${x%%:*} "* ]] && WALIVE+=" ${x%%:*}"
+  done
+  WALIVE=${WALIVE# }
+}
 SUPF=$D/supervisor.log
 # The supervisor (a background subshell) launches the capture, owns it, and writes to SUPF:
 #   launch <pid> <windows pid|->       the capture started
 #   exit <rc> <seconds>                it exited before its deadline
 #   timeout <seconds> | stop           the deadline passed with it running | the runner asked
 #   winpid <windows pid|->             the capture's Windows pid (taskkill gets only this)
-#   stopped | survivor <pids> windows <windows pids|unknown>   after the termination request
+#   tree clear | tree <windows pids> | tree unknown   (R17b f) its Windows process tree after it
+#                                      exited or was stopped: nothing left, members still running
+#                                      (each then terminated by its Windows pid), or not checkable
+#   stopped | survivor <pids|-> windows <windows pids|unknown>   after the termination request
 cap_start() {
   (
     trap - EXIT; trap '' HUP INT; stop=0; trap 'stop=1' TERM
     "$PSH" -NoProfile -ExecutionPolicy Bypass -File "$($CYG -w "$CAPX")" -Seconds "$SECS" -Out "$WD\\serial-ready.bin" > "$D/capture.log" 2>&1 &
-    cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); w=$(winpid "$cp")
+    cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); w=$(winpid "$cp"); wc=; seen=; ns=$((SECONDS + 1))
     echo "launch $cp ${w:--}" >> "$SUPF"
-    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do sleep 0.2; done
-    if ! kill -0 "$cp" 2>/dev/null; then wait "$cp"; echo "exit $? $((SECONDS - t0))" >> "$SUPF"; exit 0; fi
+    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do
+      # (R17b f) the Windows tree while it runs: a child that ends before the end keeps its children linked
+      if [ "$SECONDS" -ge "$ns" ]; then ns=$((SECONDS + CAP_SNAP)); [ -n "$w" ] || w=$(winpid "$cp"); [ -n "$w" ] && wsnap && wtrack; fi
+      sleep 0.2
+    done
+    if ! kill -0 "$cp" 2>/dev/null; then
+      wait "$cp"; echo "exit $? $((SECONDS - t0))" >> "$SUPF"
+      # (R17b f) it ended only when its whole Windows process tree has exited
+      [ -n "$w" ] || w=$(winpid "$cp")
+      if [ -z "$w" ] || ! wsnap; then echo "tree unknown" >> "$SUPF"; exit 0; fi
+      walive
+      [ -z "$WALIVE" ] && { echo "tree clear" >> "$SUPF"; exit 0; }
+      echo "tree $WALIVE" >> "$SUPF"
+      for x in $WALIVE; do timeout -k 1 3 "$TK" /PID "$x" /T /F > /dev/null 2>&1; done
+      g=$((SECONDS + CAP_GRACE))
+      while :; do
+        sleep 0.5
+        if wsnap; then walive; else WALIVE=unknown; fi
+        { [ -z "$WALIVE" ] || [ "$SECONDS" -ge "$g" ]; } && break
+      done
+      if [ -z "$WALIVE" ]; then echo "stopped" >> "$SUPF"; else echo "survivor - windows $WALIVE" >> "$SUPF"; fi
+      exit 0
+    fi
     if [ "$stop" = 1 ]; then echo "stop" >> "$SUPF"; else echo "timeout $((SECONDS - t0))" >> "$SUPF"; fi
     g=$((SECONDS + CAP_GRACE))
     cap_tree "$cp"; tree=$CAPTREE
@@ -248,13 +340,24 @@ cap_start() {
     echo "winpid ${w:--}" >> "$SUPF"
     [ -n "$w" ] && timeout -k 1 3 "$TK" /PID "$w" /T /F > /dev/null 2>&1
     kill -TERM $tree 2>/dev/null
+    # (R17b f) native members of its Windows tree that taskkill /T cannot reach any more (their
+    # parent gone): each by its own Windows pid
+    nat=unknown
+    if [ -n "$w" ] && wsnap; then
+      walive; nat=$WALIVE
+      for x in $nat; do timeout -k 1 3 "$TK" /PID "$x" /T /F > /dev/null 2>&1; done
+    fi
     while [ "$SECONDS" -lt "$g" ]; do
       left=; for p in $tree; do kill -0 "$p" 2>/dev/null && left+=" $p"; done
-      [ -z "$left" ] && break
+      if [ -n "$nat" ] && [ "$nat" != unknown ]; then if wsnap; then walive; nat=$WALIVE; else nat=unknown; fi; fi
+      [ -z "$left" ] && { [ -z "$nat" ] || [ "$nat" = unknown ]; } && break
       sleep 0.2
     done
     left=; wl=; for p in $tree; do kill -0 "$p" 2>/dev/null && { left+=" $p"; x=$(winpid "$p"); [ -n "$x" ] && wl+=" $x"; }; done
-    if [ -z "$left" ]; then wait "$cp" 2>/dev/null; echo "stopped" >> "$SUPF"; else echo "survivor${left} windows${wl:- unknown}" >> "$SUPF"; fi
+    if [ "$nat" = unknown ]; then echo "tree unknown" >> "$SUPF"
+    elif [ -n "$nat" ]; then echo "tree $nat" >> "$SUPF"; for x in $nat; do [[ " $wl " == *" $x "* ]] || wl+=" $x"; done
+    else echo "tree clear" >> "$SUPF"; fi
+    if [ -z "$left" ] && [ -z "${nat#unknown}" ]; then wait "$cp" 2>/dev/null; echo "stopped" >> "$SUPF"; else echo "survivor${left:- -} windows${wl:- unknown}" >> "$SUPF"; fi
     exit 0
   ) &
   SUP=$!; CAPT0=$SECONDS
@@ -266,13 +369,17 @@ sup_result() {
   while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 0.2; done
   if [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then log "capture supervisor did not finish in time (left alone)"; else [ -n "$SUP" ] && wait "$SUP" 2>/dev/null; fi
   SUP=
-  CAPEXIT=; CAPTO=; CAPEND=; CAPSURV=; CAPWIN=
+  CAPEXIT=; CAPTO=; CAPEND=; CAPSURV=; CAPWIN=; CAPSTOP=; CAPTREEUNK=; CAPNATIVE=
   while IFS= read -r l; do
     case "$l" in
     "launch "*|"winpid "*) CAPWIN=${l##* } ;;
     "exit "*) l=${l#exit }; CAPEXIT=${l%% *}; CAPEXT=${l##* } ;;
     "timeout "*) CAPTO=${l#timeout } ;;
-    stopped) CAPEND="exited after the termination request" ;;
+    stop) CAPSTOP=1 ;;
+    "tree unknown") CAPTREEUNK=1 ;;
+    "tree clear") ;;
+    "tree "*) CAPNATIVE=${l#tree } ;;
+    stopped) CAPEND="exited after the termination request${CAPTREEUNK:+ (its Windows process tree could not be checked)}" ;;
     "survivor "*) CAPSURV=${l#survivor }; CAPEND="still running ${CAP_GRACE}s after the termination request (Windows pid ${CAPWIN}; survivors: ${CAPSURV}): left alone" ;;
     esac
   done < "$SUPF" 2>/dev/null
@@ -281,7 +388,7 @@ sup_result() {
 cap_stop() {
   [ -n "$SUP" ] || return 0
   kill -TERM "$SUP" 2>/dev/null
-  sup_result $((SECONDS + CAP_GRACE + 8))
+  sup_result $((SECONDS + CAP_GRACE + 25))	# (R17b f) room for its Windows process queries
   [ -n "$CAPEND" ] && log "capture $CAPEND"
   isolate
 }
@@ -302,6 +409,10 @@ on_exit() {
     log "exit with the trial RECOVERY possibly flashed: trying to restore"
     # rc 2 (the phone did not return) and 6 (identity unknown) already mean RECOVERY STILL ARMED
     restore_recovery || { [ "$rc" = 2 ] || [ "$rc" = 6 ] || rc=3; }
+    # (R17b) interrupted after the reboot op was launched, and RECOVERY not verified here
+    if [ "$ARMED" = 1 ] && [ "$REQ" = 1 ] && [ -n "$STOPSIG" ] && [ "$rc" = 3 ]; then
+      log "RECOVERY MAY BE ARMED: this run was interrupted after the trial reboot $NR was launched on boot $BOOT0 and did not restore RECOVERY (exit 3). Run sheet, 'Interrupted after the reboot request': after window 1 has exited, run restore-after-hang.sh once the phone is back on 4.9 with a NEW boot id; while boot $BOOT0 is still up with the request pending, restore-after-hang.sh --reboot-first $NR"
+    fi
   fi
   # (R17 S78) a deferred signal is consumed here, after the restore and its verification
   if [ -n "$STOPSIG" ] && [ "$rc" != 2 ] && [ "$rc" != 3 ] && [ "$rc" != 6 ]; then
@@ -333,9 +444,9 @@ fi
 # (R15) a flash that has not started: the restore on exit cancels its open dispatch on the phone
 [ "$FRC" = 3 ] && { log "flash failed: $RTJ_WHY; the restore cancels it"; exit 1; }
 [ "$FRC" = 2 ] && { log "flash refused: $RTJ_WHY"; exit 1; }
-[ "$FRC" = 1 ] && { log "flash failed on the phone: $RTJ_FAIL"; exit 1; }
+[ "$FRC" = 1 ] && { log "flash failed on the phone: $RTJ_FAIL${RTJ_WHY:+ ($RTJ_WHY)}"; exit 1; }
 stop_if_asked
-RH=$RTJ_SHA	# the journal's hash, matched by this script's own read-back (rtj_dispatch)
+RH=$RTJ_SHA	# the journal's hash, verified fenced with this script's own read-back (rtj_dispatch)
 BH=$(rtj_hash /dev/block/by-name/BOOT)
 [ "$RH" = "$H" ] || { log "RECOVERY readback mismatch $RH"; exit 1; }
 log "RECOVERY=$RH BOOT=${BH:-unreadable}"
@@ -364,9 +475,13 @@ sleep 2
 # (or the request was refused definitely), nothing restores RECOVERY under it.
 CRIT=reboot; progress "reboot-start"
 NR=$(rtj_nonce "${RID}b")
+REQ=1	# from here the reboot op may be launched (a second signal may stop inside rtj_reboot)
 rtj_reboot reboot-recovery "$NR" "$BOOT0" write; RRC=$?
+[ "$RTJ_LAUNCHED" = 1 ] || REQ=0	# never launched: no reboot can come from it
 progress "reboot-done rc=$RRC${RTJ_REQ:+ ($RTJ_REQ)}"
-CRIT=
+# (R17b) after the request a signal is deferred through the return and the restore
+if [ "$RRC" = 0 ]; then CRIT=return; else CRIT=; fi
+[ "$RRC" = 0 ] && [ -n "$STOPSIG" ] && log "interrupted ($STOPSIG) during the reboot request, which was issued: following the phone through its reboot and return to restore RECOVERY first (the capture is stopped; a second signal stops at once, RECOVERY MAY BE ARMED)"
 refused_reboot() { # $1 why: definite, nothing was or will be issued
   log "TRIAL FAILED: reboot request refused ($1)"
   cap_stop
@@ -387,7 +502,6 @@ case $RRC in
      exit 3
    fi ;;
 esac
-stop_if_asked
 # (R13 S56, R14) the 4.9 transport must be gone (none, three polls in a row) within the grace
 # period; offline/unauthorized/unknown do not count. Polls are capped to the grace left.
 gone=0; nones=0
@@ -403,11 +517,10 @@ while :; do
 done
 if [ "$gone" = 0 ]; then
   B=$(boot_id)
-  # the phone's own record first: a reboot command that failed after "requested" is definite
-  if [ "$B" = "$BOOT0" ] && rtj_state "$BOOT0" "$NR" && [[ $RTJ_ID == "$NR failed "* ]]; then
-    RTJ_FAIL=${RTJ_ID#"$NR failed "}; refused_reboot "rt-op.sh: ${RTJ_FAIL%% *}"
-  fi
+  # (R17b e) a reboot command that failed after "requested" is NOT definite: it may have queued
+  # the reboot; the request stays open until a new boot
   if [ "$B" = "$BOOT0" ]; then
+    rtj_state "$BOOT0" "$NR" && [[ $RTJ_ID == *"last=reboot-cmd"* ]] && log "the phone's reboot command exited non-zero or was killed after the request ($RTJ_ID): the reboot may still happen"
     log "TRIAL INDETERMINATE: the reboot request may have been accepted, but the 4.9 boot $BOOT0 is still there after ${GRACE}s"
     cap_stop
     UNCERTAIN=1
@@ -417,11 +530,36 @@ if [ "$gone" = 0 ]; then
   log "reboot ambiguous: after ${GRACE}s the transport is '$st' and the boot id '${B:-unreadable}'; the capture goes on"
 fi
 CAPFAIL=
-sup_result $((CAPT0 + SECS + CAP_MARGIN + CAP_GRACE + 10))
+# (R17b) a deferred signal stops the capture now; the phone's return and the restore follow
+SDL=$((CAPT0 + SECS + CAP_MARGIN + CAP_GRACE + 40))	# (R17b f) room for its Windows process queries
+while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$SDL" ] && [ -z "$STOPSIG" ]; do sleep 0.2; done
+if [ -n "$STOPSIG" ] && [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then
+  log "interrupted ($STOPSIG): stopping the capture now; RECOVERY is restored after the phone's return"
+  progress "capture-stop signal"
+  cap_stop
+  CRCT=stopped; CAPFAIL="the capture was stopped by the signal ($STOPSIG)"
+else
+sup_result "$SDL"
 if [ -n "$CAPEXIT" ]; then
   CRCT=$CAPEXIT
   log "capture exited after ${CAPEXT}s, before its deadline (${SECS}s + ${CAP_MARGIN}s)"
   [ "$CAPEXIT" = 0 ] || CAPFAIL="capture script exited $CAPEXIT"
+  # (R17b f) and its whole Windows process tree must have exited with it
+  if [ -n "$CAPTREEUNK" ]; then
+    CAPFAIL="${CAPFAIL:+$CAPFAIL; }its Windows process tree could not be checked (no Windows pid, or the process query failed)"
+  elif [ -n "$CAPNATIVE" ]; then
+    log "capture: native child processes (Windows pids $CAPNATIVE) still running after it exited: terminated by Windows pid; ${CAPEND:-supervisor record incomplete}"
+    progress "capture-native $CAPNATIVE"
+    CAPFAIL="${CAPFAIL:+$CAPFAIL; }the capture exited with native child processes still running (Windows pids $CAPNATIVE; ${CAPEND:-supervisor record incomplete})"
+    isolate
+  fi
+elif [ -n "$CAPSTOP" ]; then
+  # (R17b) the supervisor itself was asked to stop (a TERM that reached it, not its deadline)
+  CRCT=stopped
+  log "capture stopped by a termination request to its supervisor (not its deadline): ${CAPEND:-supervisor record incomplete}"
+  progress "capture-stop request ${CAPEND:-unknown}"
+  CAPFAIL="the capture was stopped by a termination request (${CAPEND:-supervisor record incomplete})"
+  isolate
 else
   CRCT=timeout
   log "capture timed out after ${CAPTO:-?}s (deadline: ${SECS}s + ${CAP_MARGIN}s): requested termination of its process tree"
@@ -431,7 +569,7 @@ else
   CAPFAIL="capture timed out after ${CAPTO:-?}s (${CAPEND:-supervisor record incomplete})"
   isolate
 fi
-stop_if_asked
+fi
 CLINE=$(grep -a "done bytes=" "$CAPLOG" | tail -1 | tr -d '\r')
 log "capture done (rc $CRCT): $(tail -1 "$CAPLOG" | tr -d '\r')"
 if [ -z "$CAPFAIL" ]; then

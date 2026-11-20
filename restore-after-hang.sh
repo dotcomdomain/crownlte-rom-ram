@@ -19,7 +19,11 @@
 # dispatch (rt-op.sh cancels the dispatch under its lock: a late launch of it refuses).
 # Options:
 # --status            only reads: the journal state and RECOVERY's hash; exit 0 when nothing is
-#                     open and RECOVERY is the normal image (3 otherwise). It writes nothing.
+#                     open and RECOVERY is the normal image (3 otherwise). It writes nothing;
+#                     (R17b) its check is the fenced one (rt-op.sh verify takes the phone's lock).
+# (R17b) Every verification is fenced (rt-journal.sh rtj_verify: under the phone's lock, nothing
+# dispatched or open, this side's own read-back between two checks of the same journal). The
+# one exception is --init-journal: before the journal exists no op can be admitted at all.
 # --init-journal      the explicit first step on a phone: creates the journal (rt-op.sh init).
 #                     Refused when the journal or its init marker exists, or RECOVERY is not the
 #                     normal image. Run it only right after a normal reboot (run sheet).
@@ -113,9 +117,13 @@ if [ -n "$INIT" ]; then
 fi
 jstate
 if [ -n "$STATUS" ]; then
+  RTJ_WHY=
+  if [ "$RTJ_STATE" = clear ] && rtj_verify "$CB" "$RESTORE"; then
+    log "RECOVERY $RTJ_HASH (verified under the phone's lock)"
+    log "status: nothing open, RECOVERY the normal image"; exit 0
+  fi
   RH=$(rtj_recovery_sha)
-  log "RECOVERY ${RH:-unreadable (no checked answer)}"
-  [ "$RTJ_STATE" = clear ] && [ "$RH" = "$RESTORE" ] && { log "status: nothing open, RECOVERY the normal image"; exit 0; }
+  log "RECOVERY ${RH:-unreadable (no checked answer)} (not verified${RTJ_WHY:+: $RTJ_WHY})"
   log "status: NOT clear (journal $RTJ_STATE${RTJ_ERR:+: $RTJ_ERR})"
   exit 3
 fi

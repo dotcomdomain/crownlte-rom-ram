@@ -1,4 +1,4 @@
-# rt-journal.sh (round 17): the PC side of the RECOVERY journal. Sourced (bash) by run-trial.sh,
+# rt-journal.sh (round 17, 17b): the PC side of the RECOVERY journal. Sourced (bash) by run-trial.sh,
 # restore-after-hang.sh and modem-m1-run.sh; the caller sets A (adb, the device pinned by
 # ANDROID_SERIAL or RTJ_S) and defines log().
 #
@@ -7,8 +7,11 @@
 # every state comes from rt-op.sh's own validator ("state"), and every change is an rt-op.sh
 # subcommand (dispatch, exec, abandon, confirm, init). Each dispatch has a fresh nonce.
 # A result is accepted only from a complete answer (adb's own exit status 0 and the @rtj-end
-# marker). A "done" counts only when this side's own, independent RECOVERY read-back (checked
-# exit status, exact 64-hex parse) matches the hash it records.
+# marker). (R17b) Every verification of RECOVERY (a "done", the final check, a preflight) is
+# fenced (rtj_verify): rt-op.sh verify, under the same lock as the writes, refuses unless the
+# journal shows nothing dispatched or open and reads RECOVERY; this side's own, independent
+# read-back (checked exit status, exact 64-hex parse) is taken between two such verifications
+# that see the same journal generation (no op dispatched, started or ended in between).
 # States (rtj_state <current boot>):
 #   unreadable       no complete answer; damaged: the journal breaks the grammar (or is missing
 #   after init); uninitialized: never initialized (restore-after-hang.sh --init-journal)
@@ -72,6 +75,57 @@ rtj_ensure_op() {
 	[ "$(rtj_hash "$RTJ_OP")" = "$want" ]
 }
 
+# (R17b) _rtj_vcall <boot> <sha256>: one rt-op.sh verify (retried while its lock is busy).
+# 0 verified (RTJ_VGEN: the journal's generation); 1 answered, not verified (RTJ_WHY; RTJ_STATE:
+# the journal's state; RTJ_VREC: RECOVERY as rt-op.sh read it); 2 no complete answer.
+_rtj_vcall() {
+	local i l st= gen= rec= res=
+	RTJ_VGEN=; RTJ_VREC=
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		rtj_call 90 verify "$1" "$2" || { RTJ_STATE=unreadable; RTJ_WHY="no complete answer from rt-op.sh verify"; return 2; }
+		[[ $RTJ_OUT == *$'\n'busy$'\n'* || $RTJ_OUT == busy$'\n'* ]] || break
+		sleep "$RTJ_POLL"
+	done
+	while IFS= read -r l; do
+		case "$l" in
+		"state "*) st=${l#state } ;;
+		"gen "*) gen=${l#gen } ;;
+		"recovery "*) rec=${l#recovery } ;;
+		ok|mismatch|busy|"refused: "*) res=$l ;;
+		esac
+	done <<< "$RTJ_OUT"
+	RTJ_STATE=${st:-unreadable}; RTJ_VREC=$rec
+	case "$res" in
+	ok) [ "$st" = clear ] && [ -n "$gen" ] && [[ $rec =~ ^[0-9a-f]{64}$ ]] && [ "$rec" = "$2" ] && { RTJ_VGEN=$gen; return 0; }
+	    RTJ_WHY="rt-op.sh verify gave an inconsistent answer"; return 2 ;;
+	mismatch) RTJ_WHY="RECOVERY reads back '${rec:-unreadable}' on the phone (not $2)"; return 1 ;;
+	busy) RTJ_WHY="the phone's lock stayed busy (an op holds it)"; return 1 ;;
+	"refused: "*) RTJ_WHY=${res#refused: }; return 1 ;;
+	*) RTJ_WHY="no verdict from rt-op.sh verify"; return 2 ;;
+	esac
+}
+# (R17b) rtj_verify <boot> <sha256>: the fenced verification. 0 only when rt-op.sh verify (under
+# its lock: the journal clear, RECOVERY = <sha256>) passes, then this side's own read-back is
+# <sha256>, then rt-op.sh verify passes again with the SAME journal generation (so no op was
+# dispatched, started or ended around this side's read); RTJ_HASH = the verified hash.
+# 1: answered, not verified (RTJ_WHY, RTJ_STATE); 2: no complete or checked answer.
+# A journal that changed in between is checked again (3 times at most).
+rtj_verify() {
+	local cb=$1 want=$2 g1 rh i rc
+	RTJ_HASH=
+	for i in 1 2 3; do
+		_rtj_vcall "$cb" "$want"; rc=$?; [ "$rc" = 0 ] || return "$rc"
+		g1=$RTJ_VGEN
+		rh=$(rtj_recovery_sha)
+		_rtj_vcall "$cb" "$want"; rc=$?; [ "$rc" = 0 ] || return "$rc"
+		if [ "$g1" != "$RTJ_VGEN" ]; then RTJ_WHY="the phone journal changed during the verification"; continue; fi
+		[ -n "$rh" ] || { RTJ_WHY="this side's own RECOVERY read-back gave no checked answer"; return 2; }
+		[ "$rh" = "$want" ] || { RTJ_VREC=$rh; RTJ_WHY="RECOVERY reads back '$rh' (not $want)"; return 1; }
+		RTJ_HASH=$rh; return 0
+	done
+	return 1
+}
+
 # rtj_state <current boot> [<id>]: RTJ_STATE, RTJ_ITEMS ("<id> <op> <kind> <boot> <pid>" lines),
 # RTJ_ERR, RTJ_ID (the id's line), RTJ_WID/RTJ_WOP/RTJ_WKIND (the first item). 1: no answer.
 rtj_state() {
@@ -131,12 +185,16 @@ _rtj_ready() {
 	done
 }
 # rtj_dispatch <op> <id> <boot> <mode> [<src> <sha256>]: one op, journaled ("dispatch") before
-# its launch, run by rt-op.sh exec. 0: done and verified by this side's own read-back
-# (RTJ_SHA), or for a reboot op "requested"; 1 failed or cancelled (RTJ_FAIL); 2 not launched
-# (RTJ_WHY); 3 uncertain: no end within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
+# its launch, run by rt-op.sh exec. 0: done and verified (rtj_verify: fenced, with this side's
+# own read-back) (RTJ_SHA); 1 failed or cancelled (RTJ_FAIL), or (R17b) done but answered as not
+# verified: another op dispatched or open, or RECOVERY not the hash written (RTJ_FAIL=unverified,
+# RTJ_WHY), or (R17b, A2) its worker was refused while the op was still only dispatched
+# (RTJ_FAIL=rejected-<reason>: nothing will run it; seen at once, not after RTJ_OPWAIT);
+# 2 not launched (RTJ_WHY); 3 uncertain: no end within RTJ_OPWAIT, or no checked answer to the
+# verification (RTJ_STARTED=1 if it started).
 rtj_dispatch() {
-	local op=$1 id=$2 cb=$3 mode=$4 src=${5:-} sha=${6:-} dl s rh
-	RTJ_SHA=; RTJ_FAIL=; RTJ_STARTED=0; RTJ_LAUNCHED=0
+	local op=$1 id=$2 cb=$3 mode=$4 src=${5:-} sha=${6:-} dl s vr
+	RTJ_SHA=; RTJ_FAIL=; RTJ_STARTED=0; RTJ_LAUNCHED=0; RTJ_WHY=
 	rtj_ready "$cb" "$mode" || return 2
 	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
 	RTJ_LAUNCHED=1
@@ -149,14 +207,18 @@ rtj_dispatch() {
 			case "$s" in
 			done)
 				RTJ_SHA=${rest%% *}; RTJ_STARTED=1
-				rh=$(rtj_recovery_sha)
-				[ -n "$rh" ] && [ "$rh" = "$RTJ_SHA" ] && return 0
-				RTJ_WHY="$id $op is journaled done ($RTJ_SHA) but RECOVERY reads back '${rh:-unreadable}'"; return 3 ;;
+				rtj_verify "$cb" "$RTJ_SHA"; vr=$?
+				[ "$vr" = 0 ] && return 0
+				RTJ_WHY="$id $op is journaled done ($RTJ_SHA) but not verified: $RTJ_WHY"
+				[ "$vr" = 1 ] && { RTJ_FAIL=unverified; return 1; }
+				return 3 ;;
 			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
 			cancelled) RTJ_FAIL=cancelled; return 1 ;;
 			abandoned) RTJ_STARTED=1; RTJ_WHY="$id $op was closed as abandoned"; return 3 ;;
 			requested) RTJ_STARTED=1; case "$op" in reboot-*) return 0 ;; esac ;;
 			started) RTJ_STARTED=1 ;;
+			dispatched)	# (R17b, A2) a worker refused (busy...) never runs; nothing else will run this id
+				case "$rest" in rejected=0*) ;; *) RTJ_FAIL=rejected-${rest##*last=}; RTJ_WHY="$id $op: its worker was refused ($rest) and nothing else will run it; its dispatch stays open until a restore cancels it"; return 1 ;; esac ;;
 			esac
 		elif [ "$RTJ_STATE" = boot-changed ]; then
 			RTJ_STARTED=1; RTJ_WHY="the phone's boot changed while $id $op ran"; return 3
@@ -171,7 +233,9 @@ rtj_dispatch() {
 # rtj_reboot <op> <id> <boot> <mode>: a reboot op (reboot-recovery / reboot-system), dispatched and
 # launched like a write; the phone journals "requested" and issues the reboot itself.
 # 0: under way (RTJ_REQ: requested, boot-changed, or no-answer while the transport is gone);
-# 1 refused definitely (RTJ_FAIL: failed before or at the reboot command, or cancelled);
+# 1 refused definitely (RTJ_FAIL: failed before the reboot command, cancelled, or (R17b) its
+# worker refused while only dispatched: rejected-<reason>). (R17b e) Once "requested", never 1:
+# the command may have queued the reboot whatever its exit status;
 # 2 not launched (RTJ_WHY); 3 no request within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
 rtj_reboot() {
 	local op=$1 id=$2 cb=$3 mode=$4 dl s rest
@@ -190,6 +254,8 @@ rtj_reboot() {
 			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
 			cancelled) RTJ_FAIL=cancelled; return 1 ;;
 			started) RTJ_STARTED=1 ;;
+			dispatched)	# (R17b, A2) a worker refused (busy...) never runs; nothing else will run this id
+				case "$rest" in rejected=0*) ;; *) RTJ_FAIL=rejected-${rest##*last=}; RTJ_WHY="$id $op: its worker was refused ($rest) and nothing else will run it; its dispatch stays open until a restore cancels it"; return 1 ;; esac ;;
 			esac
 		elif [ "$(rtj_adb 10 get-state 2>/dev/null | tr -d '\r')" != device ]; then
 			RTJ_REQ=no-answer; return 0	# the phone is going down (or gone): the transport watch decides
@@ -201,9 +267,9 @@ rtj_reboot() {
 	else RTJ_WHY="$id $op has not started within ${RTJ_OPWAIT}s: its dispatch stays open until a restore cancels it"; fi
 	return 3
 }
-# rtj_final <boot>: 0 if the journal shows nothing open and RECOVERY, read after that, is the
-# normal image (RTJ_HASH = the verified hash)
-rtj_final() { RTJ_HASH=; rtj_state "$1" && [ "$RTJ_STATE" = clear ] && RTJ_HASH=$(rtj_recovery_sha) && [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }
+# rtj_final <boot>: 0 if RECOVERY is verified (fenced, rtj_verify) to be the normal image while
+# the journal shows nothing dispatched or open (RTJ_HASH = the verified hash)
+rtj_final() { rtj_verify "$1" "$RTJ_RESTORE"; }
 # The shared restore: RECOVERY back to the normal image, verified. The caller has checked that
 # the phone is on 4.9. $1 id prefix, $2 current boot. 0 only when the journal shows nothing open
 # and RECOVERY, read after that, is the normal image (RTJ_HASH); 3 otherwise (RTJ_WHY;
@@ -220,15 +286,15 @@ rtj_restore() {
 		rtj_dispatch restore "$(rtj_nonce "${pfx}r$try")" "$cb" restore "$RTJ_BRIGHT" "$RTJ_RESTORE"; rc=$?
 		case $rc in
 		0) rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
-		   log "RECOVERY restore attempt $try: done, but not final (journal $RTJ_STATE, RECOVERY ${RTJ_HASH:-unreadable})" ;;
-		1) log "RECOVERY restore attempt $try failed: $RTJ_FAIL"
+		   log "RECOVERY restore attempt $try: done, but not final (journal $RTJ_STATE: $RTJ_WHY)" ;;
+		1) log "RECOVERY restore attempt $try failed: $RTJ_FAIL${RTJ_WHY:+ ($RTJ_WHY)}"
 		   case $RTJ_FAIL in source-sha|no-source|copy|priv-dir) RTJ_WHY="the restore source was refused on the phone ($RTJ_FAIL)"; return 3 ;; esac ;;
 		2) return 3 ;;
 		3) [ "$RTJ_STARTED" = 1 ] && { RTJ_UNCERTAIN=1; return 3; }
 		   log "RECOVERY restore attempt $try did not start: $RTJ_WHY" ;;
 		esac
 	done
-	rtj_final "$cb" || RTJ_HASH=$(rtj_recovery_sha)
-	RTJ_WHY="restore failed 3 times (journal $RTJ_STATE, RECOVERY ${RTJ_HASH:-unreadable})"
+	rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
+	RTJ_WHY="restore failed 3 times (journal $RTJ_STATE: $RTJ_WHY)"
 	return 3
 }

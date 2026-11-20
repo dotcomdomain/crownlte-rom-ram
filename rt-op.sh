@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# rt-op.sh (round 17): the ONE device-side authority over RECOVERY writes and reboot requests on
+# rt-op.sh (round 17, 17b): the ONE device-side authority over RECOVERY writes and reboot requests on
 # the 4.9 phone (as root). The PC (rt-journal.sh) never writes the journal or RECOVERY and never
 # sends a reboot itself; it calls this script, which is pushed to /data/local/tmp/rt-op.sh and
 # checked by hash.
@@ -13,6 +13,13 @@
 #   abandon <id> <boot> [reviewed]  close a started op whose writer is gone (same boot), or,
 #                                with "reviewed", an unfinished write of an earlier boot
 #   confirm <boot>               close every requested reboot of an EARLIER boot (a new boot)
+#   verify <boot> <sha256>       (R17b) the fenced verification, under the same lock as every
+#                                write: refused unless the journal is valid and clear (nothing
+#                                dispatched or open); then RECOVERY is read and compared. Prints
+#                                "state", "gen <lines> <last line>" (the journal's generation:
+#                                every op appends lines, so an unchanged generation between two
+#                                verifications means no op was dispatched or run in between),
+#                                "recovery <sha256>" and "ok" or "mismatch". Writes no journal line.
 #   exec <op> <id> <boot> [<src> <sha256>]   run one dispatched op (started detached:
 #        su -c 'setsid sh /data/local/tmp/rt-op.sh exec ... </dev/null >/dev/null 2>&1 &')
 # <op>: flash | restore (RECOVERY from <src>, which must have <sha256>) | reboot-recovery |
@@ -24,14 +31,17 @@
 #   <id> dispatched <op> <boot>         a new id; its boot is the current boot
 #   <id> start <op> <pid> <boot>        after "dispatched" of that id and op, same boot
 #   <id> done <op> <sha256>             flash/restore after "start": written, fsynced, read back
-#   <id> failed <op> <reason>           after dispatched/start/requested: nothing (more) happens
+#   <id> failed <op> <reason>           after dispatched/start: nothing (more) happens. (R17b e)
+#                                       Never after "requested": the reboot may already be queued
 #   <id> cancelled <op> <restore id>    a dispatched, never started op, cancelled by a started
 #                                       restore: it can never run
 #   <id> abandoned <op> <boot>          after start: its writer is gone (closed by the PC)
 #   <id> requested <op> <boot>          reboot op after start: the reboot command is issued next
 #   <id> confirmed <op> <new boot>      after requested: a DIFFERENT boot exists, so it happened
 #   <id> rejected <op> <pid> <reason>   a worker that did not run (no lock, a duplicate, no
-#                                       dispatch...): informational, it never closes <id>
+#                                       dispatch...), or (R17b e) "reboot-cmd": the reboot command
+#                                       of a requested op exited non-zero or was killed:
+#                                       informational, it never closes <id>
 # Boots only move forward: a line may name the latest boot or a new one, never an earlier one.
 #
 # Admission (in exec, under the lock, against the CURRENT boot read inside the lock): the journal
@@ -43,12 +53,17 @@
 # written only if the read-back matches, and its append is verified (else the op stays open).
 # Reboots: "requested" is journaled, then the reboot command is issued from here; the lock is
 # held while the phone shuts down (at most 120 s). A requested reboot is closed only by a
-# confirmed different boot (or "failed" if the reboot command itself failed).
+# confirmed different boot. (R17b e) Once the command has started, the reboot may happen whatever
+# its exit status (it may have queued the reboot and then failed, or been killed): a non-zero
+# status is only noted ("rejected ... reboot-cmd"), and no write is admitted on this boot.
 # The lock: the symlink /data/local/tmp/rt-lk.<boot_id> -> "<pid>:<id>", created atomically by
 # ln -s (owner published with the lock, no window) and removed by one rm. A lock of another boot
 # is a different name. On the same boot it is stale only when its holder pid is gone as a process
 # and as a process group (its dd); it is broken under <lock>.brk after a re-check. A stale .brk
-# is never broken (fail closed; a normal reboot clears it). POSIX sh (mksh), toybox.
+# is never broken (fail closed; a normal reboot clears it). (R17b, rehearsal A2) A lock that is
+# busy is tried again once a second for TAKEWAIT (10) seconds before "busy" (well under the PC's
+# op wait): a newer op that meets an older one holding the lock only to refuse itself still runs.
+# A worker that still finds it busy journals "rejected"; the PC sees that through "state" at once. POSIX sh (mksh), toybox.
 D=/data/local/tmp
 J=/data/local/tmp/rt-journal2
 M=/data/local/tmp/rt-journal2.init
@@ -57,7 +72,8 @@ BF=/proc/sys/kernel/random/boot_id
 PRIV=/data/local/tmp/rt-priv
 RB=reboot
 HOLD=120
-HELD=0; LK=; NONCE=; ALLIDS=
+TAKEWAIT=10
+HELD=0; LK=; NONCE=; ALLIDS=; JGEN=
 is_boot() { case "$1" in ????????-????-????-????-????????????) case "$1" in *[!0-9a-f-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
 is_id() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac; [ "${#1}" -le 64 ]; }
 is_sha() { [ "${#1}" = 64 ] || return 1; case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
@@ -72,7 +88,14 @@ end() { echo @rtj-end; exit "${1:-0}"; }
 
 # ---- the lock --------------------------------------------------------------------------------
 take() {
-	LK=$D/rt-lk.$CB
+	LK=$D/rt-lk.$CB; k=0
+	while :; do
+		take1 && return 0
+		k=$((k + 1)); [ "$k" -gt "$TAKEWAIT" ] && return 1
+		sleep 1
+	done
+}
+take1() {
 	if ln -s "$$:$NONCE" "$LK" 2>/dev/null; then HELD=1; return 0; fi
 	t=$(readlink "$LK" 2>/dev/null); h=${t%%:*}
 	is_pid "$h" || return 1
@@ -89,7 +112,7 @@ rel() { [ "$HELD" = 1 ] && [ "$(readlink "$LK" 2>/dev/null)" = "$$:$NONCE" ] && 
 # JOK=1 valid (JERR otherwise); per id: S_<id> D|S|Q|X, O_ op, B_ boot, P_ pid, V_ closing verb,
 # X_ its detail, R_ rejections; IDS in dispatch order; JSTATE and JITEMS relative to <boot>.
 jscan() {
-	cb=$1; JOK=0; JERR=; JSTATE=damaged; JITEMS=; IDS=; BOOTS=; LB=; n=0
+	cb=$1; JOK=0; JERR=; JSTATE=damaged; JITEMS=; IDS=; BOOTS=; LB=; n=0; JGEN=; jl=
 	# a second scan in the same process starts from nothing (the per-id variables of the last one)
 	for id in $ALLIDS; do unset "S_$id" "O_$id" "B_$id" "P_$id" "V_$id" "X_$id" "R_$id" "RX_$id"; done
 	ALLIDS=
@@ -100,7 +123,7 @@ jscan() {
 	bad=
 	while :; do
 		if ! IFS= read -r line; then [ -n "$line" ] && bad="line $((n + 1)): unterminated last line"; break; fi
-		n=$((n + 1))
+		n=$((n + 1)); jl=$line
 		set -f; set -- $line; set +f
 		[ "$#" -ge 3 ] && [ "$*" = "$line" ] || { bad="line $n: malformed"; break; }
 		id=$1; v=$2
@@ -121,7 +144,7 @@ jscan() {
 			case "$o0" in flash|restore) ;; *) bad="line $n: done of a reboot"; break ;; esac
 			eval "S_$id=X; V_$id=done; X_$id=$4" ;;
 		failed) [ "$#" = 4 ] && [ "$3" = "$o0" ] && is_tok "$4" || { bad="line $n: bad failed"; break; }
-			case "$st" in D|S|Q) ;; *) bad="line $n: failed of a closed or unknown id"; break ;; esac
+			case "$st" in D|S) ;; Q) bad="line $n: failed of a requested reboot"; break ;; *) bad="line $n: failed of a closed or unknown id"; break ;; esac
 			eval "S_$id=X; V_$id=failed; X_$id=$4" ;;
 		cancelled) [ "$#" = 4 ] && [ "$st" = D ] && [ "$3" = "$o0" ] && is_id "$4" || { bad="line $n: bad cancel"; break; }
 			eval "cs=\${S_$4:-}; co=\${O_$4:-}"
@@ -143,6 +166,7 @@ jscan() {
 	done < "$J"
 	[ -z "$bad" ] || { JERR=$bad; return 1; }
 	[ "$n" -ge 1 ] || { JERR="the journal is empty"; return 1; }
+	JGEN="$n $jl"
 	# the current boot may be the latest one or a new one, never an earlier one
 	case "$BOOTS" in *" $cb "*) [ "$cb" = "$LB" ] || { JERR="the current boot appears before a later boot"; return 1; } ;; esac
 	JOK=1
@@ -233,6 +257,24 @@ confirm)
 		[ "$st" = Q ] && [ "$b" != "$CB" ] && { jput "$id confirmed $o $CB" || { rel; echo "journal write failed"; end 4; }; echo "confirmed $id"; }
 	done
 	rel; echo ok; end 0 ;;
+verify)
+	ab=${1:-}; want=${2:-}; NONCE=verify
+	is_boot "$ab" && is_sha "$want" || exit 2
+	curboot || { echo "boot unreadable"; end 3; }
+	[ "$CB" = "$ab" ] || { echo "refused: boot $CB is not $ab"; end 3; }
+	take || { echo "busy"; end 75; }
+	if ! jscan "$CB"; then rel; echo "state $JSTATE"; echo "refused: $JERR"; end 3; fi
+	echo "state $JSTATE"; echo "gen $JGEN"
+	if [ "$JSTATE" != clear ]; then
+		rel; printf '%s' "$JITEMS" | while read -r a; do echo "item $a"; done
+		echo "refused: the journal is $JSTATE (something is dispatched or open)"; end 3
+	fi
+	# read under the lock: no write can start, run or end while it is held
+	got=$(sha256sum "$T" | cut -c1-64)
+	rel
+	echo "recovery $got"
+	if is_sha "$got" && [ "$got" = "$want" ]; then echo ok; end 0; fi
+	echo mismatch; end 3 ;;
 exec)
 	OP=${1:-}; NONCE=${2:-}; ab=${3:-}; src=${4:-}; want=${5:-}
 	is_op "$OP" && is_id "$NONCE" && is_boot "$ab" || exit 2
@@ -282,12 +324,14 @@ exec)
 		rel; exit 0 ;;
 	reboot-*)
 		jput "$NONCE requested $OP $CB" || fail journal
+		# (R17b e) from here the reboot may happen: whatever the command's exit status (it may have
+		# queued the reboot and then failed, or been killed), only a confirmed new boot closes this
 		if [ "$OP" = reboot-recovery ]; then "$RB" recovery & else "$RB" & fi
 		rp=$!; i=0
 		while [ "$i" -lt "$HOLD" ]; do
 			if ! kill -0 "$rp" 2>/dev/null; then
 				wait "$rp"; rc=$?
-				[ "$rc" = 0 ] || fail reboot-cmd
+				[ "$rc" = 0 ] || jput "$NONCE rejected $OP $$ reboot-cmd"
 				break
 			fi
 			sleep 1; i=$((i + 1))
