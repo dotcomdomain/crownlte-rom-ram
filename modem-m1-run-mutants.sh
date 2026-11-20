@@ -14,16 +14,17 @@ run() { # $1: dir with modem-m1-run.sh and the test
 cp "$SRC/modem-m1-run.sh" "$SRC/modem-m1-run-test.sh" "$SRC/rt-journal.sh" "$SRC/rt-op.sh" "$W/src/"
 run "$W/src" || { echo "baseline FAILS"; cat "$W/run.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/run.log")"
+# (R17) four mutants for S78/S79/S80; four patterns follow the round-17 lines.
 # (R14) r13-uncertain-not-inflight is dropped: in_flight (trial-progress.log) only logs now; the
 # phone journal decides, and the journal mutants are in run-trial-mutants.sh.
 MUT=(
 'rc-not-propagated|s/\nexit "\$rc"\t# on_exit/\nexit 0\t# on_exit/'
 'armed-cleared-after-run-trial|s/\nCHILD=\nrm -f "\$PATCHED"/\nCHILD=\nARMED=0\nrm -f "\$PATCHED"/'
-'never-armed|s/\nARMED=1\n"\$RT"/\n"\$RT"/'
+'never-armed|s/\nARMED=1; TRIAL=1\n/\nTRIAL=1\n/'
 'no-term-trap|s/\ntrap .log "terminated \(TERM\)"; exit 143. TERM//'
 'no-int-trap|s/\ntrap .log "interrupted \(INT\)"; exit 130. INT//'
 'child-not-stopped|s/\t\tkill -TERM "\$CHILD" 2>\/dev\/null\n//'
-'run-trial-in-foreground|s/"\$RT" "\$RUN" "\$SECS" "\$CAP" &\nCHILD=\$!\nwait "\$CHILD"/"\$RT" "\$RUN" "\$SECS" "\$CAP"/'
+'run-trial-in-foreground|s/"\$RT" "\$RUN" "\$SECS" "\$CAP" "\$IMGSHA" &\nCHILD=\$!\nwait "\$CHILD"/"\$RT" "\$RUN" "\$SECS" "\$CAP" "\$IMGSHA"/'
 'patched-kept-on-exit|s/\t\[ -n "\$PATCHED" \] && rm -f "\$PATCHED"\n//'
 'patched-kept-after-run|s/\nrm -f "\$PATCHED"\nPATCHED=\n/\nPATCHED=\n/'
 'restore-off-4.9|s/\tif ! on_49; then\n/\tif false; then\n/'
@@ -45,12 +46,16 @@ MUT=(
 'r12-rc4-not-reported|s/\n4\) log "M1 DID NOT RUN[^\n]*//'
 'r13-start-unchecked|s/if \[ "\$rc" = 0 \] && ! grep -q "PROBE \+ ROMRAM-START sent"/if false \&\& ! grep -q "PROBE + ROMRAM-START sent"/'
 'r11-capture-secs-unchecked|s/\[ "\$SECS" -ge 700 \] && \[ "\$SECS" -le 900 \] \|\|/true ||/'
-'no-verify-at-exit|s/\n\t\tverify_recovery \|\| \{ \[ "\$rc" = 0 \] && rc=3; \}//'
+'no-verify-at-exit|s/else verify_recovery \|\| \{ \[ "\$rc" = 0 \] && rc=3; \}; fi/else :; fi/'
 'verify-trusts-restore|s/\tif \[ "\$rc" = 0 \] && \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then/\tif true; then/'
 'r4-verify-success-not-recorded|s/\t\tARMED=0\n\t\tVERIFIED=1\n/\t\tARMED=0\n/'
 'clean-exit-stays-armed-quiet|s/\t\tARMED=0\n\t\tVERIFIED=1\n\t\tlog "RECOVERY verified/\t\tVERIFIED=1\n\t\tlog "RECOVERY verified/'
 'r14-journal-fence-ignored|s/\t\t\[ "\$ARMED" = 1 \] && \[ "\$VFENCE" = 1 \] && INFLIGHT=1/\t\t:/'
 'r14-library-unchecked|s/\[ "\$RTLIB" = 1 \] \|\| \{ log "refused: /true || { log "refused: /'
+'r17-exit-not-from-verification|s/if \[ "\$TRIAL" = 1 \] && ! \{/if false \&\& ! {/'
+'r17-child-wait-unbounded|s/while kill -0 "\$CHILD" 2>\/dev\/null && \[ "\$SECONDS" -lt "\$dl" \]; do sleep 1; done/while kill -0 "\$CHILD" 2>\/dev\/null; do sleep 1; done/'
+'r17-verify-beside-child|s/if \[ "\$CHILDLEFT" = 1 \]; then VFENCE=1/if false; then VFENCE=1/'
+'r17-no-digests|s/EXPECT_CAP_SHA256=\$CAPSHA "\$RT" "\$RUN" "\$SECS" "\$CAP" "\$IMGSHA" &/"\$RT" "\$RUN" "\$SECS" "\$CAP" &/'
 'r14-unbounded-calls|s/ba\(\) \{ local t=\$1; shift; timeout -k 5 "\$t" "\$A" "\$@"; \}/ba() { local t=\$1; shift; "\$A" "\$@"; }/'
 )
 n=0; c=0

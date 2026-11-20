@@ -75,7 +75,7 @@
 #    is bounded (timeout -k, S69). Missing library files refuse.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
 # CROWNLTE_M1_CAPTURE, CROWNLTE_M1_CAPTURE_SHA256, CROWNLTE_M1_TOOLS,
-# CROWNLTE_M1_CYGPATH, RTJ_OPWAIT and RTJ_POLL exist for the host test
+# CROWNLTE_M1_CYGPATH, CROWNLTE_M1_CHILD_WAIT, RTJ_OPWAIT and RTJ_POLL exist for the host test
 # (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
@@ -88,6 +88,9 @@ BRIGHT=/data/local/tmp/bright-recovery.img
 log() { echo "[$(date +%H:%M:%S)] modem-m1-run: $*"; }
 ba() { local t=$1; shift; timeout -k 5 "$t" "$A" "$@"; }	# one bounded adb call (R14 S69)
 TOOLS=${CROWNLTE_M1_TOOLS:-/c/Users/Patrick/tools}
+# (R17 S80) after a signal, wait at most this long for run-trial.sh to finish what it has in
+# flight (a write, the reboot request, its own restore); then RECOVERY is not verified here
+CHILDWAIT=${CROWNLTE_M1_CHILD_WAIT:-900}
 CYG=${CROWNLTE_M1_CYGPATH:-cygpath}
 RTLIB=0
 if [ -f "$TOOLS/rt-journal.sh" ] && [ -f "$TOOLS/rt-op.sh" ]; then . "$TOOLS/rt-journal.sh"; RTLIB=1; fi
@@ -116,6 +119,8 @@ ARMED=0		# 1: this invocation started a trial and has not verified RECOVERY sinc
 VERIFIED=0	# 1: this invocation read RECOVERY = RESTORE (and flashed nothing since)
 PATCHED=	# the patched image copy on the PC (holds the reference)
 CHILD=		# run-trial.sh while it runs
+CHILDLEFT=0	# 1: run-trial.sh was still running when this invocation stopped waiting for it
+TRIAL=0		# 1: this invocation started run-trial.sh
 RUN=		# this invocation's run directory
 # a RECOVERY write or the reboot may still be in flight (R13 S53): run-trial.sh's last step
 in_flight() { [ -n "$RUN" ] && [ -s "$RUN/trial-progress.log" ] && tail -1 "$RUN/trial-progress.log" | grep -Eq -- '-(start|uncertain)$'; }
@@ -123,7 +128,8 @@ on_49() { # the phone answers adb and runs the 4.9 kernel
 	ba 20 get-state 2>/dev/null | grep -q device || return 1
 	case "$(ba 20 shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
 }
-recovery_sha() { ba 60 shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'" 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
+# (R17 S75) a hash only from a successful call and an exact answer (rt-journal.sh)
+recovery_sha() { [ "$RTLIB" = 1 ] && rtj_recovery_sha; }
 # 0: RECOVERY verified to be the normal image (restoring it if needed), through the phone journal
 # (R14). 3 otherwise; VFENCE=1 when the journal fences it (a write in flight or unfinished, a reboot
 # pending, or a write whose end is unknown): then nothing was read as final and nothing written.
@@ -140,7 +146,7 @@ verify_recovery() {
 	rh=$(recovery_sha)
 	[ "$rh" = "$RESTORE" ] || log "RECOVERY is not the normal image: restoring (through the phone journal)"
 	rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || log "rt-op.sh could not be placed on the phone (a needed write would fail)"
-	rtj_restore "m1w-$(date +%Y%m%d%H%M%S)-$$" "$cb"; rc=$?
+	rtj_restore m1w "$cb"; rc=$?
 	if [ "$rc" = 0 ] && [ "$(recovery_sha)" = "$RESTORE" ]; then
 		ba 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
 		ARMED=0
@@ -157,14 +163,29 @@ on_exit() {
 	trap - EXIT INT TERM
 	if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
 		kill -TERM "$CHILD" 2>/dev/null
-		wait "$CHILD" 2>/dev/null
+		# (R17 S80) bounded: run-trial.sh first finishes what it has in flight
+		local dl=$((SECONDS + CHILDWAIT))
+		while kill -0 "$CHILD" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 1; done
+		if kill -0 "$CHILD" 2>/dev/null; then
+			log "run-trial.sh (pid $CHILD) still running ${CHILDWAIT}s after TERM: left alone; RECOVERY is not verified while it may still act"
+			CHILDLEFT=1
+		else
+			wait "$CHILD" 2>/dev/null
+		fi
 	fi
 	[ -n "$PATCHED" ] && rm -f "$PATCHED"
 	INFLIGHT=0; VFENCE=0
 	if [ "$ARMED" = 1 ]; then
 		in_flight && log "run-trial.sh stopped with '$(tail -1 "$RUN/trial-progress.log" | cut -d' ' -f2-)' last: the phone journal decides"
-		verify_recovery || { [ "$rc" = 0 ] && rc=3; }
+		if [ "$CHILDLEFT" = 1 ]; then VFENCE=1	# never verify beside a run-trial.sh that may still write
+		else verify_recovery || { [ "$rc" = 0 ] && rc=3; }; fi
 		[ "$ARMED" = 1 ] && [ "$VFENCE" = 1 ] && INFLIGHT=1
+	fi
+	# (R17 S78) after a trial, the exit status follows the final verification: anything but
+	# "verified normal in this run" is 3 (run-trial.sh's own status is logged separately)
+	if [ "$TRIAL" = 1 ] && ! { [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; } && [ "$rc" != 3 ]; then
+		log "exit status 3: RECOVERY is not verified (this run had ended with $rc)"
+		rc=3
 	fi
 	# "not armed" only on a hash verification in this invocation (R4 S11)
 	if [ "$INFLIGHT" = 1 ]; then
@@ -236,11 +257,16 @@ rm -f "$RUN/nvref.rec"
 [ ! -e "$RUN/done.flag" ] || { log "$RUN/done.flag exists: refusing (it would end the capture early)"; exit 1; }
 log "running run-trial.sh on $RUN (image = pack + NV reference record); RECOVERY armed until verified"
 VERIFIED=0	# from here RECOVERY may change: only a new verification counts
-ARMED=1
-"$RT" "$RUN" "$SECS" "$CAP" &
+ARMED=1; TRIAL=1
+# (R17 S79) run-trial.sh gets the completed image's digest and the pinned capture's digest: it
+# refuses anything else, flashes the bytes it verified, and executes its own copy of the capture
+IMGSHA=$(sha256sum < "$PATCHED" | cut -c1-64)
+log "image digest $IMGSHA; capture digest ${CAPSHA:0:8} (both passed to run-trial.sh)"
+EXPECT_CAP_SHA256=$CAPSHA "$RT" "$RUN" "$SECS" "$CAP" "$IMGSHA" &
 CHILD=$!
 wait "$CHILD"
 rc=$?
+log "run-trial.sh rc=$rc"
 CHILD=
 rm -f "$PATCHED"
 PATCHED=
