@@ -1089,6 +1089,26 @@ zygote exit), although the storm was the largest yet (53,079 + 49,377 failed ALL
 teardown came at 577.2 s, so no fatal failure hides there (an unobserved interval for non-fatal
 oopses). **This run qualifies M1** (the r8 packs stay current: round 9 changed only rules).
 
+**Round 16, 2026-11-20: a capture supervisor and the expected image digest in `run-trial.sh`
+(capture-loss investigation 16.2 and the S34 follow-up); no rebuild, no repack.** The r8 packs and
+the `modem-m0-r8` qualification are unchanged.
+- **The capture supervisor.** `run-trial.sh` never waits for the capture past capture-seconds
+  + 15 s from its start. At that deadline it logs `capture timed out after <n>s`, requests the
+  termination of the capture's process tree (`taskkill /T /F`, and TERM), waits at most 5 s
+  more, and goes on either way: `capture exited after the termination request`, or `capture
+  still running 5s after the termination request (pid <n>): left alone`. A timed-out capture is
+  a capture failure (rc 5, `TRIAL FAILED: capture timed out after ...`). The journal, the reboot
+  request, the return wait and the RECOVERY restore run exactly as after a normal capture.
+- **The expected image digest.** An optional 4th argument, or `EXPECT_IMG_SHA256`, gives the
+  expected sha256 of `<trial-dir>/recovery.img`; anything else is refused before the phone is
+  touched. The copy staged on the phone must have that digest, and it is what is flashed.
+  `EXPECT_CAP_SHA256` (optional) does the same for the capture script, checked again right
+  before the flash. Without them nothing changes; `modem-m1-run.sh` passes neither (it pins the
+  capture itself).
+- **A capture left running** holds the serial port: before any further attempt, end it
+  (`taskkill /PID <its Windows pid> /T /F`, or Task Manager) and confirm the port is free.
+- The rc numbers, their precedence and every log line the run sheets use are unchanged.
+
 **Round 15 (Sol 6.2 R10 of round 14), 2026-11-19: two release blockers closed in the RECOVERY
 journal; no rebuild, no repack.** The r8 packs and the `modem-m0-r8` qualification are unchanged.
 - **B1, a dispatch that has not written its start line yet.** A flash whose launch reached the
@@ -1671,6 +1691,9 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      60 s, the request may still be pending: **TRIAL INDETERMINATE**, nothing is restored, the
      journal says `reboot indeterminate`, and it exits 3. (R15) Only a new boot ends that entry
      (`restore-after-hang.sh --reboot-first <id>`, after window 1 has exited);
+   - (R16) supervises the capture: at capture-seconds + 15 s it records `capture timed out
+     after <n>s`, requests termination of the capture's process tree, waits at most 5 s more and
+     goes on (a timed-out capture is rc 5; the RECOVERY steps below are unchanged);
    - after the capture, requires launch evidence: `done bytes=` above 0, `probeSent=True`, and
      the device's own `ROMRAM container outer_pid=… started` record in this attempt's serial;
    - waits for 4.9 again and keeps the pstore tail. It requires a confirmed NEW 4.9 boot (a valid
