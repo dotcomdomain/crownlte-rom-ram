@@ -1,12 +1,15 @@
 #!/bin/bash
-# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (round 14) against a
-# mocked phone. The fake adb keeps the phone's state in files and runs the REAL rt-op.sh, detached
-# like on the phone, with the phone's paths mapped to those files. Images are modelled as files
-# that hold their own sha256 (a fake sha256sum prints that, a fake dd copies it, optionally
-# slowly), so the normal image 8763860c... can be modelled. Modelled timings (Sol R9): the adb
-# client returning before the remote write ends or failing although the write goes on; a reboot
-# accepted late; transient offline/unauthorized states; HUP; SIGKILL of the PC script and of the
-# phone-side writer.
+# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (rounds 14-15)
+# against a mocked phone. The fake adb keeps the phone's state in files and runs the REAL rt-op.sh,
+# detached like on the phone (its own process group), with the phone's paths mapped to those files;
+# the phone-side journal, lock and liveness commands are run for real (bash) on the mapped paths,
+# so their shell logic is what is tested. Images are modelled as files that hold their own sha256
+# (a fake sha256sum prints that, a fake dd copies it, optionally slowly), so the normal image
+# 8763860c... can be modelled. Modelled timings (Sol R9, R10): the adb client returning before the
+# remote write ends or failing although the write goes on; a launch that reaches the phone late
+# (after the PC gave up waiting, R10 B1); a reboot accepted late (R10 B2); transient
+# offline/unauthorized states; HUP; SIGKILL of the PC script and of the phone-side writer; a
+# journal that cannot be read, appended, synced or read back.
 # usage: run-trial-test.sh <dir with the scripts> <empty workdir>
 # Prints "run-trial-test: PASS <n> checks".
 set -u
@@ -67,9 +70,26 @@ cp "$i" "$o" || exit 1
 echo "dd-$k-end" >> "$PHONE/events"
 EOF
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
+# failing tools for the journal-failure cases: an unreadable journal, a failing sync, a failing read-back
+mkdir -p "$W/fbin/unread" "$W/fbin/nosync" "$W/fbin/nogrep"
+printf '#!/bin/bash\necho "cat: I/O error" >&2; exit 1\n' > "$W/fbin/unread/cat"
+printf '#!/bin/bash\necho "tail: I/O error" >&2; exit 1\n' > "$W/fbin/unread/tail"
+printf '#!/bin/bash\nexit 1\n' > "$W/fbin/nosync/sync"
+printf '#!/bin/bash\nexit 2\n' > "$W/fbin/nogrep/grep"
+# launch <delay> <op> <id> <src> <sha>: rt-op.sh as on the phone, detached and in its own process
+# group (setsid there; job control here), after <delay> seconds (a launch that arrives late)
+cat > "$W/launch" <<'EOF'
+#!/bin/bash
+d=$1; shift
+path=$W_FBIN; [ -e "$PHONE/journal_nosync" ] && path=$W_FBIN/nosync:$path
+[ -e "$PHONE/op_nogrep" ] && path=$W_FBIN/nogrep:$path
+bash -c 'set -m; ( sleep "$0"; echo "launch $2 $3" >> "$PHONE/events"; PATH=$1:$PATH exec bash "$PHONE/rt-op.sh" "$2" "$3" "$4" "$5" ) > /dev/null 2>&1 < /dev/null &' "$d" "$path" "$@"
+EOF
 # fake adb. State files: online, tseq (transport states to return first), kernel, RECOVERY,
-# bright, staged, boot, journal, journal_ro, journal_unreadable, reboot_mode, return_delay,
-# late_delay, reboot_slow, dispatch_rc, nolaunch, bootid_unreadable, bright_after_flash.
+# bright, staged, boot, journal, journal_ro (appends fail), journal_drop (appends are lost although
+# confirmed), journal_drop_dispatch (only the dispatch lines), journal_unreadable (cat/tail fail),
+# journal_nosync (sync fails), reboot_mode, sys_reboot_mode, return_delay, late_delay,
+# reboot_slow, dispatch_rc, nolaunch, launch_delay_<op>, bootid_unreadable.
 cat > "$W/adb" <<'EOF'
 #!/bin/bash
 P=$PHONE
@@ -81,6 +101,19 @@ state() {
 	[ -e "$P/online" ] && echo device || echo none
 }
 newboot() { echo 1111aaaa-2222-3333-4444-$(printf '%012d' $RANDOM) > "$P/boot"; }
+# a phone-side command run for real (bash, as root on the phone), the journal mapped to its file
+gen() {
+	local x=$1 jw=$P/journal path=$W_FBIN
+	case "$x" in *">> /data/local/tmp/trial-journal"*)
+		[ -e "$P/journal_ro" ] && jw=$P/no-such-dir/journal
+		[ -e "$P/journal_drop" ] && jw=$P/journal.lost
+		[ -e "$P/journal_drop_dispatch" ] && [[ $x == *" dispatched "* ]] && jw=$P/journal.lost ;;
+	esac
+	[ -e "$P/journal_unreadable" ] && path=$W_FBIN/unread:$path
+	[ -e "$P/journal_nosync" ] && path=$W_FBIN/nosync:$path
+	x=${x//\/data\/local\/tmp\/trial-journal/$jw}
+	PATH=$path:$PATH bash -c "$x"
+}
 case "$1" in
 get-state)
 	case $(state) in
@@ -98,6 +131,12 @@ push)
 	echo "1 file pushed" ;;
 reboot)
 	[ -e "$P/online" ] || { echo "error: no devices/emulators found"; exit 1; }
+	if [ -z "${2:-}" ]; then	# a normal reboot to the system (BOOT): RECOVERY is not started
+		echo "reboot-system-request" >> "$P/events"
+		[ "$(rd sys_reboot_mode ok)" = noop ] && exit 0
+		( sleep 1; echo "rebooted system" >> "$P/events"; rm -f "$P/online"; sleep 1; newboot; touch "$P/online" ) > /dev/null 2>&1 < /dev/null &
+		exit 0
+	fi
 	mode=$(rd reboot_mode ok); d=$(rd return_delay 2); late=$(rd late_delay 0)
 	[ -e "$P/reboot_slow" ] && { touch "$P/reboot_started"; sleep "$(rd reboot_slow 2)"; }
 	case $mode in
@@ -121,6 +160,7 @@ shell)
 	[ -e "$P/online" ] || { echo "error: device offline" >&2; exit 1; }
 	shift; c="$*"
 	J=/data/local/tmp/trial-journal
+	inner=; case "$c" in "su -c '"*"'") inner=${c#"su -c '"}; inner=${inner%"'"} ;; esac
 	case "$c" in
 	"uname -r") rd kernel 4.9.337-lineage ;;
 	"getprop sys.boot_completed") echo 1 ;;
@@ -131,25 +171,16 @@ shell)
 	*"sha256sum /data/local/tmp/rt-op.sh"*) [ -e "$P/opsha" ] && echo "$(rd opsha)  /data/local/tmp/rt-op.sh" ;;
 	*"sha256sum /dev/block/by-name/BOOT"*) echo "bbbb  /dev/block/by-name/BOOT" ;;
 	*"grep ^boot="*) echo "boot=booted" ;;
-	*"tail -n 80 $J"*) [ -e "$P/journal_unreadable" ] && exit 1; touch "$P/journal"; tail -n 80 "$P/journal"; echo @rtj-end ;;
-	*"echo \""*"\" >> $J && sync"*)
-		[ -e "$P/journal_ro" ] && { echo "sh: can't create $J: Read-only file system"; exit 1; }
-		l=${c#*echo \"}; l=${l%%\" >> *}; echo "$l" >> "$P/journal" ;;
-	*"kill -0 "*" || kill -0 -- -"*)	# the writer's shell or its dd (its process group on the phone)
-		p=${c#*kill -0 }; p=${p%% *}; a=1
-		kill -0 "$p" 2>/dev/null && a=0
-		[ -e "$P/dd.pid" ] && kill -0 "$(cat "$P/dd.pid")" 2>/dev/null && a=0
-		echo "alive=$a" ;;
 	*"setsid sh /data/local/tmp/rt-op.sh "*)
 		a=${c#*rt-op.sh }; a=${a%% </dev/null*}
 		read -r op id src sha <<< "$a"
 		src=${src/\/data\/local\/tmp\/trial-recovery.img/$P/staged}
 		src=${src/\/data\/local\/tmp\/bright-recovery.img/$P/bright}
 		echo "dispatch $op $id" >> "$P/events"
-		if [ ! -e "$P/nolaunch" ]; then
-			( PATH=$W_FBIN:$PATH exec bash "$P/rt-op.sh" "$op" "$id" "$src" "$sha" ) > /dev/null 2>&1 < /dev/null &
-		fi
+		[ -e "$P/nolaunch" ] || "$W_FBIN/../launch" "$(rd launch_delay_$op 0)" "$op" "$id" "$src" "$sha"
 		exit "$(rd dispatch_rc 0)" ;;
+	# the journal and the liveness check (the writer's shell or its process group, with its dd)
+	*"$J"*|*"kill -0 "*) gen "$inner" ;;
 	*"rm -f /data/local/tmp/trial-recovery.img"*) touch "$P/trial_removed" ;;
 	*pmsg-ramoops*) echo "[  602.284874] reboot: Restarting system" ;;
 	*reset_reason*) echo "reason" ;;
@@ -158,7 +189,7 @@ shell)
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
 esac
 EOF
-chmod +x "$W/cygpath" "$W/ps" "$W/adb" "$W/fbin/"*
+chmod +x "$W/cygpath" "$W/ps" "$W/adb" "$W/launch" "$W/fbin/"* "$W/fbin/"*/*
 printf 'capture script\n' > "$W/cap.ps1"
 export W_FBIN=$W/fbin
 
@@ -178,7 +209,7 @@ setup() {
 	echo $BOOT0 > "$PHONE/boot"
 	sed -e "s#/data/local/tmp/trial-journal#$PHONE/journal#" -e "s#/data/local/tmp/rt-op.pid#$PHONE/rt-op.pid#" \
 	    -e "s#/dev/block/by-name/RECOVERY#$PHONE/RECOVERY#" -e "s#/proc/sys/kernel/random/boot_id#$PHONE/boot#" \
-	    "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
+	    -e "s#^D=/data/local/tmp\$#D=$PHONE#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
 }
 renv() { echo PHONE="$PHONE" W_FBIN="$W_FBIN" RUN_TRIAL_ADB="$W/adb" RUN_TRIAL_PS="$W/ps" RUN_TRIAL_CYGPATH="$W/cygpath" RUN_TRIAL_TOOLS="$SRC" RUN_TRIAL_REBOOT_GRACE=${TGRACE:-4} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 RETURN_SECS=${TRET:-15}; }
 go() { local t0=$SECONDS; env $(renv) timeout 300 bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?; DUR=$((SECONDS - t0)); }
@@ -193,7 +224,7 @@ go_sig() { # $1 signal, $2 file that marks the moment
 	wait "$p"; RC=$?
 }
 # the restorer's process guard looks only at this test's own processes (other test runs may run alongside)
-rah() { env PHONE="$PHONE" W_FBIN="$W_FBIN" RAH_PROC_RE="$W/.*(run-trial|modem-m1-run)[.]sh( |\$)" RAH_ADB="$W/adb" RAH_TOOLS="$SRC" RAH_CYGPATH="$W/cygpath" RAH_ADB_WAIT=${RWAIT:-20} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 timeout 300 bash "$RAH" "$@" > "$PHONE/out" 2>&1; RC=$?; }
+rah() { env PHONE="$PHONE" W_FBIN="$W_FBIN" RAH_POLL=1 RAH_PROC_RE="$W/.*(run-trial|modem-m1-run)[.]sh( |\$)" RAH_ADB="$W/adb" RAH_TOOLS="$SRC" RAH_CYGPATH="$W/cygpath" RAH_ADB_WAIT=${RWAIT:-20} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 timeout 300 bash "$RAH" "$@" > "$PHONE/out" 2>&1; RC=$?; }
 has() { grep -q -- "$1" "$PHONE/out"; }
 ev() { grep -c -- "^$1\$" "$PHONE/events"; }
 rec() { cat "$PHONE/RECOVERY"; }
@@ -207,6 +238,12 @@ capdead() { local p; read -r p < "$PHONE/capture.pid" 2>/dev/null || return 0; !
 prog() { grep -q -- "$1" "$TD/trial-progress.log"; }
 waitfor() { local i; for i in $(seq 1 ${2:-200}); do [ -e "$1" ] && return 0; sleep 0.1; done; return 1; }
 nrestore() { grep -c " restore start " "$PHONE/journal"; }
+# jwait <regex> [s]: wait for a journal line (a delayed phone-side op ending)
+jwait() { local i; for i in $(seq 1 $((${2:-30} * 10))); do grep -q -- "$1" "$PHONE/journal" && return 0; sleep 0.1; done; return 1; }
+# disp <id> <op> [boot]: the PC's dispatch line; op <op> <id> <src> <sha>: rt-op.sh in the foreground
+disp() { echo "$1 $2 dispatched ${3:-$BOOT0}" >> "$PHONE/journal"; }
+op() { ( PATH=$W_FBIN:$PATH bash "$PHONE/rt-op.sh" "$@" ) > /dev/null 2>&1 < /dev/null; }
+lockpid() { cat "$PHONE/rt-lock.$BOOT0/pid" 2>/dev/null; }
 
 # ---- the normal run ---------------------------------------------------------------------
 T=normal; setup normal; go
@@ -307,21 +344,21 @@ check '[ $RC = 0 ] && before dd-flash-end dd-restore-start && [ "$(rec)" = $REST
 # phone); nothing may be written until that dd has ended too, then the entry is closed
 T=writer-killed; setup writer-killed; echo 40 > "$PHONE/dd_slow"
 env $(renv) RTJ_OPWAIT=4 bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1 & p=$!
-waitfor "$PHONE/dd_flash_started"; kill -9 "$(cat "$PHONE/rt-op.pid")"; wait $p; RC=$?
+waitfor "$PHONE/dd_flash_started"; kill -9 "$(lockpid)"; wait $p; RC=$?
 check '[ $RC = 3 ] && [ "$(nrestore)" = 0 ]' "uncertain after the writer died (rc $RC)"
 TOPW=4 rah
 check '[ $RC = 3 ] && has "is still running" && [ "$(ev dd-restore-start)" = 0 ]' "restorer wrote while the orphan dd ran (rc $RC)"
 TOPW=60 rah
 check '[ $RC = 0 ] && jr " flash abandoned " && before dd-flash-end dd-restore-start && [ "$(rec)" = $RESTORE ]' "dead writer not closed / not restored after its dd (rc $RC)"
-# rt-op.sh itself refuses a second writer while one runs (busy), without a start line
+# rt-op.sh itself refuses a second writer while one runs (busy: its lock), without a start line
 T=op-busy; setup op-busy; echo $IMG > "$PHONE/staged"; echo 4 > "$PHONE/dd_slow"
-( PATH=$W_FBIN:$PATH bash "$PHONE/rt-op.sh" flash b1 "$PHONE/staged" $IMG ) > /dev/null 2>&1 & p=$!
+disp b1 flash; "$W/launch" 0 flash b1 "$PHONE/staged" $IMG
 waitfor "$PHONE/dd_flash_started"
-( PATH=$W_FBIN:$PATH bash "$PHONE/rt-op.sh" restore b2 "$PHONE/bright" $RESTORE ) > /dev/null 2>&1; wait $p
+disp b2 restore; op restore b2 "$PHONE/bright" $RESTORE; jwait "^b1 flash done"
 check 'jr "^b2 restore failed busy$" && ! jr "^b2 restore start" && jr "^b1 flash done $IMG" && [ "$(rec)" = $IMG ]' "busy writer not refused: $(tr "\n" "|" < "$PHONE/journal")"
 # rt-op.sh refuses a source whose hash is wrong, before writing
 T=op-badsrc; setup op-badsrc; echo abcd > "$PHONE/staged"
-( PATH=$W_FBIN:$PATH bash "$PHONE/rt-op.sh" flash c1 "$PHONE/staged" $IMG ) > /dev/null 2>&1
+disp c1 flash; op flash c1 "$PHONE/staged" $IMG
 check 'jr "^c1 flash failed source-sha$" && [ "$(rec)" = $RESTORE ] && [ "$(ev dd-flash-start)" = 0 ]' "bad source written"
 # the boot id after the return is unreadable: rc 6, no restore (also with a failed capture)
 T=empty-boot1; setup empty-boot1; echo emptyboot > "$PHONE/reboot_mode"; echo bytes0 > "$PHONE/cap_mode"; go
@@ -372,8 +409,9 @@ T=rah-not-49; setup rah-not-49; echo 6.12.93-crownlte > "$PHONE/kernel"; rah
 check '[ $RC = 3 ] && has "RECOVERY STILL ARMED: not the normal 4.9 system"' "not 4.9 (rc $RC)"
 T=rah-pending; setup rah-pending; echo abcd > "$PHONE/RECOVERY"; echo "x1 reboot pending $BOOT0" > "$PHONE/journal"; rah
 check '[ $RC = 3 ] && has "reboot x1 pending on this boot" && [ "$(ev dd-restore-start)" = 0 ]' "S66: reboot pending on this boot (rc $RC)"
+# (R15 B2) no same-boot override of a pending reboot any more
 rah --accept-unfinished x1
-check '[ $RC = 0 ] && jr "x1 reboot resolved $BOOT0" && [ "$(rec)" = $RESTORE ]' "--accept-unfinished for a pending reboot (rc $RC)"
+check '[ $RC = 3 ] && has "it cannot be accepted, only a new boot ends it: restore-after-hang.sh --reboot-first x1" && ! jr "x1 reboot resolved" && [ "$(ev dd-restore-start)" = 0 ]' "B2: --accept-unfinished still overrides a pending reboot (rc $RC)"
 T=rah-unfinished; setup rah-unfinished; echo abcd > "$PHONE/RECOVERY"; echo "x2 flash start 999999 $BOOTX" > "$PHONE/journal"; rah
 check '[ $RC = 3 ] && has "x2 flash started on another boot" && [ "$(ev dd-restore-start)" = 0 ]' "S66: unfinished write from another boot (rc $RC)"
 rah --accept-unfinished wrong-id
@@ -383,5 +421,157 @@ check '[ $RC = 0 ] && jr "x2 flash abandoned abcd $BOOT0" && [ "$(rec)" = $RESTO
 T=rah-trial-running; setup rah-trial-running; mkdir -p "$PHONE/x"; printf 'sleep 20\n' > "$PHONE/x/run-trial.sh"
 bash "$PHONE/x/run-trial.sh" & p=$!; sleep 0.5; rah; kill $p 2>/dev/null; wait $p 2>/dev/null
 check '[ $RC = 3 ] && has "a run-trial.sh / modem-m1-run.sh is still running"' "S66: restorer while a trial runs (rc $RC)"
+
+# ---- round 15: Sol R10 B1, a dispatch that has not written its start line yet ----------------
+# B1 (Sol's reproduction): a flash was dispatched (by a run-trial.sh since killed) and its launch
+# reaches the phone late. The restorer must not take "RECOVERY normal, journal clear" as final;
+# the late flash must not change RECOVERY after the restorer's rc 0.
+T=b1-restorer; setup b1-restorer; echo $IMG > "$PHONE/staged"
+disp f1 flash; "$W/launch" 8 flash f1 "$PHONE/staged" $IMG
+rah; R1=$RC; jwait "^f1 flash \(done\|failed\)" 30
+check '[ $R1 = 0 ] && [ "$(rec)" = $RESTORE ] && [ "$(ev dd-flash-start)" = 0 ]' "B1: the restorer returned rc $R1 and a delayed flash changed RECOVERY afterwards ($(rec | cut -c1-8)): $(tr "\n" "|" < "$PHONE/journal")"
+# the late launch refuses: cancelled (the restore ran first) or busy (it still held its lock)
+check 'has "dispatched on this boot without a start: a restore cancels it" && jr "^f1 flash cancelled rah-" && jr "^f1 flash failed \(cancelled\|busy\)$" && ! jr "^f1 flash start"' "B1: the open dispatch not cancelled: $(tr "\n" "|" < "$PHONE/journal")"
+# B1 in run-trial.sh: the flash launch arrives after the wait; the exit restore cancels it
+T=b1-trial; setup b1-trial; echo 6 > "$PHONE/launch_delay_flash"; TOPW=3 go
+jwait " flash failed \(cancelled\|busy\)$" 30
+# the late launch refuses: superseded by the restore's newer dispatch, cancelled by it, or busy
+check '[ $RC = 1 ] && has "has not started within 3s" && jr " flash failed \(cancelled\|busy\)$" && ! jr " flash start " && jr "r-1 restore done $RESTORE" && [ "$(rec)" = $RESTORE ] && [ "$(ev dd-flash-start)" = 0 ] && [ "$(grep -c "^rebooted" "$PHONE/events")" = 0 ]' "B1: a late flash launch (rc $RC, RECOVERY $(rec | cut -c1-8)): $(tr "\n" "|" < "$PHONE/journal")"
+rah
+check '[ $RC = 0 ] && has "RECOVERY already the normal image" && [ "$(rec)" = $RESTORE ]' "B1: after the cancelled flash (rc $RC)"
+# an open dispatch fences a new trial (write mode) until a restore cancels it
+T=b1-preflight; setup b1-preflight; disp old-f flash; go
+check '[ $RC = 1 ] && has "refused: the journal shows old-f flash dispatched on this boot without a start or an end" && [ "$(ev dd-flash-start)" = 0 ]' "an open dispatch did not fence the preflight (rc $RC)"
+# a dispatch stamped with another boot can never start: it does not fence
+T=b1-dispatch-other-boot; setup b1-dispatch-other-boot; disp old-f flash $BOOTX; go
+check '[ $RC = 0 ]' "a dispatch from another boot fenced (rc $RC)"
+# the dispatch line could not be journaled: the launch is never sent, nothing is armed
+T=b1-dispatch-lost; setup b1-dispatch-lost; touch "$PHONE/journal_drop_dispatch"; go
+check '[ $RC = 1 ] && has "could not be journaled; not launched" && ! grep -q "^dispatch flash" "$PHONE/events" && [ "$(rec)" = $RESTORE ]' "dispatch not journaled (rc $RC)"
+# the PC's own wait ends before a started write ends: uncertain as before (no restore over it)
+# rt-op.sh under its lock: superseded, cancelled, conflicting, duplicate, stale and unknown dispatches
+T=op-protocol; setup op-protocol; echo $IMG > "$PHONE/staged"
+disp p1 flash; disp p2 restore; op flash p1 "$PHONE/staged" $IMG
+check 'jr "^p1 flash failed cancelled$" && ! jr "^p1 flash start" && [ "$(rec)" = $RESTORE ]' "a superseded flash ran: $(tr "\n" "|" < "$PHONE/journal")"
+op restore p2 "$PHONE/bright" $RESTORE
+check 'jr "^p2 restore done $RESTORE$"' "the newest restore did not run"
+disp p3 flash; disp p4 restore; op restore p4 "$PHONE/bright" $RESTORE; op flash p3 "$PHONE/staged" $IMG
+check 'jr "^p3 flash cancelled p4$" && jbefore "^p3 flash cancelled p4" "^p4 restore start" && jr "^p3 flash failed cancelled$" && ! jr "^p3 flash start" && [ "$(rec)" = $RESTORE ]' "a restore did not cancel the earlier dispatch: $(tr "\n" "|" < "$PHONE/journal")"
+disp p5 restore; disp p6 flash; op flash p6 "$PHONE/staged" $IMG
+check 'jr "^p6 flash failed conflict$" && ! jr "^p6 flash start"' "a flash ran beside another open dispatch"
+op restore p5 "$PHONE/bright" $RESTORE
+check 'jr "^p5 restore done"' "the open restore did not run once the flash had failed"
+disp p10 restore; disp p11 restore; op restore p10 "$PHONE/bright" $RESTORE
+check 'jr "^p10 restore failed cancelled$" && ! jr "^p10 restore start"' "an older restore ran under a newer open dispatch"
+op restore p11 "$PHONE/bright" $RESTORE
+check 'jr "^p11 restore done"' "the newer restore did not run"
+op flash p7 "$PHONE/staged" $IMG
+check 'jr "^p7 flash failed no-dispatch$" && ! jr "^p7 flash start"' "an undispatched op ran"
+disp p8 flash $BOOTX; op flash p8 "$PHONE/staged" $IMG
+check 'jr "^p8 flash failed stale-boot$" && ! jr "^p8 flash start"' "a dispatch of another boot ran"
+disp p9 restore; op restore p9 "$PHONE/bright" $RESTORE; op restore p9 "$PHONE/bright" $RESTORE
+check '[ "$(grep -c "^p9 restore start" "$PHONE/journal")" = 1 ] && jr "^p9 restore failed duplicate$"' "a dispatch ran twice"
+check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ ! -e "$PHONE/rt-lock.$BOOT0" ]' "protocol: a flash was written, or the lock was left"
+# the lock: held by a live writer (busy), by a dead one (broken), with no holder (busy), by a
+# dead shell whose process group lives on (its dd: busy), from another boot (ignored, removed)
+T=op-lock; setup op-lock
+sleep 30 & lp=$!
+mkdir "$PHONE/rt-lock.$BOOT0"; echo $lp > "$PHONE/rt-lock.$BOOT0/pid"
+disp k1 restore; op restore k1 "$PHONE/bright" $RESTORE
+check 'jr "^k1 restore failed busy$" && ! jr "^k1 restore start" && [ "$(lockpid)" = $lp ]' "a live lock was not respected"
+kill $lp; wait $lp 2>/dev/null
+disp k2 restore; op restore k2 "$PHONE/bright" $RESTORE
+check 'jr "^k2 restore done" && [ ! -e "$PHONE/rt-lock.$BOOT0" ]' "a dead holder's lock was not broken: $(tr "\n" "|" < "$PHONE/journal")"
+mkdir "$PHONE/rt-lock.$BOOT0"; disp k3 restore; op restore k3 "$PHONE/bright" $RESTORE
+check 'jr "^k3 restore failed busy$"' "a lock without a holder was broken"
+rmdir "$PHONE/rt-lock.$BOOT0"
+bash -c 'set -m; bash -c "sleep 6 & echo \$\$ > \"$PHONE/grp\"; exit 0" & wait' > /dev/null 2>&1
+mkdir "$PHONE/rt-lock.$BOOT0"; cp "$PHONE/grp" "$PHONE/rt-lock.$BOOT0/pid"
+disp k4 restore; op restore k4 "$PHONE/bright" $RESTORE
+check 'jr "^k4 restore failed busy$" && ! kill -0 "$(cat "$PHONE/grp")" 2>/dev/null' "a lock whose holder's group still runs (its dd) was broken"
+sleep 6.5; disp k5 restore; op restore k5 "$PHONE/bright" $RESTORE
+check 'jr "^k5 restore done"' "the lock was not broken once the group had ended"
+mkdir "$PHONE/rt-lock.$BOOTX"; echo 1 > "$PHONE/rt-lock.$BOOTX/pid"; disp k6 restore; op restore k6 "$PHONE/bright" $RESTORE
+check 'jr "^k6 restore done" && [ ! -e "$PHONE/rt-lock.$BOOTX" ]' "another boot's lock blocked, or was left"
+# mkdir in the mock is atomic like toybox mkdir on the phone (one of several racing creators wins)
+for i in 1 2 3; do
+	rm -rf "$PHONE/mk"; for j in 1 2 3 4 5 6; do ( mkdir "$PHONE/mk" 2>/dev/null && echo won ) & done > "$PHONE/mk.out"; wait
+	check '[ "$(grep -c won "$PHONE/mk.out")" = 1 ]' "mkdir is not exclusive in the mock"
+done
+rm -rf "$PHONE/mk"
+# two restores launched together: never two writers, and the older never writes
+for i in 1 2 3 4; do
+	disp q$i-a restore; disp q$i-b restore
+	"$W/launch" 0 restore q$i-a "$PHONE/bright" $RESTORE; "$W/launch" 0 restore q$i-b "$PHONE/bright" $RESTORE
+	jwait "^q$i-a restore \(failed\|done\)" 20; jwait "^q$i-b restore \(failed\|done\)" 20
+	check '! jr "^q$i-a restore start" && [ "$(grep -c "^q$i-[ab] restore start" "$PHONE/journal")" -le 1 ]' "racing restores: $(grep "^q$i-" "$PHONE/journal" | tr "\n" "|")"
+done
+check '[ ! -e "$PHONE/rt-lock.$BOOT0" ]' "racing restores left the lock"
+
+# ---- round 15: Sol R10 B2, the same-boot override of a pending reboot -------------------------
+# B2 (Sol's reproduction): a reboot request accepted late; a manual override on the SAME boot let
+# a restore run while that reboot could still fire (here it fires in the middle of the restore)
+T=b2-override; setup b2-override; echo 12 > "$PHONE/late_delay"; echo 2 > "$PHONE/return_delay"; go
+RIDP=$(grep " reboot pending " "$PHONE/journal" | head -1 | cut -d' ' -f1)
+check '[ $RC = 3 ] && has "only a new boot ends it: restore-after-hang.sh --reboot-first $RIDP"' "B2: late reboot (rc $RC)"
+echo 8 > "$PHONE/dd_slow"; rah --accept-unfinished "$RIDP"; R2=$RC
+waitfor "$PHONE/rebooted_flag" 300; sleep 1
+check '[ $R2 = 3 ] && ! jr "$RIDP reboot resolved" && ! before dd-restore-start rebooted' "B2: the pending reboot was overridden on its boot, or a restore ran under it (rc $R2): $(tr "\n" " " < "$PHONE/events")"
+rm -f "$PHONE/dd_slow"; waitfor "$PHONE/online" 100; rah
+check '[ $RC = 0 ] && jr "$RIDP reboot confirmed " && [ "$(rec)" = $RESTORE ]' "B2: after the late reboot (rc $RC)"
+# the one same-boot resolution: a normal reboot to the system, a NEW 4.9 boot, then the restore
+T=b2-reboot-first; setup b2-reboot-first; echo $IMG > "$PHONE/RECOVERY"; echo "x1 reboot pending $BOOT0" > "$PHONE/journal"
+rah --reboot-first wrong
+check '[ $RC = 3 ] && has "does not name a reboot pending on this boot" && [ "$(grep -c reboot-system-request "$PHONE/events")" = 0 ]' "--reboot-first with a wrong id (rc $RC)"
+rah --reboot-first x1
+check '[ $RC = 0 ] && has "normal reboot to the system" && has "new boot .* (was $BOOT0)" && before "rebooted system" dd-restore-start && [ "$(rec)" = $RESTORE ]' "--reboot-first (rc $RC): $(tr "\n" " " < "$PHONE/events")"
+check 'jr "^x1 reboot confirmed " && jr "^rah-.*-reboot reboot pending $BOOT0" && jr "^rah-.*-reboot reboot confirmed " && [ "$(grep -c "^rebooted recovery" "$PHONE/events")" = 0 ]' "--reboot-first journal: $(tr "\n" "|" < "$PHONE/journal")"
+T=b2-reboot-ignored; setup b2-reboot-ignored; echo $IMG > "$PHONE/RECOVERY"; echo "x1 reboot pending $BOOT0" > "$PHONE/journal"; echo noop > "$PHONE/sys_reboot_mode"
+RWAIT=4 rah --reboot-first x1
+check '[ $RC = 3 ] && has "no new boot within 15 min after the normal reboot" && [ "$(ev dd-restore-start)" = 0 ] && [ "$(rec)" = $IMG ]' "a normal reboot that did not happen (rc $RC)"
+T=b2-reboot-first-clear; setup b2-reboot-first-clear; rah --reboot-first x1
+check '[ $RC = 3 ] && has "shows no reboot pending on this boot" && [ "$(grep -c reboot-system-request "$PHONE/events")" = 0 ]' "--reboot-first without a pending reboot (rc $RC)"
+
+# ---- round 15: journal failures ---------------------------------------------------------------
+# an unreadable journal: the restorer never reports normal (round 14 printed its end marker anyway)
+T=j-unreadable-rah; setup j-unreadable-rah; touch "$PHONE/journal_unreadable"; rah
+check '[ $RC = 3 ] && has "the phone journal /data/local/tmp/trial-journal could not be read" && [ "$(ev dd-restore-start)" = 0 ]' "unreadable journal taken as clear (rc $RC)"
+T=j-missing-rah; setup j-missing-rah; rm -f "$PHONE/journal"; rah
+check '[ $RC = 3 ] && has "could not be read (it is missing)"' "a missing journal taken as clear (rc $RC)"
+T=j-missing-trial; setup j-missing-trial; rm -f "$PHONE/journal"; go
+check '[ $RC = 0 ] && jr " preflight $BOOT0"' "run-trial.sh does not create a missing journal (rc $RC)"
+# a sync that fails, an append that is lost: refused before arming
+T=j-nosync; setup j-nosync; touch "$PHONE/journal_nosync"; go
+check '[ $RC = 1 ] && has "refused: the phone journal /data/local/tmp/trial-journal is missing or unwritable" && [ "$(ev dd-flash-start)" = 0 ]' "a failing sync not refused (rc $RC)"
+T=j-drop; setup j-drop; touch "$PHONE/journal_drop"; go
+check '[ $RC = 1 ] && has "missing or unwritable" && [ "$(ev dd-flash-start)" = 0 ]' "a lost append not refused (rc $RC)"
+# the journal becomes unwritable after the flash: never rc 0 or 4, RECOVERY STILL ARMED
+T=j-ro-after-flash; setup j-ro-after-flash
+( jwait " flash done " 100 && touch "$PHONE/journal_ro" ) & go; wait
+check '[ $RC = 3 ] && has "RECOVERY STILL ARMED" && [ "$(grep -c "^rebooted" "$PHONE/events")" = 0 ] && [ "$(rec)" = $IMG ]' "journal unwritable after the flash (rc $RC)"
+# an open entry far up the journal is still seen (round 14 read only the last 80 lines)
+T=j-long; setup j-long; echo abcd > "$PHONE/RECOVERY"; echo "x2 flash start 999999 $BOOTX" > "$PHONE/journal"
+for i in $(seq 1 120); do echo "rt-$i preflight $BOOT0" >> "$PHONE/journal"; done
+rah
+check '[ $RC = 3 ] && has "x2 flash started on another boot" && [ "$(ev dd-restore-start)" = 0 ]' "an open entry beyond the last 80 lines missed (rc $RC)"
+# rt-op.sh: a journal append or its read-back that fails stops it before RECOVERY is touched
+T=op-nosync; setup op-nosync; echo $IMG > "$PHONE/staged"; disp n1 flash; touch "$PHONE/journal_nosync"
+"$W/launch" 0 flash n1 "$PHONE/staged" $IMG; jwait "^n1 flash failed" 20
+check 'jr "^n1 flash failed journal$" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ ! -e "$PHONE/rt-lock.$BOOT0" ]' "rt-op wrote although its journal sync failed: $(tr "\n" "|" < "$PHONE/journal")"
+T=op-nogrep; setup op-nogrep; echo $IMG > "$PHONE/staged"; disp n2 flash; touch "$PHONE/op_nogrep"
+"$W/launch" 0 flash n2 "$PHONE/staged" $IMG; jwait "^n2 flash failed" 20
+check 'jr "^n2 flash failed" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "rt-op wrote although its journal read-back failed: $(tr "\n" "|" < "$PHONE/journal")"
+# --status only reads: clear, then an open dispatch, then a reboot of an earlier boot (not confirmed by it)
+T=rah-status; setup rah-status; rah --status
+check '[ $RC = 0 ] && has "status: nothing open, RECOVERY the normal image" && [ ! -s "$PHONE/journal" ]' "--status on a clear journal (rc $RC)"
+disp s1 flash; rah --status
+check '[ $RC = 3 ] && has "status: NOT clear (journal dispatched; open dispatches: s1 flash" && [ "$(wc -l < "$PHONE/journal")" = 1 ] && [ "$(ev dd-restore-start)" = 0 ]' "--status with an open dispatch (rc $RC)"
+echo "s2 reboot pending $BOOTX" > "$PHONE/journal"; echo abcd > "$PHONE/RECOVERY"; rah --status
+check '[ $RC = 3 ] && has "status: NOT clear (journal reboot-happened" && [ "$(wc -l < "$PHONE/journal")" = 1 ] && [ "$(rec)" = abcd ]' "--status wrote or passed (rc $RC)"
+rah --status extra
+check '[ $RC = 3 ] && has "usage: restore-after-hang.sh"' "--status with an argument (rc $RC)"
+# a liveness answer that cannot be had is not "gone"
+T=alive-unknown; setup alive-unknown; echo "y1 flash start notapid $BOOT0" > "$PHONE/journal"; TOPW=2 rah
+check '[ $RC = 3 ] && has "could not be checked" && ! jr "y1 flash abandoned"' "an unknown liveness taken as dead (rc $RC)"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi

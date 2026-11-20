@@ -7,14 +7,16 @@
 #
 # Exit status (the run sheets and modem-m1-run.sh rely on these):
 #   0  the trial ran: a confirmed new 4.9 boot after the reboot, launch evidence in this
-#      attempt's capture, RECOVERY restored and verified
+#      attempt's capture, RECOVERY restored and verified (the journal shows nothing open)
 #   1  refused or failed before the reboot (preflight, push, flash); RECOVERY verified normal
-#      again if it had been flashed (else rc 3)
+#      again if a flash was dispatched (else rc 3). (R15) This includes a flash that did not start
+#      within the wait: the restore cancels its dispatch on the phone
 #   2  the phone did not return to adb in RETURN_SECS (RECOVERY STILL ARMED)
-#   3  RECOVERY could not be restored and verified (RECOVERY STILL ARMED). (R14) This includes
-#      TRIAL INDETERMINATE: the reboot request may have been accepted but the old 4.9 boot was
-#      still there (after the grace period, or after the return), so nothing is restored under a
-#      reboot that may still happen
+#   3  RECOVERY could not be restored and verified (RECOVERY STILL ARMED), including a journal
+#      that cannot be read or written. (R14) This includes TRIAL INDETERMINATE: the reboot
+#      request may have been accepted but the old 4.9 boot was still there (after the grace
+#      period, or after the return), so nothing is restored under a reboot that may still
+#      happen; (R15) only a new boot ends it (restore-after-hang.sh --reboot-first <id>)
 #   4  the trial did not run: the reboot request was refused before it was sent; RECOVERY
 #      restored and verified
 #   5  the capture failed or shows no launch evidence; RECOVERY restored and verified
@@ -26,8 +28,11 @@
 # (R14, the owner's design) Every RECOVERY write is ONE phone-side journaled operation: rt-op.sh,
 # started detached, appends start/done/failed lines to /data/local/tmp/trial-journal (fsync'd).
 # This script never trusts an adb client's exit status for a write; it waits for the journal line
-# (rt-journal.sh). No write is dispatched while the journal shows a write in flight, an unfinished
-# write from another boot, or a reboot pending on the current boot. The reboot request is
+# (rt-journal.sh). (R15, Sol R10 B1) The intent is journaled first ("dispatched", read back), and
+# rt-op.sh runs only under a phone-side lock while its dispatch is still open; a restore cancels
+# earlier open dispatches. No write is dispatched while the journal shows a write in flight, an
+# open dispatch, an unfinished write from another boot, or a reboot pending on the current boot;
+# every journal append is synced and read back. The reboot request is
 # journaled as pending before it is sent; RECOVERY is restored only after a confirmed NEW 4.9
 # boot, or after a refusal that is definite before dispatch. A missing or unwritable journal
 # refuses before arming. HUP/INT/TERM are deferred for the whole dispatch and confirmation of a
@@ -97,17 +102,19 @@ case "$(ab 20 shell uname -r 2>/dev/null | tr -d '\r')" in
   4.9.*) ;;
   *) log "refused: the phone is not on its normal 4.9 system (or not reachable)"; exit 1 ;;
 esac
-RH0=$(rtj_recovery_sha)
-[ "$RH0" = "$RESTORE" ] || { log "refused: RECOVERY is not the normal image before the trial ($RH0); restore it first"; exit 1; }
-bright_ok || { log "refused: $BRIGHT on the phone is missing or not the normal image; re-stage it first"; exit 1; }
 # Boot id of the 4.9 boot: after the return a valid one that differs is required (Sol modem R7
 # S49, R8 S55). Read before arming: an unreadable one refuses here.
 BOOT0=$(boot_id)
 [[ $BOOT0 =~ $BOOTID_RE ]] || { log "refused: the 4.9 boot id is unreadable ('$BOOT0')"; exit 1; }
-# (R14) the journal: writable, and nothing open on it (a running write, an unfinished one from
-# another boot, a reboot pending on this boot); the op script on the phone, by hash
+# (R14) the journal: writable, and nothing open on it (a running write, an open dispatch, an
+# unfinished one from another boot, a reboot pending on this boot). (R15) Checked before RECOVERY
+# is read, so a write that was still in flight cannot change it after the check.
 rtj_append "$RID preflight $BOOT0" || { log "refused: the phone journal $RTJ_J is missing or unwritable"; exit 1; }
 rtj_ready "$BOOT0" || { log "refused: $RTJ_WHY (resolve it first: run sheet, restore-after-hang.sh)"; exit 1; }
+RH0=$(rtj_recovery_sha)
+[ "$RH0" = "$RESTORE" ] || { log "refused: RECOVERY is not the normal image before the trial ($RH0); restore it first"; exit 1; }
+bright_ok || { log "refused: $BRIGHT on the phone is missing or not the normal image; re-stage it first"; exit 1; }
+# the op script on the phone, by hash
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "refused: rt-op.sh could not be placed on the phone"; exit 1; }
 
 log "push"
@@ -168,18 +175,20 @@ trap on_exit EXIT
 log "flash RECOVERY"
 ARMED=1
 CRIT=flash; progress "flash-start"
-rtj_dispatch flash "$RID-f" /data/local/tmp/trial-recovery.img "$H" "$BOOT0"; FRC=$?
+rtj_dispatch flash "$RID-f" /data/local/tmp/trial-recovery.img "$H" "$BOOT0" write; FRC=$?
 case $FRC in
 0) progress "flash-done rc=0" ;;
 1) progress "flash-done rc=1 ($RTJ_FAIL)" ;;
-2) progress "flash-done rc=2 (fenced)" ;;
-*) UNCERTAIN=1; progress "flash-uncertain" ;;
+2) progress "flash-done rc=2 (not launched)" ;;	# nothing launched; the exit restore still verifies RECOVERY
+*) if [ "$RTJ_STARTED" = 1 ]; then UNCERTAIN=1; progress "flash-uncertain"; else progress "flash-not-started"; fi ;;
 esac
 CRIT=
-if [ "$FRC" = 3 ]; then
+if [ "$FRC" = 3 ] && [ "$UNCERTAIN" = 1 ]; then
   log "RECOVERY STILL ARMED: $RTJ_WHY; not writing over it (verify once the phone is back: run sheet)"
   exit 3
 fi
+# (R15) a flash that has not started: the restore on exit cancels its open dispatch on the phone
+[ "$FRC" = 3 ] && { log "flash failed: $RTJ_WHY; the restore cancels it"; exit 1; }
 [ "$FRC" = 2 ] && { log "flash refused: $RTJ_WHY"; exit 1; }
 [ "$FRC" = 1 ] && { log "flash failed on the phone: $RTJ_FAIL"; exit 1; }
 stop_if_asked
@@ -252,7 +261,7 @@ if [ "$gone" = 0 ]; then
     rtj_append "$RID reboot indeterminate $BOOT0" || log "the indeterminate reboot could not be journaled (the pending entry stays)"
     kill "$CP" 2>/dev/null; wait "$CP" 2>/dev/null; CP=
     UNCERTAIN=1
-    log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; once the phone has really rebooted (new boot), or after review: restore-after-hang.sh (run sheet)"
+    log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $RID (run sheet)"
     exit 3
   fi
   log "reboot ambiguous: after ${GRACE}s the transport is '$st' and the boot id '${B:-unreadable}'; the capture goes on"
@@ -311,7 +320,7 @@ elif [ "$BOOT0" = "$BOOT1" ]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id did not change (before $BOOT0, after $BOOT1): the trial did not run, and the reboot request may still be pending"
   rtj_append "$RID reboot indeterminate $BOOT0" || true
   UNCERTAIN=1
-  log "RECOVERY STILL ARMED: not restored under a reboot that may still happen (run sheet)"
+  log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $RID (run sheet)"
   exit 3
 fi
 case "$K1" in 4.9.*) ;; *) log "RECOVERY STILL ARMED: back on '$K1', not on 4.9"; UNCERTAIN=1; exit 3 ;; esac
