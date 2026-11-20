@@ -1920,10 +1920,10 @@ While the phone sleeps:
        | 1 | refused or failed before the reboot (round 15: also a flash that did not start within the wait; the restore cancels it) | normal, or restored |
        | 2 | the phone did not return | STILL ARMED |
        | 3 | RECOVERY not verified, including **TRIAL INDETERMINATE** (the reboot request may have been accepted but the old 4.9 boot was still there) and (round 15) a journal that cannot be read or written | nothing restored under it |
-       | 4 | the reboot request was refused before it was sent | restored and verified |
+       | 4 | the reboot request was refused before the reboot command started (round 17b: a command that started and then failed or was killed is rc 3) | restored and verified |
        | 5 | the capture failed or shows no launch evidence | restored and verified |
        | 6 | the 4.9 boot id after the return was unreadable | not restored |
-       | 129/130/143 | interrupted (a write or the reboot request in flight is finished first) | see its log |
+       | 129/130/143 | interrupted (a write or the reboot request in flight is finished first; round 17b: after the reboot request, the phone's return and the restore too) | restored and verified |
    - **Before interpreting any evidence, and before any retry**, keep from the pack dir:
      - `run.log`, with its final `RECOVERY restored` / `RECOVERY STILL ARMED` / `TRIAL ...`
        lines and the `run-trial exit <n>` line;
@@ -1938,6 +1938,12 @@ While the phone sleeps:
      until that entry is reviewed: see the modem RUN-SHEET, "M1: restore RECOVERY by hand".
      - `bash /c/Users/Patrick/tools/restore-after-hang.sh --status` shows the journal state and
        RECOVERY's hash, and writes nothing.
+     - (Round 17b) A capture whose Windows child processes outlived it is rc 5 (`native child
+       processes ... still running`): end each survivor by its Windows pid before the next try.
+     - (Round 17b) A `RECOVERY MAY BE ARMED: this run was interrupted after the trial reboot <id>
+       ...` line (exit 3; a second signal stopped `run-trial.sh` during the trial): follow
+       "Interrupted after the reboot request" in the modem RUN-SHEET ("M1: restore RECOVERY by
+       hand", step 5).
      - (Round 15) After `TRIAL INDETERMINATE` the reboot request stays pending on the current
        boot, and there is no override for it any more: only a new boot ends it.
        `bash /c/Users/Patrick/tools/restore-after-hang.sh --reboot-first <id>` (the id is in the
