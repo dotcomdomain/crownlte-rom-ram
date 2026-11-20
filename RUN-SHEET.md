@@ -1877,12 +1877,16 @@ While the phone sleeps:
      with `PHONE DID NOT RETURN`, the pmsg and reset-reason files of that attempt are missing, not
      stale. Run attempts one at a time, never two `run-trial.sh` at once.
    - `RETURN_SECS=600` gives the restarted phone 10 min to come back.
-   - **`run-trial.sh` since 2026-11-19 (modem rounds 13-14).** Every RECOVERY write is a
+   - **`run-trial.sh` since 2026-11-19 (modem rounds 13-15).** Every RECOVERY write is a
      phone-side journaled operation (`rt-op.sh`, journal `/data/local/tmp/trial-journal`), and the
      reboot request is journaled as pending. RECOVERY is restored only after a confirmed NEW 4.9
      boot, or after a refusal that is definite before the request was sent.
-     - Its preflight also refuses when the phone journal is unwritable, or shows a write or a
-       reboot still open.
+     - (Round 15) Each write is journaled as `dispatched` (and read back) before it is launched;
+       `rt-op.sh` runs only under a phone-side lock while that dispatch is open, and a restore
+       cancels earlier open dispatches, so a launch that reaches the phone late cannot write
+       after a restore.
+     - Its preflight also refuses when the phone journal cannot be read, written, synced or read
+       back, or shows a dispatch, a write or a reboot still open.
      - It archives `trial-progress.log` and `journal-tail.txt` with the other files.
      - The attempt also needs launch evidence: `done bytes=` above 0, `probeSent=True`, and the
        device's own `ROMRAM container outer_pid=... started` record in this attempt's
@@ -1892,9 +1896,9 @@ While the phone sleeps:
        | rc | Meaning | RECOVERY |
        |---|---|---|
        | 0 | the trial ran | restored and verified |
-       | 1 | refused or failed before the reboot | normal, or restored |
+       | 1 | refused or failed before the reboot (round 15: also a flash that did not start within the wait; the restore cancels it) | normal, or restored |
        | 2 | the phone did not return | STILL ARMED |
-       | 3 | RECOVERY not verified, including **TRIAL INDETERMINATE** (the reboot request may have been accepted but the old 4.9 boot was still there) | nothing restored under it |
+       | 3 | RECOVERY not verified, including **TRIAL INDETERMINATE** (the reboot request may have been accepted but the old 4.9 boot was still there) and (round 15) a journal that cannot be read or written | nothing restored under it |
        | 4 | the reboot request was refused before it was sent | restored and verified |
        | 5 | the capture failed or shows no launch evidence | restored and verified |
        | 6 | the 4.9 boot id after the return was unreadable | not restored |
@@ -1903,13 +1907,22 @@ While the phone sleeps:
      - `run.log`, with its final `RECOVERY restored` / `RECOVERY STILL ARMED` / `TRIAL ...`
        lines and the `run-trial exit <n>` line;
      - `trial-progress.log`, the PC's record of every write and reboot step;
-     - `journal-tail.txt`, the phone journal's tail, written when `run-trial.sh` ends.
+     - `journal-tail.txt`, the phone journal (since round 15 all of it), written when
+       `run-trial.sh` ends.
      Judge the evidence only after rc 0, and also after rc 5 (the trial ran, the capture is
      incomplete).
    - **rc 2, 3 or 6, a `RECOVERY STILL ARMED` line, or no `run-trial exit` line:** do not retry.
      First restore RECOVERY with `bash /c/Users/Patrick/tools/restore-after-hang.sh`, after
      `run-trial.sh` has exited (it refuses while one runs). It refuses on an open journal entry
      until that entry is reviewed: see the modem RUN-SHEET, "M1: restore RECOVERY by hand".
+     - `bash /c/Users/Patrick/tools/restore-after-hang.sh --status` shows the journal state and
+       RECOVERY's hash, and writes nothing.
+     - (Round 15) After `TRIAL INDETERMINATE` the reboot request stays pending on the current
+       boot, and there is no override for it any more: only a new boot ends it.
+       `bash /c/Users/Patrick/tools/restore-after-hang.sh --reboot-first <id>` (the id is in the
+       `RECOVERY STILL ARMED: ... --reboot-first <id>` line) requests a normal reboot to the
+       system (`adb reboot`, which boots BOOT, not the trial RECOVERY), waits for a NEW 4.9 boot
+       id, and then restores.
 3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
    `powershell -ExecutionPolicy Bypass -File C:\Users\Patrick\tools\trial-romram-20261104\romram-sleepu.ps1`
    It:
