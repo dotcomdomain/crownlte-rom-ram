@@ -3,7 +3,8 @@
 # adb that keeps the phone's state in files, and fake run-trial.sh scripts
 # with selectable behaviours. No phone, no adb, no real image. (R17) The fake
 # phone runs the REAL rt-op.sh (its journal, its validator, its restore) with
-# the phone's paths mapped to the state files.
+# the phone's paths mapped to the state files. (R17b, Sol R11) A competing flash dispatched and
+# in flight at this script's own RECOVERY read (race_read = the read's number).
 # usage: modem-m1-run-test.sh <romram-src> <empty workdir>
 # Prints "modem-m1-run-test: PASS <n> checks".
 set -u
@@ -48,6 +49,16 @@ shell)
 	*"sha256sum /dev/block/by-name/RECOVERY"*)
 		# slow_recovery_read: a read that takes 2 s and then fails (interrupt it)
 		if [ -e "$P/slow_recovery_read" ]; then touch "$P/reading_recovery"; sleep 2; exit 1; fi
+		# (R17b) race_read N: at the N-th read a flash "cf" of $P/racesrc is dispatched through the
+		# real rt-op.sh and launched; this read answers while its dd is under way
+		if [ -e "$P/race_read" ]; then
+			k=$(( $(cat "$P/nread" 2>/dev/null || echo 0) + 1 )); echo $k > "$P/nread"
+			if [ "$k" = "$(cat "$P/race_read")" ]; then
+				b=$(cat "$P/boot"); PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$P/rt-op.sh" dispatch cf flash $b > "$P/race.out" 2>&1
+				bash -c 'set -m; ( PATH=$W_FBIN:$W_TOOLBIN exec "$BASH_BIN" "$PHONE/rt-op.sh" exec "$@" ) > /dev/null 2>&1 < /dev/null &' _ flash cf $b "$P/racesrc" "$(cat "$P/racesrc")"
+				for i in $(seq 1 150); do grep -q "^cf start " "$P/journal" && break; sleep 0.1; done
+			fi
+		fi
 		echo "$(cat "$P/recovery")  /dev/block/by-name/RECOVERY" ;;
 	*"sha256sum /data/local/tmp/bright-recovery.img"*) echo "$(cat "$P/bright")  /data/local/tmp/bright-recovery.img" ;;
 	*"dd if=/data/local/tmp/bright-recovery.img of=/dev/block/by-name/RECOVERY"*)
@@ -62,7 +73,7 @@ EOF
 mkdir -p "$W/fbin" "$W/toolbin"
 for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head; do MSYS=winsymlinks:sys ln -s "$(command -v $t)" "$W/toolbin/$t"; done
 printf '#!/bin/bash\nfor f; do [ -f "$f" ] || exit 1; read -r h < "$f"; echo "$h  $f"; done\n' > "$W/fbin/sha256sum"
-printf '#!/bin/bash\nfor a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
+printf '#!/bin/bash\nfor a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_slow" ] && sleep "$(cat "$PHONE/dd_slow")"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
 chmod 755 "$W/fbin/"*
 export W_FBIN=$W/fbin W_TOOLBIN=$W/toolbin BASH_BIN=$(command -v bash) MSYS=winsymlinks:sys
@@ -416,6 +427,18 @@ T=s80-child-ignores-term; mkphone ignoreterm; touch "$P/dd_works"
 runw_kill "M1_GO=1 CROWNLTE_M1_CHILD_WAIT=5" TERM "$P/rt_running"
 check '[ $KILLSECS -le 20 ] && [ $RC = 3 ] && has "still running 5s after TERM"' "S80: the wrapper waited $KILLSECS s for a child that ignores TERM (rc $RC)"
 pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
+
+# ==== Sol R11 #1 for the wrapper (R17b): verification beside a competing flash ====
+R4=4444444444444444444444444444444444444444444444444444444444444444
+jw() { local i; for i in $(seq 1 300); do grep -q -- "$1" "$P/journal" && return 0; sleep 0.1; done; return 1; }
+# in flight at the final verification's own read: not "verified", restored after it, then verified
+T=r11-final-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 3 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
+jw "^cf done flash"; sleep 0.5
+check '[ $RC = 0 ] && last | grep -qF "RESULT: rc=0; $VERIFIED_OK" && grep -q "^cf done flash $R4" "$P/journal" && [ "$(cat "$P/recovery")" = $RESTORE ] && [ "$(grep -n "^cf done flash" "$P/journal" | cut -d: -f1)" -lt "$(grep -n " start restore " "$P/journal" | head -1 | cut -d: -f1)" ]' "R11 #1: the wrapper verified beside a flash in flight (rc $RC, RECOVERY $(cut -c1-8 "$P/recovery")): $(tr "\n" "|" < "$P/journal")"
+# in flight at the preflight's own read: refused, run-trial.sh not started
+T=r11-preflight-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 1 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
+jw "^cf done flash"
+check '[ $RC = 1 ] && ! started && has "RECOVERY is not the normal image before the trial: refusing (not verified"' "R11 #1: the preflight verified beside a flash in flight (rc $RC): $(grep -i recovery "$W/out" | tail -2 | tr "\n" " ")"
 
 if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
 echo "modem-m1-run-test: PASS $checks checks"

@@ -73,6 +73,10 @@
 #    boot, or a reboot pending on the current boot (then RECOVERY MAY STILL
 #    BE ARMED). The journal, not trial-progress.log, decides. Every adb call
 #    is bounded (timeout -k, S69). Missing library files refuse.
+# 11. (R17b) Every RECOVERY verification here is the fenced one (rt-journal.sh
+#    rtj_verify, rtj_final): rt-op.sh verify under the phone's lock, refused
+#    while anything is dispatched or open, with this script's own read-back
+#    between two such checks of the same journal generation.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
 # CROWNLTE_M1_CAPTURE, CROWNLTE_M1_CAPTURE_SHA256, CROWNLTE_M1_TOOLS,
 # CROWNLTE_M1_CYGPATH, CROWNLTE_M1_CHILD_WAIT, RTJ_OPWAIT and RTJ_POLL exist for the host test
@@ -147,7 +151,8 @@ verify_recovery() {
 	[ "$rh" = "$RESTORE" ] || log "RECOVERY is not the normal image: restoring (through the phone journal)"
 	rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || log "rt-op.sh could not be placed on the phone (a needed write would fail)"
 	rtj_restore m1w "$cb"; rc=$?
-	if [ "$rc" = 0 ] && [ "$(recovery_sha)" = "$RESTORE" ]; then
+	# (R17b) rtj_restore's 0 is the fenced verification (rtj_final), with this script's own read
+	if [ "$rc" = 0 ] && [ "$RTJ_HASH" = "$RESTORE" ]; then
 		ba 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
 		ARMED=0
 		VERIFIED=1
@@ -224,10 +229,15 @@ grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8
 grep -q "RECOVERY STILL ARMED" "$RT" || { log "$RT has no verified restore (EXIT trap): refusing"; exit 1; }
 
 on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
-if [ "$(recovery_sha)" = "$RESTORE" ]; then
+PCB=$(rtj_boot)
+[[ $PCB =~ $RTJ_BOOTID_RE ]] || { log "the 4.9 boot id is unreadable: refusing"; exit 1; }
+rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "rt-op.sh could not be placed on the phone: refusing"; exit 1; }
+# (R17b) fenced: the journal made ready (a dead op closed, an earlier boot's reboot confirmed),
+# then RECOVERY verified under the phone's lock with nothing dispatched or open
+if rtj_ready "$PCB" && rtj_final "$PCB"; then
 	VERIFIED=1
-else	# refused without any write; possibly an earlier M1's image (RUN-SHEET: restore by hand)
-	log "RECOVERY is not the normal image before the trial: refusing (nothing written; restore it by hand)"
+else	# refused without any RECOVERY write; possibly an earlier M1's image (RUN-SHEET: restore by hand)
+	log "RECOVERY is not the normal image before the trial: refusing (not verified: ${RTJ_WHY:-?}; nothing written; restore it by hand)"
 	exit 1
 fi
 nvref() { # prints "<size> <sha256>" of the 4.9 nv_data.bin, or nothing

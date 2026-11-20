@@ -15,6 +15,8 @@ cp "$SRC/modem-m1-run.sh" "$SRC/modem-m1-run-test.sh" "$SRC/rt-journal.sh" "$SRC
 run "$W/src" || { echo "baseline FAILS"; cat "$W/run.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/run.log")"
 # (R17) four mutants for S78/S79/S80; four patterns follow the round-17 lines.
+# (R17b) two mutants for the fenced verification (preflight, final); two patterns follow the
+# round-17b lines.
 # (R14) r13-uncertain-not-inflight is dropped: in_flight (trial-progress.log) only logs now; the
 # phone journal decides, and the journal mutants are in run-trial-mutants.sh.
 MUT=(
@@ -32,7 +34,8 @@ MUT=(
 'armed-reported-as-clean|s/RESULT: rc=\$rc; RECOVERY MAY STILL BE ARMED/RESULT: rc=\$rc; RECOVERY not armed/'
 'run-trial-unchecked|s/\ngrep -q "RECOVERY STILL ARMED" "\$RT" \|\|[^\n]*//'
 'restore-image-unchecked|s/\ngrep -q "\^RESTORE=\$RESTORE\\\$" "\$RT" \|\|[^\n]*//'
-'recovery-not-checked-before|s/if \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then\n\tVERIFIED=1/if true; then\n\tVERIFIED=1/'
+'recovery-not-checked-before|s/if rtj_ready "\$PCB" && rtj_final "\$PCB"; then\n\tVERIFIED=1/if true; then\n\tVERIFIED=1/'
+'r17b-preflight-unfenced|s/if rtj_ready "\$PCB" && rtj_final "\$PCB"; then\n\tVERIFIED=1/if [ "\$(recovery_sha)" = "\$RESTORE" ]; then\n\tVERIFIED=1/'
 'r4-result-from-armed-only|s/\telif \[ "\$VERIFIED" = 1 \] && \[ "\$ARMED" = 0 \]; then/\telif [ "\$ARMED" = 0 ]; then/'
 'r4-verified-from-start|s/\nVERIFIED=0\t# 1: this/\nVERIFIED=1\t# 1: this/'
 'r4-preflight-auto-restore|s/\tlog "RECOVERY is not the normal image before the trial: refusing/\tverify_recovery\n\tlog "RECOVERY is not the normal image before the trial: refusing/'
@@ -47,7 +50,8 @@ MUT=(
 'r13-start-unchecked|s/if \[ "\$rc" = 0 \] && ! grep -q "PROBE \+ ROMRAM-START sent"/if false \&\& ! grep -q "PROBE + ROMRAM-START sent"/'
 'r11-capture-secs-unchecked|s/\[ "\$SECS" -ge 700 \] && \[ "\$SECS" -le 900 \] \|\|/true ||/'
 'no-verify-at-exit|s/else verify_recovery \|\| \{ \[ "\$rc" = 0 \] && rc=3; \}; fi/else :; fi/'
-'verify-trusts-restore|s/\tif \[ "\$rc" = 0 \] && \[ "\$\(recovery_sha\)" = "\$RESTORE" \]; then/\tif true; then/'
+'verify-trusts-restore|s/\tif \[ "\$rc" = 0 \] && \[ "\$RTJ_HASH" = "\$RESTORE" \]; then/\tif true; then/'
+'r17b-final-unfenced|s/\trtj_restore m1w "\$cb"; rc=\$\?\n/\tif [ "\$(recovery_sha)" = "\$RESTORE" ]; then rc=0; RTJ_HASH=\$RESTORE; else rtj_restore m1w "\$cb"; rc=\$?; fi\n/'
 'r4-verify-success-not-recorded|s/\t\tARMED=0\n\t\tVERIFIED=1\n/\t\tARMED=0\n/'
 'clean-exit-stays-armed-quiet|s/\t\tARMED=0\n\t\tVERIFIED=1\n\t\tlog "RECOVERY verified/\t\tVERIFIED=1\n\t\tlog "RECOVERY verified/'
 'r14-journal-fence-ignored|s/\t\t\[ "\$ARMED" = 1 \] && \[ "\$VFENCE" = 1 \] && INFLIGHT=1/\t\t:/'
