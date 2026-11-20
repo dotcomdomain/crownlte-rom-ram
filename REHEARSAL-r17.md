@@ -1,4 +1,10 @@
-# Round 17 harness: real-device and Windows rehearsal (plan; not run)
+# Round 17 harness: real-device and Windows rehearsal (plan; round 17b update)
+
+(Round 17b) Parts A0-A2 ran on 2026-11-20 (`rehearsal-20261120/`). A0 and A1 passed; A2 stopped
+on a liveness defect, fixed in 17b (an op that finds the lock busy tries again for 10 s, and the PC reacts to a refused worker at once). The
+rehearsal starts again from A0 with the 17b `rt-op.sh`; A2's expectation is now stricter, and
+A2b (the fenced verification), A2c (a reboot command that fails after the request), B1's
+Windows-tree record and C5 (a signal after the reboot request) are new.
 
 Sol 6.2 R10c asked for this before any further trial (sleep or M1). The mocks of
 `run-trial-test.sh` model the phone and Windows; this plan checks the same things on the real
@@ -45,9 +51,27 @@ A2. **Competing claims.**
 - In a fresh rehearsal journal (`rt-rh-op.sh init <id>`), dispatch two restores, `a` then `b`, with
   a scratch source of the right hash.
 - Launch both execs at the same instant, 10 times.
-- Each time: exactly one `start`, never `a`'s; `a` ends `failed superseded`, `cancelled` or
-  `rejected busy`.
+- Each time: exactly one `start`, and it is `b`'s (17b: before, `b` could give up `rejected busy`
+  while `a` held the lock only to refuse itself, and nothing ran); `a` ends `failed superseded`
+  or `cancelled`, plus at most a `rejected ... not-dispatched`.
 - `rt-rh-op.sh state` shows `clear` after each round.
+- The check uses only `grep -F`/`grep -x` patterns (toybox grep has no `\|`).
+
+A2b. **The fenced verification (17b).** In the rehearsal journal, with the scratch RECOVERY
+holding the source image:
+- `verify <boot> <its sha256>` on a clear journal prints `state clear`, `gen <n> <last line>`,
+  `recovery <sha256>`, `ok`; the journal's line count is unchanged;
+- with another hash: `mismatch`;
+- after a `dispatch` without a launch: `refused: the journal is dispatched ...`, no `recovery`
+  line; then a restore cancels it, and `verify` passes again with a new `gen`;
+- with the lock held by a live `sleep 30` (made by hand, literal path): `busy` after about 10 s,
+  the lock untouched; removed by hand afterwards.
+
+A2c. **A reboot command that fails after the request (17b, Sol R11c e).** With a second fake
+reboot script that logs and exits 1 (mapped `RB`, literal path in `rt-rh/`): dispatch and exec a
+`reboot-recovery` op. The journal shows `requested`, then `rejected reboot-recovery <pid>
+reboot-cmd`, never `failed`; `state` says `reboot-pending`; a restore dispatched after it ends
+`failed restore reboot-pending` and the scratch target is untouched.
 
 A3. **A killed writer whose process group lives on.**
 - Make the scratch `dd` slow: a 1 GiB source written with `bs=4k`.
@@ -109,6 +133,11 @@ B1. **Survivor identification.**
   - one `taskkill /PID <its Windows pid> /T /F`, never a bash pid;
   - the record names the Windows pids of any survivors;
   - `tasklist` agrees.
+- (17b, Sol R11c f) A second stub exits by itself while its `ping -t` child keeps running: the
+  record says `tree <the ping's Windows pid>`, the ping is ended by its Windows pid, the run
+  counts the capture as failed, and `tasklist` shows no ping left. A stub whose child ends first:
+  `tree clear`. Time one `Get-CimInstance Win32_Process` query on this PC (the supervisor runs one
+  every 10 s during a capture).
 
 B2. **COM reopen.**
 - After B1 (and after ending any survivor by its Windows pid), the installed
@@ -146,5 +175,15 @@ C4. **Interruption.** One more run of the same pack, with `kill -TERM` sent to `
 to its children) during the flash write.
 - It must finish the write, restore, verify, and exit 143.
 - The journal must show `done flash`, then a `done restore`, and nothing open.
+
+C5. **A signal after the reboot request (17b).** One more run of the same pack, with one
+`kill -TERM` sent to `run-trial.sh` (not to its children) right after the phone journal shows
+`requested reboot-recovery`.
+- It logs `interrupted (TERM) after the reboot request: following the phone ...` and stops the
+  capture.
+- It follows the trial and the return, confirms the reboot, restores and verifies RECOVERY, and
+  exits 143.
+- The second-signal path (exit 3, `RECOVERY MAY BE ARMED`) is tested only in the mocks: on the
+  phone it would leave the trial image in RECOVERY.
 
 Only after A, B and C pass do the sleep trials and M1 resume.

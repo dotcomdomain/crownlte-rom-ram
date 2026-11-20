@@ -1089,6 +1089,74 @@ zygote exit), although the storm was the largest yet (53,079 + 49,377 failed ALL
 teardown came at 577.2 s, so no fatal failure hides there (an unobserved interval for non-fatal
 oopses). **This run qualifies M1** (the r8 packs stay current: round 9 changed only rules).
 
+**Round 17b (Sol R11 and R11c, both partial, on round 17; and rehearsal A2), 2026-11-20: a
+fenced verification, the return path after a signal, a reboot that may happen once its command
+started, the capture's whole Windows process tree, and a lock that is tried again; no rebuild, no
+repack.** The r8 packs and the `modem-m0-r8` qualification are unchanged. Sleep trials and M1 stay
+on hold (the rehearsal, `REHEARSAL-r17.md`, must pass first).
+- **R11 #1: every RECOVERY verification is fenced.**
+  - Before, a verification could pass while a competing flash was dispatched or in flight, and
+    that flash landed right after. Reproduced in the mocks: `restore-after-hang.sh` said `RECOVERY
+    already the normal image`, the wrapper said `RECOVERY not armed`, and a trial rebooted into
+    the competing image.
+  - Now the phone's `rt-op.sh verify` reads RECOVERY under the same lock as every write, and only
+    when the journal shows nothing dispatched or open.
+  - The PC's own read-back sits between two such checks, and both must see the same journal
+    generation (no op dispatched, started or ended in between).
+  - This applies to the final check, every `done`, the preflights, the wrapper and
+    `restore-after-hang.sh --status`.
+  - A `done` that is then not verified is a definite failure (rc 1 for the flash): RECOVERY is
+    restored and verified, and nothing reboots.
+- **R11 #2: a signal after the reboot request.**
+  - Before, a TERM while the reboot was pending ended the run, and the phone came back from the
+    trial with the trial image still in RECOVERY.
+  - Now the first signal after the reboot op was launched does not end the run: the capture is
+    stopped, the phone is followed through its reboot and return, and RECOVERY is restored and
+    verified. The exit status is then 129/130/143; 2, 3 and 6 keep their meaning.
+  - A second signal (during the reboot step or after it) stops at once. Nothing is written under a
+    reboot that is still pending. Unless RECOVERY is verified, the exit status is 3 with the line
+    `RECOVERY MAY BE ARMED: ... 'Interrupted after the reboot request' ...`; follow that step under
+    "M1: restore RECOVERY by hand".
+- **R11c (e): a reboot command that started may have queued the reboot.**
+  - Before, a reboot command that queued the reboot and then failed or was killed closed the
+    request (`failed reboot-cmd`), and a restore was written while the reboot could still come.
+  - Now, once `requested` is journaled and the command has started, only a confirmed new boot
+    closes the request, whatever the command's exit status. A non-zero status is only noted
+    (`rejected reboot-recovery <pid> reboot-cmd`). The journal reader treats a `failed` after
+    `requested` as damage.
+  - `run-trial.sh`: such a run is TRIAL INDETERMINATE, rc 3 (no longer rc 4), with
+    `restore-after-hang.sh --reboot-first <id>`. rc 4 is now only a refusal before the reboot
+    command started.
+  - If `--reboot-first` then also ends `no new boot within 15 min` and the journal shows the
+    `reboot-cmd` note: reboot the phone normally by hand (`$A -s <SERIAL> reboot`: it
+    boots BOOT), or ask the owner to force-restart it, then run `restore-after-hang.sh`.
+- **R11c (f): the capture's whole Windows process tree.**
+  - Before, a capture whose native (non-MSYS) child was still running when it exited counted as
+    a success.
+  - Now the supervisor follows the capture's Windows process tree by Windows pid (Win32_Process
+    ParentProcessId, each child no older than its parent), snapshotted while it runs and again at
+    its end. Members still running are terminated by their Windows pids and reported.
+  - The capture is then a failure (rc 5), and so is a tree that cannot be checked (no Windows
+    pid, or a failed process query).
+  - Before the next attempt, end any survivor by its Windows pid (`taskkill /PID <pid> /F`).
+  - The supervisor log has a `tree clear | tree <pids> | tree unknown` line.
+- **Durability on `/data` (`fsync_mode=nobarrier`).** Checked in the 4.9 source (modem-1.md,
+  round 17b).
+  - RECOVERY: `dd conv=fsync` on the block device flushes the device cache, whatever the /data
+    mount options; a failed flush is `failed dd`.
+  - The journal: `sync` writes an f2fs checkpoint with a cache flush; `fsync_mode=nobarrier`
+    only weakens fsync(), which the journal does not use.
+  - A power cut that still loses or tears journal lines only fails closed: every verdict reads
+    RECOVERY itself (tested by cutting a trial's journal at every line).
+- **Rehearsal A2: liveness.**
+  - An op that finds the lock busy now tries again once a second for 10 s before `busy`.
+  - The PC sees a refused worker (`rejected ... busy`) through the phone's `state` at once, not
+    after its 240 s op wait. A restore is dispatched again with a new nonce. A flash fails
+    clearly (rc 1, `flash failed on the phone: rejected-busy`, RECOVERY restored). A reboot is a
+    definite refusal (rc 4).
+  - On the phone, the newer of two racing restores sometimes gave up while the older one held the
+    lock only to refuse itself (6 of 10 rounds), so nothing ran.
+
 **Round 17 (Sol 6.2 R10c on rounds 14-16, CHANGES: hold sleep and M1), 2026-11-20: one
 device-side authority; no rebuild, no repack.** The r8 packs and the `modem-m0-r8` qualification are
 unchanged. **Sleep trials and M1 stay on hold until the rehearsal in `REHEARSAL-r17.md` has passed
@@ -1538,8 +1606,9 @@ M0 does not use the M1 NV reference flow.
    is a refusal before dispatch; rc 6 restores nothing; every write goes through the phone
    journal. (R15) A flash that did not start within the wait is cancelled by the restore (rc 1);
    a journal that cannot be read or written gives rc 3. (R17) rc 4 is only a definite refusal
-   before the reboot was issued (the phone refused the reboot op, it never started and the
-   restore cancelled it, or the reboot command failed); an unchanged boot id is rc 3.
+   before the reboot command started (the phone refused the reboot op, or it never started and
+   the restore cancelled it); an unchanged boot id is rc 3. (R17b) A reboot command that started
+   and then failed or was killed may have queued the reboot: rc 3, TRIAL INDETERMINATE.
 4. Keep `kmsg-serial.txt` and the pstore tail. (R11) The earlier optional
    `adb shell 'su -c "dmesg"'` named no device and is withdrawn. M0's evidence is the serial
    capture and the pstore tail; the M1 dumps go only through `modem-m1-dumps.sh`.
@@ -1812,6 +1881,11 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
    - **Stopping window 1:** only `kill -TERM <wrapper pid>`, never Ctrl-C or `kill -9`.
      `run-trial.sh` finishes a flash write, the reboot request or a restore write that is in
      flight before it stops (R13 S53).
+     - (R17b) Once the trial reboot was requested, it also stops the capture, follows the phone
+       through the trial and its return, and restores RECOVERY before it stops. That can take
+       the whole return wait.
+     - Send a second TERM only if it must stop at once. It then leaves RECOVERY possibly armed
+       (exit 3) and names the step: "Interrupted after the reboot request" below.
    - (R14, R15) The phone journal, not the PC, decides. If it shows a `dispatched` without a start
      or an end, a write `start` without its end, or a `reboot pending`/`indeterminate` on the
      current boot, RECOVERY counts as possibly armed. `restore-after-hang.sh` waits (bounded) for
@@ -1958,6 +2032,20 @@ below only when the agent says "go" for it.** The agent says go only after its t
    anything still open (`--status` shows it without writing).
 5. On the PC, delete `modem-m1-r8/run-*/recovery.img` if one was left. `restore-after-hang.sh`
    removes the staged phone copy.
+   - (R17b) **Interrupted after the reboot request** (the line `RECOVERY MAY BE ARMED: this run
+     was interrupted after the trial reboot <id> was launched on boot <boot> ...`, exit 3). The
+     trial image may still be in RECOVERY, and the reboot into it may still come.
+     1. Wait until window 1 has exited.
+     2. Read `bash /c/Users/Patrick/tools/restore-after-hang.sh --status`.
+     3. Then act on the phone's state:
+        - **It is back on 4.9 with a NEW boot id** (the trial ran, or the phone was restarted):
+          run `restore-after-hang.sh`. It confirms the reboot and restores.
+        - **Boot `<boot>` is still up and the journal shows `reboot-pending`:** run
+          `restore-after-hang.sh --reboot-first <id>`. It reboots to the system, not into the
+          trial image, then restores.
+        - **The phone is in the trial (no adb) or hangs:** the owner steps ("M1: owner, if the
+          phone hangs"), then `restore-after-hang.sh`.
+     4. Report it like any interrupted run.
 6. Report it with the run's logs. M1 counts as failed.
 
 ### M1: verdict (R11, corrected in R12: the authoritative checklist)
