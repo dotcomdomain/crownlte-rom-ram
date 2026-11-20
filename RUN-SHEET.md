@@ -1891,12 +1891,27 @@ While the phone sleeps:
      - The attempt also needs launch evidence: `done bytes=` above 0, `probeSent=True`, and the
        device's own `ROMRAM container outer_pid=... started` record in this attempt's
        `serial-ready.bin`.
-     - (Round 16) The capture is supervised: past 470 + 15 s, `run-trial.sh` logs `capture timed
-       out after <n>s`, requests termination of the capture's process tree, waits at most 5 s,
-       and goes on with the RECOVERY steps; that is rc 5. If it logs `capture still running ...:
-       left alone`, end that PowerShell (`taskkill /PID <pid> /T /F`) before the next attempt: it
-       holds the serial port. An optional 4th argument (or `EXPECT_IMG_SHA256`) names the
-       expected `recovery.img` sha256; `EXPECT_CAP_SHA256` the capture script's.
+     - (Round 16, 17) The capture is supervised from its launch: past 470 + 15 s,
+       `run-trial.sh` logs `capture timed out after <n>s`, requests termination of the capture's
+       process tree, waits at most 5 s, and goes on with the RECOVERY steps; that is rc 5.
+       - If it logs `capture still running ... (Windows pid <w>; survivors: ...)`, end that tree
+         with `taskkill /PID <w> /T /F` (the Windows pid from that line, never a bash pid) before
+         the next attempt: it holds the serial port. The evidence of that attempt is the
+         snapshot `serial-ready.at-stop.bin` / `capture.at-stop.log`.
+       - An optional 4th argument (or `EXPECT_IMG_SHA256`) names the expected `recovery.img`
+         sha256; `EXPECT_CAP_SHA256` the capture script's. The script runs from a private,
+         read-only copy.
+     - (Round 17, 2026-11-20) **On hold until the round-17 rehearsal has passed** (modem
+       `REHEARSAL-r17.md`, owner approval).
+       - The phone's `rt-op.sh` now also performs the reboot request, and every op is admitted
+         under one lock against the current boot.
+       - The journal is a new file, `/data/local/tmp/rt-journal2`, created once by
+         `restore-after-hang.sh --init-journal` (right after a normal reboot, RECOVERY verified
+         normal). A damaged journal fences everything: see the modem RUN-SHEET, "M1: restore
+         RECOVERY by hand".
+       - rc 4 is now only a definite refusal before the reboot was issued; an unchanged boot id
+         is rc 3; a signal is consumed after the restore (129/130/143 once RECOVERY is
+         verified).
      - Exit status (the last line of `run.log`, `run-trial exit <n>`):
 
        | rc | Meaning | RECOVERY |
