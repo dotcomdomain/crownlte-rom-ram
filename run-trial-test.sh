@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (rounds 14-15)
+# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (rounds 14-16)
 # against a mocked phone. The fake adb keeps the phone's state in files and runs the REAL rt-op.sh,
 # detached like on the phone (its own process group), with the phone's paths mapped to those files;
 # the phone-side journal, lock and liveness commands are run for real (bash) on the mapped paths,
@@ -9,7 +9,9 @@
 # remote write ends or failing although the write goes on; a launch that reaches the phone late
 # (after the PC gave up waiting, R10 B1); a reboot accepted late (R10 B2); transient
 # offline/unauthorized states; HUP; SIGKILL of the PC script and of the phone-side writer; a
-# journal that cannot be read, appended, synced or read back.
+# journal that cannot be read, appended, synced or read back. (R16) A capture that never ends:
+# its write never returns, its close never returns, it has a child, it ignores termination;
+# the expected recovery.img and capture-script digests.
 # usage: run-trial-test.sh <dir with the scripts> <empty workdir>
 # Prints "run-trial-test: PASS <n> checks".
 set -u
@@ -38,6 +40,16 @@ mode=ok; [ -e "$P/cap_mode" ] && read -r mode < "$P/cap_mode"
 cs=3; [ -e "$P/cap_secs" ] && read -r cs < "$P/cap_secs"
 [ "$mode" = fail ] && { echo "port: failed"; exit 1; }
 echo "READY sent at 0.5s"
+# (R16) captures that never end on their own
+case $mode in
+hangwrite) sleep 600; exit 0 ;;	# a write that never returns
+hangtree) sleep 600 & echo $! > "$P/capchild.pid"; wait; exit 0 ;;	# ... with a child process
+hangclose)	# everything received, then the close never returns
+	echo "PROBE + ROMRAM-START sent at 1.0s"
+	printf '%s\n' '14,2025,36023837,-;crownlte-diag: ROMRAM container outer_pid=142 started at 33834 ms' >> "$out"
+	echo "done bytes=120 probeSent=True"; sleep 600; exit 0 ;;
+ignoreterm) trap '' TERM; while :; do sleep 1; done ;;	# termination does not take effect
+esac
 [ "$mode" != probefalse ] && echo "PROBE + ROMRAM-START sent at 1.0s"
 sleep "$cs"
 rec='14,2025,36023837,-;crownlte-diag: ROMRAM container outer_pid=142 started at 33834 ms; SIGKILL at 575 s; restart at 600 s'
@@ -126,7 +138,9 @@ push)
 	[ -e "$P/online" ] || exit 1; src=${2//\\//}
 	case "$3" in
 	*/rt-op.sh) sha256sum < "$src" | cut -c1-64 > "$P/opsha" ;;
-	*) sha256sum < "$src" | cut -c1-64 > "$P/staged" ;;
+	*) sha256sum < "$src" | cut -c1-64 > "$P/staged"
+	   [ -e "$P/push_swap" ] && echo 1111111111111111111111111111111111111111111111111111111111111111 > "$P/staged"
+	   [ -e "$P/cap_mutate" ] && echo "# changed" >> "$P/mycap.ps1" ;;
 	esac
 	echo "1 file pushed" ;;
 reboot)
@@ -189,7 +203,10 @@ shell)
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
 esac
 EOF
-chmod +x "$W/cygpath" "$W/ps" "$W/adb" "$W/launch" "$W/fbin/"* "$W/fbin/"*/*
+# fake taskkill: records the call only (the TERM that follows stops a normal stub; a stub that
+# ignores TERM models TerminateProcess delayed by pending serial I/O)
+printf '#!/bin/bash\necho "taskkill $*" >> "$PHONE/calls.log"\n' > "$W/taskkill"
+chmod +x "$W/cygpath" "$W/ps" "$W/adb" "$W/launch" "$W/taskkill" "$W/fbin/"* "$W/fbin/"*/*
 printf 'capture script\n' > "$W/cap.ps1"
 export W_FBIN=$W/fbin
 
@@ -211,12 +228,12 @@ setup() {
 	    -e "s#/dev/block/by-name/RECOVERY#$PHONE/RECOVERY#" -e "s#/proc/sys/kernel/random/boot_id#$PHONE/boot#" \
 	    -e "s#^D=/data/local/tmp\$#D=$PHONE#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
 }
-renv() { echo PHONE="$PHONE" W_FBIN="$W_FBIN" RUN_TRIAL_ADB="$W/adb" RUN_TRIAL_PS="$W/ps" RUN_TRIAL_CYGPATH="$W/cygpath" RUN_TRIAL_TOOLS="$SRC" RUN_TRIAL_REBOOT_GRACE=${TGRACE:-4} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 RETURN_SECS=${TRET:-15}; }
-go() { local t0=$SECONDS; env $(renv) timeout 300 bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?; DUR=$((SECONDS - t0)); }
+renv() { echo PHONE="$PHONE" W_FBIN="$W_FBIN" RUN_TRIAL_TASKKILL="$W/taskkill" RUN_TRIAL_ADB="$W/adb" RUN_TRIAL_PS="$W/ps" RUN_TRIAL_CYGPATH="$W/cygpath" RUN_TRIAL_TOOLS="$SRC" RUN_TRIAL_REBOOT_GRACE=${TGRACE:-4} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 RETURN_SECS=${TRET:-15}; }
+go() { local t0=$SECONDS; env $(renv) ${GOENV:-} timeout 300 bash "$RT" "$TD" ${GOSECS:-3} "${GOCAP:-$W/cap.ps1}" ${GO4:-} > "$PHONE/out" 2>&1; RC=$?; DUR=$((SECONDS - t0)); }
 go_sig() { # $1 signal, $2 file that marks the moment
 	local p i
 	# --default-signal: the signal may arrive ignored (nohup, a background runner)
-	env --default-signal=INT,TERM,HUP $(renv) bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1 &
+	env --default-signal=INT,TERM,HUP $(renv) ${GOENV:-} bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1 &
 	p=$!
 	for i in $(seq 1 300); do [ -e "$2" ] && break; sleep 0.1; done
 	sleep 0.3
@@ -395,6 +412,60 @@ check '[ $RC = 3 ] && has "interrupted (TERM) during reboot: finishing it first"
 T=sleep-call; setup sleep-call; cp "$W/cap.ps1" "$PHONE/romram-capture.ps1"
 (cd "$PHONE" && env $(renv) RETURN_SECS=600 timeout 300 bash "$RT" "$TD" 470 romram-capture.ps1) > "$PHONE/out" 2>&1; RC=$?
 check '[ $RC = 0 ] && grep -q "^capture file=romram-capture.ps1 seconds=470 " "$PHONE/calls.log" && has "capture 470s + reboot recovery"' "sleep-trial call (rc $RC)"
+
+# ---- round 16: the capture supervisor (capture-loss 16.2) ------------------------------------
+# tsec <file> <pattern>: the HH:MM:SS of the first matching line, in seconds
+tsec() { local t; t=$(grep -m1 -- "$2" "$1" | grep -o '[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' | head -1); [ -n "$t" ] && echo $((10#${t:0:2} * 3600 + 10#${t:3:2} * 60 + 10#${t:6:2})); }
+check 'has "capture done (rc 0): done bytes=120" && ! has "timed out" && ! grep -q "^taskkill" "$W/normal/calls.log"' "R16: a normal capture is not supervised away"
+for m in hangwrite hangclose hangtree ignoreterm; do
+	T=capture-$m; setup capture-$m; echo $m > "$PHONE/cap_mode"; go
+	CPID=$(cat "$PHONE/capture.pid" 2>/dev/null)
+	t1=$(tsec "$PHONE/out" "capture timed out after"); t2=$(tsec "$PHONE/out" "^\[.*\] capture \(exited\|still running\)")
+	check '[ $RC = 5 ] && has "capture timed out after \(1[89]\|20\)s (deadline: 3s + 15s)" && has "TRIAL FAILED: capture timed out after" && prog "capture-timeout" && prog "capture-stop"' "R16 $m: timeout not recorded as a capture failure (rc $RC)"
+	check '[ -n "$t1" ] && [ -n "$t2" ] && [ $((t2 - t1)) -le 6 ]' "R16 $m: waited past the grace ($t1 -> $t2)"
+	check '[ "$(grep -c "^taskkill /PID [0-9]* /T /F$" "$PHONE/calls.log")" = 1 ]' "R16 $m: no tree termination requested"
+	check 'has "RECOVERY restored, but the trial itself FAILED (rc 5)" && jr " reboot confirmed " && [ "$(rec)" = $RESTORE ] && grep -q "^rebooted recovery=$IMG" "$PHONE/events"' "R16 $m: the RECOVERY steps did not run as usual"
+	case $m in
+	ignoreterm)
+		check 'has "capture still running 5s after the termination request (pid .*): left alone" && kill -0 "$CPID" 2>/dev/null' "R16 $m: not left alone and recorded"
+		kill -KILL "$CPID" 2>/dev/null ;;
+	*) check 'has "capture exited after the termination request" && ! kill -0 "$CPID" 2>/dev/null' "R16 $m: the capture was not stopped" ;;
+	esac
+	[ $m = hangtree ] && check '! kill -0 "$(cat "$PHONE/capchild.pid")" 2>/dev/null' "R16 $m: the capture's child was left running"
+	[ $m = hangclose ] && check 'grep -q "ROMRAM container outer_pid=142 started" "$TD/serial-ready.bin" && grep -q "done bytes=120" "$TD/capture.log"' "R16 $m: the bytes so far were not kept"
+done
+# a signal while the supervisor waits: the cleanup stops the capture, bounded as well
+T=capture-ignoreterm-sig; setup capture-ignoreterm-sig; echo ignoreterm > "$PHONE/cap_mode"; echo 60 > "$PHONE/return_delay"
+t0=$SECONDS; go_sig TERM "$PHONE/rebooted_flag"; DUR=$((SECONDS - t0)); CPID=$(cat "$PHONE/capture.pid" 2>/dev/null)
+check '[ $RC = 3 ] && has "capture stopped on exit: still running 5s after the termination request" && [ $DUR -lt 40 ]' "R16: TERM with a capture that ignores termination (rc $RC, $DUR s)"
+kill -KILL "$CPID" 2>/dev/null
+T=capture-secs-bad; setup capture-secs-bad; GOSECS=abc go
+check '[ $RC = 1 ] && has "refused: capture-seconds .abc. is not a number" && ! grep -q " push " "$PHONE/calls.log"' "R16: a non-numeric capture-seconds (rc $RC)"
+
+# ---- round 16: the expected digests (capture-loss S34 follow-up) -----------------------------
+Z=0000000000000000000000000000000000000000000000000000000000000000
+nopush() { ! grep -q "\] push " "$PHONE/calls.log" && [ "$(ev dd-flash-start)" = 0 ]; }
+T=exp-env-ok; setup exp-env-ok; GOENV="EXPECT_IMG_SHA256=$IMG" go
+check '[ $RC = 0 ] && has "recovery.img is the expected image ($IMG)"' "R16: the expected image (env) refused (rc $RC)"
+T=exp-arg-ok; setup exp-arg-ok; GO4=${IMG^^} go
+check '[ $RC = 0 ] && has "recovery.img is the expected image ($IMG)"' "R16: the expected image (4th argument, upper case) refused (rc $RC)"
+T=exp-env-bad; setup exp-env-bad; GOENV="EXPECT_IMG_SHA256=$Z" go
+check '[ $RC = 1 ] && has "refused: recovery.img has sha256 .$IMG., not the expected $Z" && nopush' "R16: a different image (env) not refused before the push (rc $RC)"
+T=exp-arg-bad; setup exp-arg-bad; GO4=$Z go
+check '[ $RC = 1 ] && has "not the expected $Z" && nopush' "R16: a different image (argument) not refused (rc $RC)"
+T=exp-conflict; setup exp-conflict; GO4=$IMG GOENV="EXPECT_IMG_SHA256=$Z" go
+check '[ $RC = 1 ] && has "differs between the 4th argument" && nopush' "R16: disagreeing expectations (rc $RC)"
+T=exp-invalid; setup exp-invalid; GO4=abc go
+check '[ $RC = 1 ] && has "is not 64 hex digits" && nopush' "R16: an invalid expected digest (rc $RC)"
+T=exp-staged-differs; setup exp-staged-differs; touch "$PHONE/push_swap"; GO4=$IMG go
+check '[ $RC = 1 ] && has "staged hash mismatch" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "R16: a staged copy that is not the verified image was flashed (rc $RC)"
+T=exp-cap-ok; setup exp-cap-ok; GOENV="EXPECT_CAP_SHA256=$(sha256sum < "$W/cap.ps1" | cut -c1-64)" go
+check '[ $RC = 0 ] && has "capture script is the expected one"' "R16: the expected capture script refused (rc $RC)"
+T=exp-cap-bad; setup exp-cap-bad; GOENV="EXPECT_CAP_SHA256=$Z" go
+check '[ $RC = 1 ] && has "refused: the capture script .* is not the expected one" && nopush' "R16: a different capture script not refused (rc $RC)"
+T=exp-cap-changed; setup exp-cap-changed; cp "$W/cap.ps1" "$PHONE/mycap.ps1"; touch "$PHONE/cap_mutate"
+GOCAP=$PHONE/mycap.ps1 GOENV="EXPECT_CAP_SHA256=$(sha256sum < "$W/cap.ps1" | cut -c1-64)" go
+check '[ $RC = 1 ] && has "changed before the flash" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "R16: a capture script changed before the flash (rc $RC)"
 
 # ---- restore-after-hang.sh --------------------------------------------------------------------
 T=rah-already; setup rah-already; rah
