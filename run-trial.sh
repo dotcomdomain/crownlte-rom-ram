@@ -7,53 +7,55 @@
 #   (R16, capture-loss S34 follow-up) the expected sha256 of <trial-dir>/recovery.img, as the 4th
 #   argument or EXPECT_IMG_SHA256 (env; both: they must agree): refused before anything touches
 #   the phone unless this script's own hash of the image is that digest. The image is hashed once;
-#   the copy staged on the phone must have that same digest, and that copy is what is flashed.
-#   EXPECT_CAP_SHA256 (env, optional): the capture script's expected sha256, checked before
-#   anything touches the phone and again right before the flash.
+#   the copy staged on the phone must have that digest, and (R17) rt-op.sh copies it into a
+#   root-only directory, hashes THAT copy and writes from it.
+#   EXPECT_CAP_SHA256 (env, optional): the capture script's expected sha256. (R17) The script is
+#   copied into a private, read-only temp directory and that copy is hashed and executed.
 #
 # Exit status (the run sheets and modem-m1-run.sh rely on these):
 #   0  the trial ran: a confirmed new 4.9 boot after the reboot, launch evidence in this
 #      attempt's capture, RECOVERY restored and verified (the journal shows nothing open)
-#   1  refused or failed before the reboot (preflight, push, flash); RECOVERY verified normal
-#      again if a flash was dispatched (else rc 3). (R15) This includes a flash that did not start
-#      within the wait: the restore cancels its dispatch on the phone
+#   1  refused or failed before the reboot (arguments, digests, preflight, push, flash). Before
+#      the preflight's RECOVERY check (argument, digest and journal refusals) nothing was
+#      verified about RECOVERY in this run; after a dispatched flash, RECOVERY was restored and
+#      verified (else rc 3). (R15) This includes a flash that did not start within the wait: the
+#      restore cancels its dispatch on the phone
 #   2  the phone did not return to adb in RETURN_SECS (RECOVERY STILL ARMED)
 #   3  RECOVERY could not be restored and verified (RECOVERY STILL ARMED), including a journal
-#      that cannot be read or written. (R14) This includes TRIAL INDETERMINATE: the reboot
-#      request may have been accepted but the old 4.9 boot was still there (after the grace
-#      period, or after the return), so nothing is restored under a reboot that may still
-#      happen; (R15) only a new boot ends it (restore-after-hang.sh --reboot-first <id>)
-#   4  the trial did not run: the reboot request was refused before it was sent; RECOVERY
-#      restored and verified
-#   5  the capture failed or shows no launch evidence; RECOVERY restored and verified
+#      that cannot be read, is damaged or uninitialized. This includes TRIAL INDETERMINATE: the
+#      reboot request was journaled as requested but the old 4.9 boot was still there (after the
+#      grace period), or the 4.9 boot id did not change after the return: nothing is restored
+#      under a reboot that may still happen; only a new boot ends it
+#      (restore-after-hang.sh --reboot-first <id>)
+#   4  the trial did not run: the reboot request was refused definitely before the reboot was
+#      issued (rt-op.sh refused it, it never started and the restore cancelled it, or the reboot
+#      command itself failed); RECOVERY restored and verified
+#   5  the capture failed, timed out or shows no launch evidence; RECOVERY restored and verified
 #   6  indeterminate: the 4.9 boot id after the return was unreadable, so the new boot cannot be
-#      confirmed; (R14) RECOVERY is then NOT restored (RECOVERY STILL ARMED). Precedence: 4, then
-#      6, then 5 (an unknown return identity outranks a failed capture)
-#   129/130/143  interrupted by HUP/INT/TERM (deferred while a write or the reboot is in flight)
+#      confirmed; RECOVERY is then NOT restored (RECOVERY STILL ARMED). Precedence: 4, then 6,
+#      then 5 (an unknown return identity outranks a failed capture)
+#   129/130/143  interrupted by HUP/INT/TERM. A signal is deferred while a write or the reboot
+#      request is in flight and consumed after the restore: then the signal's status, unless
+#      RECOVERY is not verified (2, 3 and 6 stay)
 #
-# (R14, the owner's design) Every RECOVERY write is ONE phone-side journaled operation: rt-op.sh,
-# started detached, appends start/done/failed lines to /data/local/tmp/trial-journal (fsync'd).
-# This script never trusts an adb client's exit status for a write; it waits for the journal line
-# (rt-journal.sh). (R15, Sol R10 B1) The intent is journaled first ("dispatched", read back), and
-# rt-op.sh runs only under a phone-side lock while its dispatch is still open; a restore cancels
-# earlier open dispatches. No write is dispatched while the journal shows a write in flight, an
-# open dispatch, an unfinished write from another boot, or a reboot pending on the current boot;
-# every journal append is synced and read back. The reboot request is
-# journaled as pending before it is sent; RECOVERY is restored only after a confirmed NEW 4.9
-# boot, or after a refusal that is definite before dispatch. A missing or unwritable journal
-# refuses before arming. HUP/INT/TERM are deferred for the whole dispatch and confirmation of a
-# write and for the reboot request; the EXIT cleanup consults the journal. Every adb call is
-# bounded (timeout -k), every wait has an elapsed-time deadline. Steps are also appended to
-# <trial-dir>/trial-progress.log on the PC.
-# (R16, capture-loss 16.2) The capture is supervised: this script never waits for it past a fixed
-# deadline, capture-seconds + 15 s from its start. At the deadline it records the timeout,
-# requests termination of the capture's process tree (taskkill /T /F, and TERM), waits at most 5 s
-# more, and then stops waiting whether or not the capture has exited (a process left running is
-# recorded and left alone: TerminateProcess can be delayed by pending serial I/O). A timed-out
-# capture is a capture failure (rc 5). The journal, the reboot request, the return wait and the
-# RECOVERY restore run after it exactly as after a normal capture.
+# (R14-R17) The phone's rt-op.sh is the one authority over RECOVERY writes AND reboot requests
+# (rt-journal.sh is its PC side): each op is dispatched with a fresh nonce, journaled before its
+# launch, admitted on the phone under a lock against the current boot, and its result comes only
+# from the phone's journal and validator; a write counts only when this script's own RECOVERY
+# read-back matches. The reboot is the rt-op.sh op reboot-recovery, bound to the boot the trial
+# was armed on. Every adb call is bounded (timeout -k), every wait has an elapsed-time deadline.
+# Steps are also appended to <trial-dir>/trial-progress.log on the PC.
+# (R16-R17, capture-loss 16.2) The capture is launched and supervised by a background supervisor
+# from its start: at capture-seconds + 15 s it records the timeout, requests termination of the
+# capture's process tree (taskkill /T /F on its Windows pid, TERM to every process of the tree),
+# waits at most 5 s, checks every process of the tree, and records the survivors by their Windows
+# pids. A capture that is still running at its deadline is a capture failure (rc 5), whatever
+# happens later; a surviving capture's files are snapshotted (*.at-stop.*) and only the snapshot
+# is judged. The journal, the reboot request, the return wait and the RECOVERY restore are
+# unchanged by it.
 # RUN_TRIAL_ADB, RUN_TRIAL_PS, RUN_TRIAL_CYGPATH, RUN_TRIAL_REBOOT_GRACE, RUN_TRIAL_TOOLS,
-# RUN_TRIAL_TASKKILL, RTJ_OPWAIT and RTJ_POLL exist for the host test (run-trial-test.sh); leave
+# RUN_TRIAL_TASKKILL, RUN_TRIAL_WINPROC, RTJ_OPWAIT and RTJ_POLL exist for the host test
+# (run-trial-test.sh); leave
 # them unset.
 set -u
 export MSYS_NO_PATHCONV=1
@@ -63,6 +65,7 @@ CYG=${RUN_TRIAL_CYGPATH:-cygpath}
 GRACE=${RUN_TRIAL_REBOOT_GRACE:-60}
 TOOLS=${RUN_TRIAL_TOOLS:-$(cd "$(dirname "$0")" && pwd)}
 TK=${RUN_TRIAL_TASKKILL:-taskkill.exe}
+WINPROC=${RUN_TRIAL_WINPROC:-/proc}	# where <pid>/winpid gives a process's Windows pid
 CAP_MARGIN=15	# the capture deadline: capture-seconds + this, from the capture's start
 CAP_GRACE=5	# after the termination request, wait at most this long for the capture to exit
 # The phone by its USB serial: another adb device (an emulator, the NCM link of a trial) must never
@@ -76,7 +79,9 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 ab() { rtj_adb "$@"; }	# one bounded adb call
 BOOTID_RE=$RTJ_BOOTID_RE
 WD=$($CYG -w "$D")
-[[ $SECS =~ ^[0-9]+$ ]] || { log "refused: capture-seconds '$SECS' is not a number"; exit 1; }
+# (R17 S76) a decimal number of seconds (10#: "09" is nine, not an octal error)
+[[ $SECS =~ ^[0-9]{1,5}$ ]] && SECS=$((10#$SECS)) && [ "$SECS" -ge 1 ] && [ "$SECS" -le 86400 ] ||
+  { log "refused: capture-seconds '$SECS' is not a number of seconds (1-86400)"; exit 1; }
 H=$(sha256sum "$D/recovery.img" | cut -c1-64)
 log "trial $D image $H"
 # (R16, S34 follow-up) the expected digests, checked before anything touches the phone
@@ -89,48 +94,60 @@ if [ -n "$EXPH" ]; then
   log "recovery.img is the expected image ($EXPH)"
 fi
 EXPC=${EXPECT_CAP_SHA256:-}; EXPC=${EXPC,,}
-cap_ok() { [ "$(sha256sum < "$CAP" 2>/dev/null | cut -c1-64)" = "$EXPC" ]; }
+[ -z "$EXPC" ] || [[ $EXPC =~ ^[0-9a-f]{64}$ ]] || { log "refused: EXPECT_CAP_SHA256 '$EXPC' is not 64 hex digits"; exit 1; }
+# (R17 S79) the capture script: a private, read-only copy, hashed and executed
+CAPDIR=$(mktemp -d "${TMPDIR:-/tmp}/rt-cap.XXXXXXXX") || { log "refused: no private temp directory"; exit 1; }
+CAPX=$CAPDIR/capture-script.ps1
+cleanup_cap() { [ -n "$CAPDIR" ] && [ -d "$CAPDIR" ] || return 0; attrib -R "$($CYG -w "$CAPX")" >/dev/null 2>&1; chmod -R u+w "$CAPDIR" 2>/dev/null; rm -rf "$CAPDIR"; }
+cp "$CAP" "$CAPX" 2>/dev/null && chmod a-w "$CAPX" && chmod 500 "$CAPDIR" || { log "refused: the capture script $CAP could not be copied"; cleanup_cap; exit 1; }
+attrib +R "$($CYG -w "$CAPX")" >/dev/null 2>&1
+CAPH=$(sha256sum < "$CAPX" | cut -c1-64)
 if [ -n "$EXPC" ]; then
-  [[ $EXPC =~ ^[0-9a-f]{64}$ ]] || { log "refused: EXPECT_CAP_SHA256 '$EXPC' is not 64 hex digits"; exit 1; }
-  cap_ok || { log "refused: the capture script $CAP is not the expected one ($EXPC)"; exit 1; }
+  [ "$CAPH" = "$EXPC" ] || { log "refused: the capture script $CAP is not the expected one ($EXPC)"; cleanup_cap; exit 1; }
   log "capture script is the expected one ($EXPC)"
 fi
-RID=rt-$(date +%Y%m%d%H%M%S)-$$
+log "capture script $CAP: private copy $CAPX (sha256 $CAPH)"
+RID=rt$(date +%Y%m%d%H%M%S)p$$
 
 # Each attempt is judged only on its own artifacts: the capture appends to serial-ready.bin, a
 # stale done.flag would end a new capture early, and a return timeout leaves the old pmsg and
 # reset-reason in place. Move any earlier attempt's files into attempt-<time>/ (never deleted).
 OLD=""
-for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt; do
+for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt serial-ready.at-stop.bin capture.at-stop.log supervisor.log; do
   [ -e "$D/$f" ] && OLD="$OLD $f"
 done
 if [ -n "$OLD" ]; then
   ARCH="$D/attempt-$(date +%Y%m%d-%H%M%S)"
-  mkdir "$ARCH" || { log "cannot create $ARCH"; exit 1; }
-  for f in $OLD; do mv "$D/$f" "$ARCH/" || { log "cannot move $f to $ARCH"; exit 1; }; done
+  mkdir "$ARCH" || { log "cannot create $ARCH"; cleanup_cap; exit 1; }
+  for f in $OLD; do mv "$D/$f" "$ARCH/" || { log "cannot move $f to $ARCH (a capture still running holds it?)"; cleanup_cap; exit 1; }; done
   log "earlier attempt's files moved to $ARCH:$OLD"
 fi
 P=$D/trial-progress.log
 progress() { echo "$(date +%H:%M:%S) $*" >> "$P"; }
 
 # ---- HUP/INT/TERM: deferred while a write or the reboot request is in flight --------------
-CRIT=; STOPSIG=; CP=; CAPT0=; CAPSTOP=
+CRIT=; STOPSIG=; SUP=
+sigrc() { case $STOPSIG in HUP) echo 129 ;; INT) echo 130 ;; *) echo 143 ;; esac; }
 on_sig() {
   if [ -n "$CRIT" ]; then
     [ -z "$STOPSIG" ] && log "interrupted ($1) during $CRIT: finishing it first"
     STOPSIG=$1; return
   fi
+  STOPSIG=$1
   log "interrupted ($1)"
-  case $1 in HUP) exit 129 ;; INT) exit 130 ;; *) exit 143 ;; esac
+  exit "$(sigrc)"
 }
 trap 'on_sig HUP' HUP
 trap 'on_sig INT' INT
 trap 'on_sig TERM' TERM
-stop_if_asked() { [ -n "$STOPSIG" ] || return 0; case $STOPSIG in HUP) exit 129 ;; INT) exit 130 ;; *) exit 143 ;; esac; }
+stop_if_asked() { [ -n "$STOPSIG" ] || return 0; exit "$(sigrc)"; }
 
 BRIGHT=/data/local/tmp/bright-recovery.img
 bright_ok() { [ "$(rtj_bright_sha)" = "$RESTORE" ]; }
 boot_id() { rtj_boot; }
+ARMED=0; UNCERTAIN=0
+on_exit_early() { local rc=$?; cleanup_cap; exit $rc; }
+trap on_exit_early EXIT
 log "preflight: 4.9 phone, normal RECOVERY, verified restore source"
 case "$(ab 20 shell uname -r 2>/dev/null | tr -d '\r')" in
   4.9.*) ;;
@@ -140,21 +157,18 @@ esac
 # S49, R8 S55). Read before arming: an unreadable one refuses here.
 BOOT0=$(boot_id)
 [[ $BOOT0 =~ $BOOTID_RE ]] || { log "refused: the 4.9 boot id is unreadable ('$BOOT0')"; exit 1; }
-# (R14) the journal: writable, and nothing open on it (a running write, an open dispatch, an
-# unfinished one from another boot, a reboot pending on this boot). (R15) Checked before RECOVERY
-# is read, so a write that was still in flight cannot change it after the check.
-rtj_append "$RID preflight $BOOT0" || { log "refused: the phone journal $RTJ_J is missing or unwritable"; exit 1; }
+# the op script on the phone, by hash: the journal's validator is in it
+rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "refused: rt-op.sh could not be placed on the phone"; exit 1; }
+# the journal: valid, initialized, and nothing open (checked before RECOVERY is read)
 rtj_ready "$BOOT0" || { log "refused: $RTJ_WHY (resolve it first: run sheet, restore-after-hang.sh)"; exit 1; }
 RH0=$(rtj_recovery_sha)
-[ "$RH0" = "$RESTORE" ] || { log "refused: RECOVERY is not the normal image before the trial ($RH0); restore it first"; exit 1; }
+[ "$RH0" = "$RESTORE" ] || { log "refused: RECOVERY is not the normal image before the trial (${RH0:-unreadable}); restore it first"; exit 1; }
 bright_ok || { log "refused: $BRIGHT on the phone is missing or not the normal image; re-stage it first"; exit 1; }
-# the op script on the phone, by hash
-rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "refused: rt-op.sh could not be placed on the phone"; exit 1; }
 
 log "push"
 ab 300 push "$WD\\recovery.img" /data/local/tmp/trial-recovery.img >/dev/null || { log "push failed"; exit 1; }
-PH=$(ab 60 shell "su -c 'sha256sum /data/local/tmp/trial-recovery.img'" | tr -d '\r' | cut -c1-64)
-[ "$PH" = "$H" ] || { log "staged hash mismatch $PH"; exit 1; }
+PH=$(rtj_hash /data/local/tmp/trial-recovery.img)
+[ "$PH" = "$H" ] || { log "staged hash mismatch ${PH:-unreadable}"; exit 1; }
 
 log "wait AshLooper boot=booted"
 s=
@@ -166,12 +180,11 @@ done
 [ "$s" = boot=booted ] || { log "not booted ($s)"; exit 1; }
 
 # Restore the normal RECOVERY (8763860c) and verify it independently, through the journal. Used on
-# the normal path and, through the EXIT trap, on every exit after the trial image was flashed. It
-# only acts on the normal 4.9 Lineage, never over a write in flight or an unfinished one, and never
-# under a reboot that may still happen (the journal's pending entry for this boot).
-ARMED=0; UNCERTAIN=0
+# the normal path and, through the EXIT trap, on every exit after the trial image was dispatched.
+# It only acts on the normal 4.9 Lineage, never over a write in flight or an unfinished one, and
+# never under a reboot that may still happen (a requested reboot of this boot).
 restore_recovery() {
-  [ "$UNCERTAIN" = 1 ] && { log "RECOVERY STILL ARMED: a write may still land or a reboot may still happen; not writing (verify once the phone is back: run sheet)"; return 3; }
+  [ "$UNCERTAIN" = 1 ] && { log "RECOVERY STILL ARMED: a write or a reboot may still act; not writing (verify once the phone is back: run sheet)"; return 3; }
   ab 20 get-state 2>/dev/null | grep -q device || { log "RECOVERY STILL ARMED: phone not reachable over adb; restore it by hand (see run sheet)"; return 3; }
   case "$(ab 20 shell uname -r 2>/dev/null | tr -d '\r')" in
     4.9.*) ;;
@@ -181,18 +194,19 @@ restore_recovery() {
   cb=$(boot_id)
   [[ $cb =~ $BOOTID_RE ]] || { log "RECOVERY STILL ARMED: the boot id is unreadable; not restoring (a pending reboot cannot be ruled out)"; return 3; }
   CRIT=restore; progress "restore-start"
-  rtj_restore "$RID-r" "$cb"; rc=$?
+  rtj_restore "${RID}r" "$cb"; rc=$?
   [ "$RTJ_UNCERTAIN" = 1 ] && UNCERTAIN=1
   if [ "$rc" = 0 ]; then progress "restore-done rc=0"; else progress "restore-$([ "$UNCERTAIN" = 1 ] && echo uncertain || echo done) rc=$rc"; fi
   CRIT=
   if [ "$rc" = 0 ]; then
     ab 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"
-    ARMED=0; log "RECOVERY restored"; return 0
+    ARMED=0; log "RECOVERY restored (verified $RTJ_HASH)"; return 0
   fi
   log "RECOVERY STILL ARMED: $RTJ_WHY"; return 3
 }
-keep_journal() { rtj_read && printf '%s' "$RTJ_LINES" > "$D/journal-tail.txt"; }
-# ---- (R16) the capture supervisor ------------------------------------------------------------
+keep_journal() { local o; o=$(ab 60 shell "su -c 'cat /data/local/tmp/rt-journal2'" 2>/dev/null) && printf '%s\n' "${o//$'\r'/}" > "$D/journal-tail.txt"; }
+
+# ---- (R16-R17) the capture supervisor ----------------------------------------------------------
 # cap_tree <pid>: CAPTREE = that process and its descendants as this shell sees them, from
 # /proc/<pid>/ppid (Cygwin/MSYS) or /proc/<pid>/stat (Linux); builtins only (no fork per process)
 cap_tree() {
@@ -210,58 +224,101 @@ cap_tree() {
   done
   CAPTREE=$all
 }
-# cap_stop: request the termination of the capture's process tree (taskkill /T /F on its Windows
-# pid, TERM to every process of the tree), wait for it to exit at most CAP_GRACE seconds from the
-# request, then stop waiting either way. CAPSTOP says which; CP is cleared (never waited on
-# again: a process stuck in kernel I/O is left alone).
+winpid() { local w=; read -r w 2>/dev/null < "$WINPROC/$1/winpid"; echo "$w"; }
+SUPF=$D/supervisor.log
+# The supervisor (a background subshell) launches the capture, owns it, and writes to SUPF:
+#   launch <pid> <windows pid|->       the capture started
+#   exit <rc> <seconds>                it exited before its deadline
+#   timeout <seconds> | stop           the deadline passed with it running | the runner asked
+#   winpid <windows pid|->             the capture's Windows pid (taskkill gets only this)
+#   stopped | survivor <pids> windows <windows pids|unknown>   after the termination request
+cap_start() {
+  (
+    trap - EXIT; trap '' HUP INT; stop=0; trap 'stop=1' TERM
+    "$PSH" -NoProfile -ExecutionPolicy Bypass -File "$($CYG -w "$CAPX")" -Seconds "$SECS" -Out "$WD\\serial-ready.bin" > "$D/capture.log" 2>&1 &
+    cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); w=$(winpid "$cp")
+    echo "launch $cp ${w:--}" >> "$SUPF"
+    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do sleep 0.2; done
+    if ! kill -0 "$cp" 2>/dev/null; then wait "$cp"; echo "exit $? $((SECONDS - t0))" >> "$SUPF"; exit 0; fi
+    if [ "$stop" = 1 ]; then echo "stop" >> "$SUPF"; else echo "timeout $((SECONDS - t0))" >> "$SUPF"; fi
+    g=$((SECONDS + CAP_GRACE))
+    cap_tree "$cp"; tree=$CAPTREE
+    # the native tree by the capture's Windows pid; never a Cygwin pid given to taskkill
+    [ -n "$w" ] || w=$(winpid "$cp")	# known by now if it was not at the launch
+    echo "winpid ${w:--}" >> "$SUPF"
+    [ -n "$w" ] && timeout -k 1 3 "$TK" /PID "$w" /T /F > /dev/null 2>&1
+    kill -TERM $tree 2>/dev/null
+    while [ "$SECONDS" -lt "$g" ]; do
+      left=; for p in $tree; do kill -0 "$p" 2>/dev/null && left+=" $p"; done
+      [ -z "$left" ] && break
+      sleep 0.2
+    done
+    left=; wl=; for p in $tree; do kill -0 "$p" 2>/dev/null && { left+=" $p"; x=$(winpid "$p"); [ -n "$x" ] && wl+=" $x"; }; done
+    if [ -z "$left" ]; then wait "$cp" 2>/dev/null; echo "stopped" >> "$SUPF"; else echo "survivor${left} windows${wl:- unknown}" >> "$SUPF"; fi
+    exit 0
+  ) &
+  SUP=$!; CAPT0=$SECONDS
+}
+# sup_result: wait for the supervisor (bounded) and read its record: CAPEXIT (rc or empty),
+# CAPTO (seconds or empty), CAPEND (stopped / survivor ... / ""), CAPSURV
+sup_result() {
+  local dl=$1 l
+  while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 0.2; done
+  if [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then log "capture supervisor did not finish in time (left alone)"; else [ -n "$SUP" ] && wait "$SUP" 2>/dev/null; fi
+  SUP=
+  CAPEXIT=; CAPTO=; CAPEND=; CAPSURV=; CAPWIN=
+  while IFS= read -r l; do
+    case "$l" in
+    "launch "*|"winpid "*) CAPWIN=${l##* } ;;
+    "exit "*) l=${l#exit }; CAPEXIT=${l%% *}; CAPEXT=${l##* } ;;
+    "timeout "*) CAPTO=${l#timeout } ;;
+    stopped) CAPEND="exited after the termination request" ;;
+    "survivor "*) CAPSURV=${l#survivor }; CAPEND="still running ${CAP_GRACE}s after the termination request (Windows pid ${CAPWIN}; survivors: ${CAPSURV}): left alone" ;;
+    esac
+  done < "$SUPF" 2>/dev/null
+}
+# cap_stop: ask the supervisor to stop the capture now (bounded), then read its record
 cap_stop() {
-  local w dl
-  CAPSTOP=
-  [ -n "$CP" ] || return 0
-  if ! kill -0 "$CP" 2>/dev/null; then wait "$CP" 2>/dev/null; CP=; CAPSTOP="had already exited"; return 0; fi
-  dl=$((SECONDS + CAP_GRACE))
-  cap_tree "$CP"
-  w=; read -r w 2>/dev/null < "/proc/$CP/winpid"; [ -n "$w" ] || w=$CP
-  timeout -k 1 3 "$TK" /PID "$w" /T /F > /dev/null 2>&1
-  kill -TERM $CAPTREE 2>/dev/null
-  while kill -0 "$CP" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 0.5; done
-  if kill -0 "$CP" 2>/dev/null; then
-    CAPSTOP="still running ${CAP_GRACE}s after the termination request (pid $CP): left alone"
-  else
-    wait "$CP" 2>/dev/null; CAPSTOP="exited after the termination request"
-  fi
-  CP=
+  [ -n "$SUP" ] || return 0
+  kill -TERM "$SUP" 2>/dev/null
+  sup_result $((SECONDS + CAP_GRACE + 8))
+  [ -n "$CAPEND" ] && log "capture $CAPEND"
+  isolate
 }
-# cap_wait: wait for the capture until its deadline; 0 with CRC when it exited, 1 at the deadline
-cap_wait() {
-  local dl=$((CAPT0 + SECS + CAP_MARGIN))
-  while kill -0 "$CP" 2>/dev/null; do
-    [ "$SECONDS" -ge "$dl" ] && return 1
-    sleep 0.5
-  done
-  wait "$CP"; CRC=$?; CP=
-  return 0
+# a capture left running keeps writing to serial-ready.bin and capture.log: judge a snapshot
+isolate() {
+  [ -n "$CAPSURV" ] || return 0
+  cp "$D/serial-ready.bin" "$D/serial-ready.at-stop.bin" 2>/dev/null
+  cp "$D/capture.log" "$D/capture.at-stop.log" 2>/dev/null
+  log "the capture's live serial-ready.bin and capture.log are not judged: the snapshot at the stop is serial-ready.at-stop.bin / capture.at-stop.log"
+  CAPLOG=$D/capture.at-stop.log; CAPBIN=$D/serial-ready.at-stop.bin
 }
+CAPLOG=$D/capture.log; CAPBIN=$D/serial-ready.bin
 on_exit() {
   rc=$?
   trap '' HUP INT TERM	# the cleanup itself is not interrupted
-  if [ -n "$CP" ]; then cap_stop; [ -n "$CAPSTOP" ] && log "capture stopped on exit: $CAPSTOP"; fi
+  [ -n "$SUP" ] && cap_stop
   if [ "$ARMED" = 1 ]; then
-    log "exit with the trial RECOVERY still flashed: trying to restore"
+    log "exit with the trial RECOVERY possibly flashed: trying to restore"
     # rc 2 (the phone did not return) and 6 (identity unknown) already mean RECOVERY STILL ARMED
     restore_recovery || { [ "$rc" = 2 ] || [ "$rc" = 6 ] || rc=3; }
   fi
+  # (R17 S78) a deferred signal is consumed here, after the restore and its verification
+  if [ -n "$STOPSIG" ] && [ "$rc" != 2 ] && [ "$rc" != 3 ] && [ "$rc" != 6 ]; then
+    [ "$rc" = "$(sigrc)" ] || log "interrupted ($STOPSIG) earlier: exit $(sigrc) (the run itself would have ended with $rc)"
+    rc=$(sigrc)
+  fi
   ab 20 get-state 2>/dev/null | grep -q device && keep_journal
+  cleanup_cap
   exit $rc
 }
 trap on_exit EXIT
 
-# (R16) the capture script once more, right before arming
-[ -z "$EXPC" ] || cap_ok || { log "refused: the capture script $CAP changed before the flash (not $EXPC)"; exit 1; }
 log "flash RECOVERY"
 ARMED=1
 CRIT=flash; progress "flash-start"
-rtj_dispatch flash "$RID-f" /data/local/tmp/trial-recovery.img "$H" "$BOOT0" write; FRC=$?
+NF=$(rtj_nonce "${RID}f")
+rtj_dispatch flash "$NF" "$BOOT0" write /data/local/tmp/trial-recovery.img "$H"; FRC=$?
 case $FRC in
 0) progress "flash-done rc=0" ;;
 1) progress "flash-done rc=1 ($RTJ_FAIL)" ;;
@@ -278,10 +335,10 @@ fi
 [ "$FRC" = 2 ] && { log "flash refused: $RTJ_WHY"; exit 1; }
 [ "$FRC" = 1 ] && { log "flash failed on the phone: $RTJ_FAIL"; exit 1; }
 stop_if_asked
-RH=$RTJ_SHA
-BH=$(ab 60 shell "su -c 'sha256sum /dev/block/by-name/BOOT'" | tr -d '\r' | cut -c1-64)
+RH=$RTJ_SHA	# the journal's hash, matched by this script's own read-back (rtj_dispatch)
+BH=$(rtj_hash /dev/block/by-name/BOOT)
 [ "$RH" = "$H" ] || { log "RECOVERY readback mismatch $RH"; exit 1; }
-log "RECOVERY=$RH BOOT=$BH"
+log "RECOVERY=$RH BOOT=${BH:-unreadable}"
 
 # exact transport state of the pinned phone: device | offline | unauthorized | none | unknown
 tstate() {
@@ -298,35 +355,39 @@ tstate() {
 
 TRIAL_RC=0
 log "capture ${SECS}s + reboot recovery"
-"$PSH" -NoProfile -ExecutionPolicy Bypass -File "$($CYG -w "$CAP")" -Seconds "$SECS" -Out "$WD\\serial-ready.bin" > "$D/capture.log" 2>&1 &
-CP=$!; CAPT0=$SECONDS
+: > "$SUPF"
+cap_start
+progress "capture-start"
 sleep 2
-# (R14) the request is journaled as pending first: until a NEW 4.9 boot is confirmed (or the
-# request was refused before it was sent), nothing restores RECOVERY under it
+# (R17 S73) the reboot is the phone's own op, admitted under its lock on the boot the trial was
+# armed on, and journaled as requested before it is issued. Until a NEW 4.9 boot is confirmed
+# (or the request was refused definitely), nothing restores RECOVERY under it.
 CRIT=reboot; progress "reboot-start"
-if ! rtj_append "$RID reboot pending $BOOT0"; then
-  rtj_append "$RID reboot refused" >/dev/null 2>&1
-  progress "reboot-done rc=journal"; CRIT=
-  log "TRIAL FAILED: the reboot request could not be journaled; not sent"
-  cap_stop
-  restore_recovery || exit 3
-  exit 4
-fi
-RBOUT=$(ab 30 reboot recovery 2>&1); RBC=$?	# adb's own status (not a pipe's)
-RBOUT=${RBOUT//$'\r'/}
-progress "reboot-done rc=$RBC"
+NR=$(rtj_nonce "${RID}b")
+rtj_reboot reboot-recovery "$NR" "$BOOT0" write; RRC=$?
+progress "reboot-done rc=$RRC${RTJ_REQ:+ ($RTJ_REQ)}"
 CRIT=
-stop_if_asked
-# a refusal is definite only when adb itself refused before sending anything
-if [ "$RBC" != 0 ] && [[ $RBOUT =~ ^error:\ (no\ devices|device\ offline|device\ unauthorized|device\ .*\ not\ found|more\ than\ one) ]]; then
-  log "TRIAL FAILED: reboot request refused (rc $RBC: $RBOUT)"
-  rtj_append "$RID reboot refused" || log "the refusal could not be journaled"
+refused_reboot() { # $1 why: definite, nothing was or will be issued
+  log "TRIAL FAILED: reboot request refused ($1)"
   cap_stop
   log "capture stopped; restoring RECOVERY now"
   restore_recovery || exit 3
   exit 4
-fi
-[ "$RBC" = 0 ] || log "reboot request returned rc $RBC ($RBOUT): it may have been accepted"
+}
+case $RRC in
+0) ;;
+1) refused_reboot "rt-op.sh: $RTJ_FAIL" ;;
+2) refused_reboot "$RTJ_WHY" ;;
+*) if [ "$RTJ_STARTED" = 0 ]; then refused_reboot "not issued: $RTJ_WHY; the restore cancels it (if it starts meanwhile, the restore is fenced: rc 3)"
+   else
+     log "TRIAL INDETERMINATE: $RTJ_WHY"
+     cap_stop
+     UNCERTAIN=1
+     log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
+     exit 3
+   fi ;;
+esac
+stop_if_asked
 # (R13 S56, R14) the 4.9 transport must be gone (none, three polls in a row) within the grace
 # period; offline/unauthorized/unknown do not count. Polls are capped to the grace left.
 gone=0; nones=0
@@ -342,33 +403,37 @@ while :; do
 done
 if [ "$gone" = 0 ]; then
   B=$(boot_id)
+  # the phone's own record first: a reboot command that failed after "requested" is definite
+  if [ "$B" = "$BOOT0" ] && rtj_state "$BOOT0" "$NR" && [[ $RTJ_ID == "$NR failed "* ]]; then
+    RTJ_FAIL=${RTJ_ID#"$NR failed "}; refused_reboot "rt-op.sh: ${RTJ_FAIL%% *}"
+  fi
   if [ "$B" = "$BOOT0" ]; then
     log "TRIAL INDETERMINATE: the reboot request may have been accepted, but the 4.9 boot $BOOT0 is still there after ${GRACE}s"
-    rtj_append "$RID reboot indeterminate $BOOT0" || log "the indeterminate reboot could not be journaled (the pending entry stays)"
     cap_stop
     UNCERTAIN=1
-    log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $RID (run sheet)"
+    log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
     exit 3
   fi
   log "reboot ambiguous: after ${GRACE}s the transport is '$st' and the boot id '${B:-unreadable}'; the capture goes on"
 fi
 CAPFAIL=
-if cap_wait; then
-  CRCT=$CRC
+sup_result $((CAPT0 + SECS + CAP_MARGIN + CAP_GRACE + 10))
+if [ -n "$CAPEXIT" ]; then
+  CRCT=$CAPEXIT
+  log "capture exited after ${CAPEXT}s, before its deadline (${SECS}s + ${CAP_MARGIN}s)"
+  [ "$CAPEXIT" = 0 ] || CAPFAIL="capture script exited $CAPEXIT"
 else
-  # (R16) the deadline: record it, request termination, a short grace, then go on regardless
-  CTO=$((SECONDS - CAPT0)); CRCT=timeout
-  log "capture timed out after ${CTO}s (deadline: ${SECS}s + ${CAP_MARGIN}s): requesting termination of its process tree"
-  progress "capture-timeout ${CTO}s"
-  cap_stop
-  log "capture $CAPSTOP"
-  progress "capture-stop $CAPSTOP"
-  CAPFAIL="capture timed out after ${CTO}s ($CAPSTOP)"
+  CRCT=timeout
+  log "capture timed out after ${CAPTO:-?}s (deadline: ${SECS}s + ${CAP_MARGIN}s): requested termination of its process tree"
+  progress "capture-timeout ${CAPTO:-?}s"
+  log "capture ${CAPEND:-supervisor record incomplete}"
+  progress "capture-stop ${CAPEND:-unknown}"
+  CAPFAIL="capture timed out after ${CAPTO:-?}s (${CAPEND:-supervisor record incomplete})"
+  isolate
 fi
 stop_if_asked
-CLINE=$(grep -a "done bytes=" "$D/capture.log" | tail -1 | tr -d '\r')
-log "capture done (rc $CRCT): $(tail -1 "$D/capture.log" | tr -d '\r')"
-[ -n "$CAPFAIL" ] || [ "$CRC" = 0 ] || CAPFAIL="capture script exited $CRC"
+CLINE=$(grep -a "done bytes=" "$CAPLOG" | tail -1 | tr -d '\r')
+log "capture done (rc $CRCT): $(tail -1 "$CAPLOG" | tr -d '\r')"
 if [ -z "$CAPFAIL" ]; then
   # (R13 S55, R14 S68) positive launch evidence from this attempt's capture: bytes received; for a
   # ROM-RAM capture (it reports probeSent), PROBE and START sent AND the device's own record that
@@ -380,7 +445,7 @@ if [ -z "$CAPFAIL" ]; then
   elif [[ $CLINE == *"probeSent="* ]]; then
     if [[ $CLINE != *"probeSent=True"* ]]; then
       CAPFAIL="the capture never sent PROBE/START (probeSent not True): the container did not start"
-    elif ! grep -aqE "crownlte-diag: ROMRAM container outer_pid=[0-9]+ started" "$D/serial-ready.bin" 2>/dev/null; then
+    elif ! grep -aqE "crownlte-diag: ROMRAM container outer_pid=[0-9]+ started" "$CAPBIN" 2>/dev/null; then
       CAPFAIL="no 'ROMRAM container outer_pid=... started' record in this attempt's serial capture: the container did not start"
     fi
   fi
@@ -415,14 +480,13 @@ if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   exit 6
 elif [ "$BOOT0" = "$BOOT1" ]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id did not change (before $BOOT0, after $BOOT1): the trial did not run, and the reboot request may still be pending"
-  rtj_append "$RID reboot indeterminate $BOOT0" || true
   UNCERTAIN=1
-  log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $RID (run sheet)"
+  log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
   exit 3
 fi
 case "$K1" in 4.9.*) ;; *) log "RECOVERY STILL ARMED: back on '$K1', not on 4.9"; UNCERTAIN=1; exit 3 ;; esac
-rtj_append "$RID reboot confirmed $BOOT1" || log "the confirmed reboot could not be journaled (restore checks it again)"
 [ -n "$CAPFAIL" ] && TRIAL_RC=5
+# the restore confirms the reboot (a request of an earlier boot) through rt-op.sh first
 restore_recovery || exit 3
-log "serial bytes $(stat -c %s "$D/serial-ready.bin" 2>/dev/null)"
+log "serial bytes $(stat -c %s "$CAPBIN" 2>/dev/null)"
 [ "$TRIAL_RC" = 0 ] || { log "RECOVERY restored, but the trial itself FAILED (rc $TRIAL_RC)"; exit $TRIAL_RC; }

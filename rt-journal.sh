@@ -1,240 +1,234 @@
-# rt-journal.sh: the phone-side RECOVERY journal and its journaled writes (rounds 14-15).
-# Sourced (bash) by run-trial.sh, restore-after-hang.sh and modem-m1-run.sh. The caller sets
-# A (adb, with the device pinned by ANDROID_SERIAL or a wrapper) and defines log().
+# rt-journal.sh (round 17): the PC side of the RECOVERY journal. Sourced (bash) by run-trial.sh,
+# restore-after-hang.sh and modem-m1-run.sh; the caller sets A (adb, the device pinned by
+# ANDROID_SERIAL or RTJ_S) and defines log().
 #
-# Every RECOVERY write goes through rt-op.sh on the phone (see that file for its lines and its
-# lock). The PC never trusts an adb client's exit status for a write: rtj_dispatch first journals
-# the intent ("<id> <op> dispatched <boot_id>", read back), only then launches rt-op.sh, and waits
-# for the operation's own end line. Reboot requests are journaled too:
-#   <id> reboot pending <boot_id>        written (and read back) before a reboot request is sent
-#   <id> reboot confirmed <new boot_id>  after the phone is back on a NEW 4.9 boot
-#   <id> reboot refused                  the request was refused by adb before it was sent
-#   <id> reboot indeterminate <boot_id>  the old boot was still there after the grace period
-#   <id> reboot resolved <boot_id>       (round 14 only; still read as an end, never written now)
-#   <id> <op> abandoned <sha256> <boot_id>  a write whose writer died on this boot (or, after
-#                                        review, an unfinished one from an earlier boot)
-#   <id> preflight <boot_id>             the journal is writable (ignored by the state)
-# The whole journal is read (round 14 read the last 80 lines: later lines, such as refused
-# preflights, could hide an open entry). Every append is synced and read back; a journal that
-# cannot be read or written fences everything (nothing is written, nothing is reported normal).
-# State (rtj_state <current boot id>), the first that applies:
-#   unreadable       the journal could not be read (or is missing)
-#   unfinished       a write's start from another boot without an end: possibly armed, fence
-#   running          a write's start, this boot, its writer or its dd alive (or not checkable)
-#   dead             a write's start, this boot, its writer and its group gone: nothing in flight
-#   reboot-pending   a pending/indeterminate reboot from this boot: a reboot may still happen.
-#                    Only a NEW boot ends it (round 15, Sol R10 B2: no same-boot override)
-#   reboot-happened  a pending reboot from another boot: the phone did reboot since
-#   dispatched       a dispatch on this boot without a start or an end: rt-op.sh may still start
-#                    (Sol R10 B1). Only a restore ends it (rt-op.sh cancels it under its lock).
-#                    A dispatch stamped with another boot can never start (rt-op.sh checks the boot)
+# The phone's rt-op.sh is the one authority (see that file for the journal grammar). This side
+# never writes the journal, RECOVERY or a reboot request itself, and never parses the journal:
+# every state comes from rt-op.sh's own validator ("state"), and every change is an rt-op.sh
+# subcommand (dispatch, exec, abandon, confirm, init). Each dispatch has a fresh nonce.
+# A result is accepted only from a complete answer (adb's own exit status 0 and the @rtj-end
+# marker). A "done" counts only when this side's own, independent RECOVERY read-back (checked
+# exit status, exact 64-hex parse) matches the hash it records.
+# States (rtj_state <current boot>):
+#   unreadable       no complete answer; damaged: the journal breaks the grammar (or is missing
+#   after init); uninitialized: never initialized (restore-after-hang.sh --init-journal)
+#   unfinished       a write started on an earlier boot without an end: possibly armed
+#   running / dead   an op started on this boot, its writer (pid or group) alive / gone
+#   reboot-pending   a reboot requested on this boot: only a new boot ends it
+#   reboot-happened  a reboot requested on an earlier boot: confirmed by this side
+#   dispatched       a dispatch of this boot without a start: only a restore ends it (cancel)
 #   clear            nothing open
-RTJ_J=/data/local/tmp/trial-journal
 RTJ_OP=/data/local/tmp/rt-op.sh
 RTJ_BRIGHT=/data/local/tmp/bright-recovery.img
 RTJ_RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
-RTJ_OPWAIT=${RTJ_OPWAIT:-240}	# seconds to wait for an operation's end (or a running write)
+RTJ_OPWAIT=${RTJ_OPWAIT:-240}	# seconds to wait for an op's end (or a running write)
 RTJ_POLL=${RTJ_POLL:-2}
 RTJ_BOOTID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+RTJ_SEQ=0
 
-# one adb call, at most $1 seconds, killed 5 s after its TERM if it does not stop (S69);
-# with RTJ_S set (restore-after-hang.sh), every call also names the device with -s
+# one adb call, at most $1 seconds, killed 5 s after its TERM; RTJ_S adds -s <serial>
 rtj_adb() { local t=$1; shift; [ "$t" -lt 1 ] && return 124; timeout -k 5 "$t" "$A" ${RTJ_S:+-s "$RTJ_S"} "$@"; }
-rtj_boot() { rtj_adb 20 shell cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r'; }
-rtj_recovery_sha() { rtj_adb 60 shell "su -c 'sha256sum /dev/block/by-name/RECOVERY'" 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
-rtj_bright_sha() { rtj_adb 60 shell "su -c 'sha256sum $RTJ_BRIGHT'" 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
-# RTJ_LINES = the whole journal; 1 if it could not be read or is missing (RTJ_MISSING=1). The end
-# marker is printed only after a successful cat, on its own line.
-rtj_read() {
-	local out
-	RTJ_LINES=; RTJ_MISSING=0
-	out=$(rtj_adb 30 shell "su -c 'if [ -f $RTJ_J ]; then cat $RTJ_J && printf \"\\\\n@rtj-end\\\\n\"; else echo @rtj-missing; fi'" 2>/dev/null | tr -d '\r')
-	[ "$out" = @rtj-missing ] && { RTJ_MISSING=1; return 1; }
-	[[ $out == *$'\n'"@rtj-end" || $out == "@rtj-end" ]] || return 1
-	RTJ_LINES=${out%@rtj-end}
-}
-# append one line, sync, and read it back; 1 unless the phone confirmed the append and the sync
-# AND the line is in the journal
-rtj_append() {
-	local out
-	out=$(rtj_adb 30 shell "su -c 'echo \"$1\" >> $RTJ_J && sync && echo @rtj-ok'" 2>/dev/null | tr -d '\r')
-	[ "${out##*$'\n'}" = @rtj-ok ] || return 1
-	rtj_read && grep -qxF -- "$1" <<< "$RTJ_LINES"
-}
-# a writer is alive while its shell or anything in its process group (its dd) is (setsid):
-# 0 alive, 1 gone, 2 not known (no answer, or not a pid)
-rtj_alive() {
+# a fresh nonce for every dispatch: <prefix>_<time>_<pid>_<seq>_<random>
+rtj_nonce() { RTJ_SEQ=$((RTJ_SEQ + 1)); echo "${1}_$(date +%Y%m%d%H%M%S)_$$_${RTJ_SEQ}_$RANDOM$RANDOM"; }
+rtj_boot() { local o; o=$(rtj_adb 20 shell cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 0; o=${o//$'\r'/}; [[ $o =~ $RTJ_BOOTID_RE ]] && echo "$o"; }
+# rtj_hash <path>: its sha256 on the phone, only from a successful call and an exact answer
+rtj_hash() {
 	local o
-	[[ $1 =~ ^[0-9]+$ ]] || return 2
-	o=$(rtj_adb 20 shell "su -c 'if kill -0 $1 2>/dev/null || kill -0 -- -$1 2>/dev/null; then echo alive=0; else echo alive=1; fi'" 2>/dev/null | tr -d '\r')
-	case $o in alive=0) return 0 ;; alive=1) return 1 ;; *) return 2 ;; esac
+	o=$(rtj_adb 60 shell "su -c 'sha256sum $1'" 2>/dev/null) || return 1
+	o=${o//$'\r'/}
+	[[ $o =~ ^([0-9a-f]{64})\ \ (.*)$ ]] && [ "${BASH_REMATCH[2]}" = "$1" ] || return 1
+	echo "${BASH_REMATCH[1]}"
 }
-# the local rt-op.sh ($1, POSIX path; $2 the same file as adb.exe must see it) on the phone, by sha256
+rtj_recovery_sha() { rtj_hash /dev/block/by-name/RECOVERY; }
+rtj_bright_sha() { rtj_hash "$RTJ_BRIGHT"; }
+# rtj_call <secs> <rt-op.sh args...>: RTJ_OUT = its output, RTJ_RC = rt-op.sh's exit status (a
+# refusal exits non-zero); 0 only for a complete answer: the @rtj-end marker, and no timeout or kill
+# of the call (status 124 and above)
+rtj_call() {
+	local t=$1 o; shift
+	RTJ_OUT=
+	o=$(rtj_adb "$t" shell "su -c 'sh $RTJ_OP $*'" 2>/dev/null); RTJ_RC=$?
+	[ "$RTJ_RC" -lt 124 ] || return 1
+	o=${o//$'\r'/}
+	[[ $o == *$'\n'"@rtj-end" || $o == "@rtj-end" ]] || return 1
+	RTJ_OUT=${o%@rtj-end}
+}
+# rtj_admin <rt-op.sh args...>: a journal change; retried while rt-op.sh reports its lock busy
+rtj_admin() {
+	local i
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		rtj_call 30 "$@" || return 1
+		[[ $RTJ_OUT == *$'\n'busy$'\n'* || $RTJ_OUT == busy$'\n'* ]] || break
+		sleep "$RTJ_POLL"
+	done
+	[[ $RTJ_OUT == *ok$'\n' ]]
+}
+# the local rt-op.sh ($1, POSIX path; $2 the same file as adb.exe must see it) on the phone
 rtj_ensure_op() {
 	local want
 	want=$(sha256sum < "$1" | cut -c1-64)
-	[ "$(rtj_adb 30 shell "su -c 'sha256sum $RTJ_OP'" 2>/dev/null | tr -d '\r' | cut -c1-64)" = "$want" ] && return 0
+	[ "$(rtj_hash "$RTJ_OP")" = "$want" ] && return 0
 	rtj_adb 60 push "$2" "$RTJ_OP" >/dev/null 2>&1
-	[ "$(rtj_adb 30 shell "su -c 'sha256sum $RTJ_OP'" 2>/dev/null | tr -d '\r' | cut -c1-64)" = "$want" ]
+	[ "$(rtj_hash "$RTJ_OP")" = "$want" ]
 }
 
-# $1 current boot id -> RTJ_STATE, and for it: RTJ_WID RTJ_WOP RTJ_WPID RTJ_WBOOT (a write),
-# RTJ_RID RTJ_RBOOT (a reboot), RTJ_DISP ("<id> <op>" of the open dispatches on this boot, one per
-# line), RTJ_RPEND (the ids of the reboots pending on this boot)
+# rtj_state <current boot> [<id>]: RTJ_STATE, RTJ_ITEMS ("<id> <op> <kind> <boot> <pid>" lines),
+# RTJ_ERR, RTJ_ID (the id's line), RTJ_WID/RTJ_WOP/RTJ_WKIND (the first item). 1: no answer.
 rtj_state() {
-	local cb=$1 id op ev a b k w
-	local -A dboot=() sp=() sb=() wclosed=() rb=() rclosed=()
-	local -a order=() rorder=() here=()
-	RTJ_STATE=unreadable; RTJ_WID=; RTJ_WOP=; RTJ_WPID=; RTJ_WBOOT=; RTJ_RID=; RTJ_RBOOT=; RTJ_DISP=; RTJ_RPEND=; RTJ_ALIVE_UNKNOWN=0
-	rtj_read || return 1
-	while read -r id op ev a b; do
-		[ -n "$id" ] && [ -n "$op" ] || continue
-		k="$id $op"
-		case "$op" in
-		flash|restore)
-			case "$ev" in
-			dispatched) [ -n "${dboot[$k]+x}" ] || { dboot[$k]=$a; order+=("$k"); } ;;
-			start) [ -n "${sp[$k]+x}" ] || { sp[$k]=$a; sb[$k]=$b; [ -n "${dboot[$k]+x}" ] || order+=("$k"); } ;;
-			done|failed|cancelled|abandoned) wclosed[$k]=1 ;;
-			esac ;;
-		reboot)
-			case "$ev" in
-			pending|indeterminate) [ -n "${rb[$id]+x}" ] || { rb[$id]=$a; rorder+=("$id"); } ;;
-			confirmed|refused|resolved) rclosed[$id]=1 ;;
-			esac ;;
+	local cb=$1 l b=
+	RTJ_STATE=unreadable; RTJ_ITEMS=; RTJ_ERR=; RTJ_ID=; RTJ_WID=; RTJ_WOP=; RTJ_WKIND=
+	rtj_call 60 state "$cb" ${2:+"$2"} || return 1
+	while IFS= read -r l; do
+		case "$l" in
+		"boot "*) b=${l#boot } ;;
+		"state "*) RTJ_STATE=${l#state } ;;
+		"item "*) RTJ_ITEMS+="${l#item }"$'\n' ;;
+		"error "*) RTJ_ERR=${l#error } ;;
+		"id "*) RTJ_ID=${l#id } ;;
 		esac
-	done <<< "$RTJ_LINES"
-	# writes: a start from another boot without an end first, then the starts of this boot
-	for k in "${order[@]}"; do
-		[ -n "${wclosed[$k]+x}" ] && continue
-		if [ -n "${sp[$k]+x}" ]; then
-			if [ "${sb[$k]}" != "$cb" ]; then
-				[ "$RTJ_STATE" = unfinished ] || { RTJ_STATE=unfinished; RTJ_WID=${k% *}; RTJ_WOP=${k#* }; RTJ_WPID=${sp[$k]}; RTJ_WBOOT=${sb[$k]}; }
-			else here+=("$k"); fi
-		elif [ "${dboot[$k]}" = "$cb" ]; then
-			RTJ_DISP+="$k"$'\n'
-		fi
-	done
-	[ "$RTJ_STATE" = unfinished ] && return 0
-	for k in "${here[@]}"; do	# alive (or not checkable) before gone
-		rtj_alive "${sp[$k]}"; w=$?
-		[ "$w" = 1 ] && continue
-		[ "$w" = 2 ] && RTJ_ALIVE_UNKNOWN=1
-		RTJ_STATE=running; RTJ_WID=${k% *}; RTJ_WOP=${k#* }; RTJ_WPID=${sp[$k]}; RTJ_WBOOT=$cb
-		return 0
-	done
-	if [ "${#here[@]}" -gt 0 ]; then
-		k=${here[0]}; RTJ_STATE=dead; RTJ_WID=${k% *}; RTJ_WOP=${k#* }; RTJ_WPID=${sp[$k]}; RTJ_WBOOT=$cb
-		return 0
-	fi
-	for id in "${rorder[@]}"; do
-		[ -n "${rclosed[$id]+x}" ] && continue
-		if [ "${rb[$id]}" = "$cb" ]; then
-			RTJ_RPEND+="$id "
-			[ "$RTJ_STATE" = reboot-pending ] || { RTJ_STATE=reboot-pending; RTJ_RID=$id; RTJ_RBOOT=$cb; }
-		elif [ "$RTJ_STATE" = unreadable ]; then
-			RTJ_STATE=reboot-happened; RTJ_RID=$id; RTJ_RBOOT=${rb[$id]}
-		fi
-	done
-	[ "$RTJ_STATE" = unreadable ] || return 0
-	if [ -n "$RTJ_DISP" ]; then RTJ_STATE=dispatched; RTJ_WID=${RTJ_DISP%% *}; RTJ_WOP=$(head -1 <<< "$RTJ_DISP"); RTJ_WOP=${RTJ_WOP#* }
-	else RTJ_STATE=clear; fi
+	done <<< "$RTJ_OUT"
+	if [ "$b" != "$cb" ]; then RTJ_ERR="the phone's boot is '${b:-unreadable}', not $cb"; RTJ_STATE=boot-changed; return 0; fi
+	case "$RTJ_STATE" in clear|dispatched|reboot-happened|reboot-pending|dead|running|unfinished|damaged|uninitialized) ;; *) RTJ_STATE=unreadable; return 1 ;; esac
+	if [ -n "$RTJ_ITEMS" ]; then read -r RTJ_WID RTJ_WOP RTJ_WKIND _ <<< "$RTJ_ITEMS"; fi
 	return 0
 }
-# Make the journal ready for a new write on boot $1: wait (bounded) for a running writer, close a
-# dead one (abandoned, with RECOVERY's hash now) and confirm a reboot that has happened. $2 is
-# "write" (default: an open dispatch fences) or "restore" (an open dispatch is left for the
-# restore to cancel). 0 ready; 2 fenced (RTJ_WHY says why, RTJ_FENCED=1: nothing may be written).
+# Make the journal ready on boot $1: wait (bounded) for a running op, close a dead one (abandon)
+# and confirm a reboot of an earlier boot. $2: write (default: an open dispatch fences), restore
+# (an open dispatch is left for the restore to cancel) or reboot-system (a reboot requested on
+# this boot is allowed). 0 ready; 2 fenced (RTJ_WHY, RTJ_FENCED=1).
 rtj_ready() { RTJ_FENCED=0; _rtj_ready "$@" || { RTJ_FENCED=1; return 2; }; }
 _rtj_ready() {
-	local cb=$1 mode=${2:-write} dl=$((SECONDS + RTJ_OPWAIT))
+	local cb=$1 mode=${2:-write} dl=$((SECONDS + RTJ_OPWAIT)) id op kind b p
 	RTJ_WHY=
 	while :; do
-		rtj_state "$cb" || { RTJ_WHY="the phone journal could not be read$([ "$RTJ_MISSING" = 1 ] && echo " (it is missing)")"; return 2; }
+		rtj_state "$cb" || { RTJ_WHY="the phone journal could not be read (no complete answer from rt-op.sh)"; return 2; }
 		case $RTJ_STATE in
+		damaged) RTJ_WHY="the phone journal is damaged ($RTJ_ERR): manual recovery (run sheet)"; return 2 ;;
+		uninitialized) RTJ_WHY="the phone journal is not initialized (restore-after-hang.sh --init-journal, run sheet)"; return 2 ;;
+		boot-changed) RTJ_WHY="$RTJ_ERR"; return 2 ;;
+		unfinished) RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP started on an earlier boot without an end: possibly armed"; return 2 ;;
 		running)
-			[ "$SECONDS" -ge "$dl" ] && {
-				if [ "$RTJ_ALIVE_UNKNOWN" = 1 ]; then RTJ_WHY="whether the writer of $RTJ_WID $RTJ_WOP (pid $RTJ_WPID) still runs could not be checked"
-				else RTJ_WHY="a RECOVERY write ($RTJ_WID $RTJ_WOP, pid $RTJ_WPID) is still running"; fi
-				return 2; }
+			[ "$SECONDS" -ge "$dl" ] && { RTJ_WHY="$RTJ_WID $RTJ_WOP is still running"; return 2; }
 			sleep "$RTJ_POLL" ;;
 		dead)
-			log "journal: $RTJ_WID $RTJ_WOP started on this boot and its writer is gone: closing it as abandoned"
-			rtj_append "$RTJ_WID $RTJ_WOP abandoned $(rtj_recovery_sha) $cb" || { RTJ_WHY="the phone journal could not be written"; return 2; } ;;
+			while read -r id op kind b p; do
+				[ "$kind" = dead ] || continue
+				log "journal: $id $op started and its writer is gone: closing it (abandoned)"
+				rtj_admin abandon "$id" "$cb" || { RTJ_WHY="$id could not be closed ($(tr '\n' ' ' <<< "$RTJ_OUT"))"; return 2; }
+			done <<< "$RTJ_ITEMS" ;;
 		reboot-happened)
-			log "journal: reboot $RTJ_RID from boot $RTJ_RBOOT happened (now $cb): confirming it"
-			rtj_append "$RTJ_RID reboot confirmed $cb" || { RTJ_WHY="the phone journal could not be written"; return 2; } ;;
-		unfinished) RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP started on another boot ($RTJ_WBOOT) without an end: possibly armed"; return 2 ;;
-		reboot-pending) RTJ_WHY="the journal shows reboot $RTJ_RID pending on this boot: a reboot may still happen (only a new boot ends it)"; return 2 ;;
+			log "journal: a reboot requested on an earlier boot happened (now $cb): confirming it"
+			rtj_admin confirm "$cb" || { RTJ_WHY="the earlier reboot could not be confirmed"; return 2; } ;;
+		reboot-pending)
+			[ "$mode" = reboot-system ] && return 0
+			RTJ_WHY="the journal shows reboot $RTJ_WID requested on this boot: only a new boot ends it"; return 2 ;;
 		dispatched)
 			[ "$mode" = restore ] && return 0
-			RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP dispatched on this boot without a start or an end: it may still start (a restore cancels it)"; return 2 ;;
+			RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP dispatched on this boot without a start: it may still start (a restore cancels it)"; return 2 ;;
 		clear) return 0 ;;
+		*) RTJ_WHY="the phone journal state is '$RTJ_STATE'"; return 2 ;;
 		esac
 	done
 }
-# One journaled write. $1 op, $2 id, $3 phone source path, $4 its sha256, $5 current boot id,
-# $6 write|restore (rtj_ready's mode). The dispatch is journaled and read back BEFORE the launch.
-# 0 done (RTJ_SHA = RECOVERY's hash after it); 1 failed (RTJ_FAIL; for every reason but dd
-# nothing was written); 2 not launched (RTJ_WHY; RTJ_LAUNCHED=0); 3 uncertain: no end line within
-# RTJ_OPWAIT (RTJ_WHY; RTJ_STARTED=1 if its start line was seen: then the write may still land;
-# without one the open dispatch is ended only by a restore, which cancels it).
+# rtj_dispatch <op> <id> <boot> <mode> [<src> <sha256>]: one op, journaled ("dispatch") before
+# its launch, run by rt-op.sh exec. 0: done and verified by this side's own read-back
+# (RTJ_SHA), or for a reboot op "requested"; 1 failed or cancelled (RTJ_FAIL); 2 not launched
+# (RTJ_WHY); 3 uncertain: no end within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
 rtj_dispatch() {
-	local op=$1 id=$2 src=$3 sha=$4 cb=$5 mode=${6:-write} dl l
+	local op=$1 id=$2 cb=$3 mode=$4 src=${5:-} sha=${6:-} dl s rh
 	RTJ_SHA=; RTJ_FAIL=; RTJ_STARTED=0; RTJ_LAUNCHED=0
 	rtj_ready "$cb" "$mode" || return 2
-	rtj_append "$id $op dispatched $cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled; not launched"; return 2; }
+	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
 	RTJ_LAUNCHED=1
-	rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP $op $id $src $sha </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1
-	# the client's exit status is not used: only the journal says what happened
+	rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP exec $op $id $cb $src $sha </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1
+	# the client's exit status is not used: only rt-op.sh's journal says what happened
 	dl=$((SECONDS + RTJ_OPWAIT))
 	while :; do
-		if rtj_read; then
-			while read -r l; do
-				case "$l" in
-				"$id $op done "*) RTJ_SHA=${l#"$id $op done "}; RTJ_SHA=${RTJ_SHA%% *}; return 0 ;;
-				"$id $op failed "*) RTJ_FAIL=${l#"$id $op failed "}; return 1 ;;
-				"$id $op cancelled "*) RTJ_FAIL=cancelled; return 1 ;;
-				"$id $op start "*) RTJ_STARTED=1 ;;
-				esac
-			done <<< "$RTJ_LINES"
+		if rtj_state "$cb" "$id" && [ -n "$RTJ_ID" ]; then
+			read -r _ s rest <<< "$RTJ_ID"
+			case "$s" in
+			done)
+				RTJ_SHA=${rest%% *}; RTJ_STARTED=1
+				rh=$(rtj_recovery_sha)
+				[ -n "$rh" ] && [ "$rh" = "$RTJ_SHA" ] && return 0
+				RTJ_WHY="$id $op is journaled done ($RTJ_SHA) but RECOVERY reads back '${rh:-unreadable}'"; return 3 ;;
+			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
+			cancelled) RTJ_FAIL=cancelled; return 1 ;;
+			abandoned) RTJ_STARTED=1; RTJ_WHY="$id $op was closed as abandoned"; return 3 ;;
+			requested) RTJ_STARTED=1; case "$op" in reboot-*) return 0 ;; esac ;;
+			started) RTJ_STARTED=1 ;;
+			esac
+		elif [ "$RTJ_STATE" = boot-changed ]; then
+			RTJ_STARTED=1; RTJ_WHY="the phone's boot changed while $id $op ran"; return 3
 		fi
 		[ "$SECONDS" -ge "$dl" ] && break
 		sleep "$RTJ_POLL"
 	done
-	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but has no end line in the journal within ${RTJ_OPWAIT}s: the write may still land"
+	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but has no end within ${RTJ_OPWAIT}s: it may still act"
 	else RTJ_WHY="$id $op has not started within ${RTJ_OPWAIT}s: its dispatch stays open until a restore cancels it"; fi
 	return 3
 }
-# 0 if the journal has no open entry of any kind and RECOVERY (read after it) is the normal image
-rtj_final() { rtj_state "$1" && [ "$RTJ_STATE" = clear ] && [ "$(rtj_recovery_sha)" = "$RTJ_RESTORE" ]; }
-# The shared restore: RECOVERY back to the normal image, verified. The caller has checked that the
-# phone is on 4.9. $1 operation id, $2 current boot id. 0 only when the journal shows nothing open
-# (no dispatch, no write, no pending reboot) and RECOVERY, read after that, is the normal image;
-# 3 otherwise (RTJ_WHY; RTJ_UNCERTAIN=1 when a write may still land). An open dispatch is never
-# taken as "nothing to do": a restore is written, and rt-op.sh cancels the dispatch under its lock.
+# rtj_reboot <op> <id> <boot> <mode>: a reboot op (reboot-recovery / reboot-system), dispatched and
+# launched like a write; the phone journals "requested" and issues the reboot itself.
+# 0: under way (RTJ_REQ: requested, boot-changed, or no-answer while the transport is gone);
+# 1 refused definitely (RTJ_FAIL: failed before or at the reboot command, or cancelled);
+# 2 not launched (RTJ_WHY); 3 no request within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
+rtj_reboot() {
+	local op=$1 id=$2 cb=$3 mode=$4 dl s rest
+	RTJ_FAIL=; RTJ_STARTED=0; RTJ_REQ=; RTJ_LAUNCHED=0
+	rtj_ready "$cb" "$mode" || return 2
+	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
+	RTJ_LAUNCHED=1
+	rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP exec $op $id $cb </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1
+	dl=$((SECONDS + RTJ_OPWAIT))
+	while :; do
+		if rtj_state "$cb" "$id"; then
+			[ "$RTJ_STATE" = boot-changed ] && { RTJ_REQ=boot-changed; return 0; }
+			read -r _ s rest <<< "$RTJ_ID"
+			case "$s" in
+			requested) RTJ_REQ=requested; return 0 ;;
+			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
+			cancelled) RTJ_FAIL=cancelled; return 1 ;;
+			started) RTJ_STARTED=1 ;;
+			esac
+		elif [ "$(rtj_adb 10 get-state 2>/dev/null | tr -d '\r')" != device ]; then
+			RTJ_REQ=no-answer; return 0	# the phone is going down (or gone): the transport watch decides
+		fi
+		[ "$SECONDS" -ge "$dl" ] && break
+		sleep "$RTJ_POLL"
+	done
+	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but journaled no request within ${RTJ_OPWAIT}s: it may still reboot"
+	else RTJ_WHY="$id $op has not started within ${RTJ_OPWAIT}s: its dispatch stays open until a restore cancels it"; fi
+	return 3
+}
+# rtj_final <boot>: 0 if the journal shows nothing open and RECOVERY, read after that, is the
+# normal image (RTJ_HASH = the verified hash)
+rtj_final() { RTJ_HASH=; rtj_state "$1" && [ "$RTJ_STATE" = clear ] && RTJ_HASH=$(rtj_recovery_sha) && [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }
+# The shared restore: RECOVERY back to the normal image, verified. The caller has checked that
+# the phone is on 4.9. $1 id prefix, $2 current boot. 0 only when the journal shows nothing open
+# and RECOVERY, read after that, is the normal image (RTJ_HASH); 3 otherwise (RTJ_WHY;
+# RTJ_UNCERTAIN=1 when a write may still act). An open dispatch is never "nothing to do": a
+# restore is written, which cancels it on the phone.
 rtj_restore() {
-	local id=$1 cb=$2 rh try rc
+	local pfx=$1 cb=$2 try rc
 	RTJ_UNCERTAIN=0
 	for try in 1 2 3; do
 		rtj_ready "$cb" restore || return 3
-		if [ "$RTJ_STATE" = clear ]; then
-			rh=$(rtj_recovery_sha)
-			[ "$rh" = "$RTJ_RESTORE" ] && rtj_final "$cb" && { RTJ_WHY="RECOVERY is the normal image"; return 0; }
-		else
-			log "journal: $(tr '\n' ' ' <<< "${RTJ_DISP%$'\n'}")dispatched on this boot without a start: a restore cancels it"
-		fi
+		if [ "$RTJ_STATE" = clear ] && rtj_final "$cb"; then RTJ_WHY="RECOVERY is the normal image"; return 0; fi
+		[ "$RTJ_STATE" = dispatched ] && log "journal: $(tr '\n' ' ' <<< "${RTJ_ITEMS%$'\n'}") open on this boot: a restore cancels it"
 		[ "$(rtj_bright_sha)" = "$RTJ_RESTORE" ] || { RTJ_WHY="$RTJ_BRIGHT is missing or not the normal image; not writing it (restore by hand: Odin bright-recovery.tar)"; return 3; }
-		rtj_dispatch restore "$id-$try" "$RTJ_BRIGHT" "$RTJ_RESTORE" "$cb" restore; rc=$?
+		rtj_dispatch restore "$(rtj_nonce "${pfx}r$try")" "$cb" restore "$RTJ_BRIGHT" "$RTJ_RESTORE"; rc=$?
 		case $rc in
-		0) [ "$RTJ_SHA" = "$RTJ_RESTORE" ] && rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
-		   log "RECOVERY restore attempt $try: ${RTJ_SHA:-?}, journal $RTJ_STATE: not final" ;;
+		0) rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
+		   log "RECOVERY restore attempt $try: done, but not final (journal $RTJ_STATE, RECOVERY ${RTJ_HASH:-unreadable})" ;;
 		1) log "RECOVERY restore attempt $try failed: $RTJ_FAIL"
-		   case $RTJ_FAIL in source-sha|no-source|bad-*) RTJ_WHY="the restore source was refused on the phone ($RTJ_FAIL)"; return 3 ;; esac ;;
+		   case $RTJ_FAIL in source-sha|no-source|copy|priv-dir) RTJ_WHY="the restore source was refused on the phone ($RTJ_FAIL)"; return 3 ;; esac ;;
 		2) return 3 ;;
-		3) RTJ_UNCERTAIN=1; return 3 ;;
+		3) [ "$RTJ_STARTED" = 1 ] && { RTJ_UNCERTAIN=1; return 3; }
+		   log "RECOVERY restore attempt $try did not start: $RTJ_WHY" ;;
 		esac
 	done
-	RTJ_WHY="restore failed 3 times (RECOVERY=$(rtj_recovery_sha), journal $RTJ_STATE)"
+	rtj_final "$cb" || RTJ_HASH=$(rtj_recovery_sha)
+	RTJ_WHY="restore failed 3 times (journal $RTJ_STATE, RECOVERY ${RTJ_HASH:-unreadable})"
 	return 3
 }
