@@ -38,28 +38,41 @@
 # 5. Budgets (S43): discovery = the helper's wait (CROWNLTE_M1D_WAIT, 600 s);
 #    collection = CROWNLTE_M1D_MAXRUN (900 s) from the first sample. Sleeps
 #    are capped to the remaining collection time; one iteration can run past
-#    the budget by at most its own adb calls (2 x 40 s, plus 20 s for a
-#    get-state). Stops when the trial disconnects (get-state not "device"),
-#    when the endpoint no longer passes the identity check (the reads are
-#    skipped on the phone), after 3 failed iterations in a row, or when the
-#    collection budget is spent. Then `adb disconnect <endpoint>`.
+#    the budget by at most its own adb calls (2 x 45 s, plus 25 s for a
+#    get-state: each bound with its KILL 5 s later). Stops when the trial
+#    disconnects (get-state not "device"), when the endpoint no longer passes
+#    the identity check (the reads are skipped on the phone), after 3 failed
+#    iterations in a row, or when the collection budget is spent. Then
+#    `adb disconnect <endpoint>`.
 # 6. Output, all in <run dir>/m1-adb/: connect.log (the helper's output),
 #    id.txt, kmsg-NN.txt and sample-NN.txt (stdout of each command; stderr
 #    in .err), dumps.log (every command with its status and the parsed
-#    values), summary.txt. Started again for the same run, it writes
-#    m1-adb-2/ ... m1-adb-9/ (never into an existing one). Nothing of the
-#    kmsg text is printed on the terminal.
+#    values), summary.txt, adb-devices.txt / adb-get-state.txt /
+#    adb-disconnect.txt (the last such call's output). Started again for the
+#    same run, it writes m1-adb-2/ ... m1-adb-9/ (never into an existing
+#    one). Nothing of the kmsg text is printed on the terminal.
 # 7. (R12 S50) The helper is bounded as a whole (its wait + 120 s) and runs
 #    with -CallTimeoutSec 30 (each of its adb calls bounded); every adb call
 #    here is bounded too. On INT/TERM the running command is stopped, only
 #    this script's own NCM endpoint is disconnected (taken from the helper's
 #    output if discovery was interrupted), the partial summary is written,
 #    and it exits 130/143.
+# 8. (R17 S80) Every bound is hard: `timeout -k 5` sends KILL 5 s after its
+#    TERM, so a helper or adb that ignores TERM cannot outlive its bound, and
+#    no adb output is read through a pipe a leftover grandchild could hold
+#    open (files instead). On INT/TERM the running child's whole process tree
+#    is stopped: the tree is taken from /proc first (bash builtins only),
+#    then taskkill /T /F on the Windows pids of its live members (Git Bash:
+#    only pids read from /proc/<pid>/winpid, never a Cygwin pid), TERM to
+#    every member, at most 5 s grace (children born meanwhile join the tree),
+#    KILL to every member still alive (the same process: pid and start time).
+#    An in-flight adb connect is waited for at most its bound + 7 s before that.
 # Exit: 0 at least one valid dump; 1 refused before any dump (no trial adb,
 # wrong endpoint, not the M1 trial, wrong kernel, not root, bad run dir);
 # 2 connected but no valid dump; 130/143 interrupted.
-# CROWNLTE_M1D_ADB, _PS, _HELPER, _WAIT, _MAXRUN, _SLEEPMAX and _SLEEPMIN
-# exist for the host test (modem-m1-dumps-test.sh); leave them unset.
+# CROWNLTE_M1D_ADB, _PS, _HELPER, _WAIT, _MAXRUN, _SLEEPMAX, _SLEEPMIN, _CALLT
+# (every adb call's bound), _SLACK (the helper's bound beyond its wait) and
+# _TASKKILL exist for the host test (modem-m1-dumps-test.sh); leave them unset.
 # Few processes per iteration (Git Bash pays about 0.1 s per process start):
 # timestamps, header checks and arithmetic are bash builtins, and each
 # command's output is parsed by one awk.
@@ -73,6 +86,12 @@ WAIT=${CROWNLTE_M1D_WAIT:-600}		# discovery budget
 MAXRUN=${CROWNLTE_M1D_MAXRUN:-900}	# collection budget, from the first sample
 SLEEPMAX=${CROWNLTE_M1D_SLEEPMAX:-50}
 SLEEPMIN=${CROWNLTE_M1D_SLEEPMIN:-15}
+CT=${CROWNLTE_M1D_CALLT:-40}	# one adb command (shell, root)
+QT=${CROWNLTE_M1D_CALLT:-20}	# a short adb call (devices, get-state, connect, disconnect)
+SLACK=${CROWNLTE_M1D_SLACK:-120}	# the helper's bound beyond its own wait
+TASKKILL=${CROWNLTE_M1D_TASKKILL:-taskkill.exe}
+KA=5	# (R17 S80) every bound is hard: KILL this many seconds after the TERM
+GRACE=5	# stop_tree: at most this many seconds from the TERM to the KILL
 USB49=PHONE_SERIAL
 # /model of the M1 trial DTB (exynos9810-crownlte-romram-v23a-modem-m1, 716976f5); the M0 DTB differs
 MODEL='Samsung Note9 ROM-in-RAM v23a modem m1 (int14 r6 trial + modem_v1 port; OWNER GATE G-CP (modem M1) OPEN FOR TESTING, do not run until M0 passed and Sol approved M1; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)'
@@ -100,7 +119,7 @@ note() { log "$*"; stamp "$*"; }
 E=; TID=; CONNECTING=0; ID="not identified"; i=0; good=0; bad=0; reason=; five=; five_desc=
 gaps=0; drops=0; usable=0; pairs=0; badpairs=0; maxrate=-; storms=0
 NCM_RE='^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$'
-CHILD=
+CHILD=; TREE=()
 # Every long command runs in the background and is waited for, so INT/TERM act at
 # once (a trap does not run while bash waits for a foreground child).
 bg() { "$@" & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=; return "$rc"; }
@@ -117,6 +136,96 @@ write_summary() {
 		done < "$L"
 	} > "$O/summary.txt"
 }
+# (R17 S80) The process tree under a child, from /proc with builtins only (no process per entry).
+# pstat <pid> -> PS_STATE, PS_PPID, PS_START (start time: with the pid, the process's identity);
+# 1 if it is gone. Linux and Cygwin (Git Bash) both have /proc/<pid>/stat; Cygwin also has
+# /proc/<pid>/ppid, preferred there.
+pstat() {
+	local st f
+	{ read -r st < "/proc/$1/stat"; } 2>/dev/null || return 1
+	st=${st##*) }	# what follows the command name (which may hold spaces and parentheses)
+	read -r -a f <<< "$st"
+	PS_STATE=${f[0]:-}; PS_PPID=${f[1]:-}; PS_START=${f[19]:-}
+	[ -e "/proc/$1/ppid" ] && { { read -r PS_PPID < "/proc/$1/ppid"; } 2>/dev/null || return 1; }
+	[ -n "$PS_STATE" ]
+}
+# tree_of <pid>...: adds to TREE "<pid>:<start>" of these processes and of every descendant
+# not in it yet (one pass over /proc)
+tree_of() {
+	local d p q m n=0
+	local -A kids=() start=() have=() seen=()
+	local -a todo=("$@")
+	for m in "${TREE[@]}"; do have[$m]=1; done
+	for d in /proc/[0-9]*; do
+		p=${d#/proc/}
+		pstat "$p" || continue
+		kids[$PS_PPID]+=" $p"; start[$p]=$PS_START
+	done
+	while [ "$n" -lt "${#todo[@]}" ]; do
+		p=${todo[n]}; n=$((n + 1))
+		[ -n "${seen[$p]:-}" ] || [ -z "${start[$p]:-}" ] && continue
+		seen[$p]=1
+		[ -n "${have[$p:${start[$p]}]:-}" ] || TREE+=("$p:${start[$p]}")
+		for q in ${kids[$p]:-}; do todo+=("$q"); done
+	done
+}
+# grow: adds to TREE the children born since (of members still alive)
+grow() {
+	local m
+	local -a l=()
+	for m in "${TREE[@]}"; do member_alive "$m" && l+=("${m%%:*}"); done
+	[ "${#l[@]}" -eq 0 ] || tree_of "${l[@]}"
+}
+# member_alive <pid:start>: still the same process and not a zombie
+member_alive() { pstat "${1%%:*}" && [ "$PS_START" = "${1#*:}" ] && [ "$PS_STATE" != Z ]; }
+# settle <s>: wait at most <s> seconds for TREE's root to end; 1 if it still runs
+settle() {
+	local t=$((SECONDS + $1))
+	while [ "${#TREE[@]}" -gt 0 ] && member_alive "${TREE[0]}"; do
+		[ "$SECONDS" -ge "$t" ] && return 1
+		sleep 0.2
+	done
+}
+# stop_tree: stop every live member of TREE (from tree_of), bounded: taskkill /T /F on their
+# Windows pids (Git Bash), TERM, at most GRACE s, then KILL to the same processes still alive.
+# Children born meanwhile (a TERM handler, a call started late) join the tree and get the same.
+stop_tree() {
+	local m w t left k n=0 tk=none
+	local -a wp=()
+	grow
+	for m in "${TREE[@]}"; do
+		member_alive "$m" || continue
+		w=; { read -r w < "/proc/${m%%:*}/winpid"; } 2>/dev/null
+		[[ $w =~ ^[1-9][0-9]*$ ]] && wp+=(/PID "$w")	# a Windows pid, never a Cygwin one
+	done
+	if [ "${#wp[@]}" -gt 0 ]; then
+		timeout -k "$KA" 10 "$TASKKILL" "${wp[@]}" /T /F > /dev/null 2>&1; tk="rc=$?"
+	fi
+	for m in "${TREE[@]}"; do member_alive "$m" && kill -TERM "${m%%:*}" 2>/dev/null; done
+	t=$((SECONDS + GRACE))
+	while :; do
+		k=${#TREE[@]}
+		grow
+		for m in "${TREE[@]:k}"; do member_alive "$m" && kill -TERM "${m%%:*}" 2>/dev/null; done
+		left=
+		for m in "${TREE[@]}"; do member_alive "$m" && { left=1; break; }; done
+		[ -z "$left" ] && break
+		[ "$SECONDS" -ge "$t" ] && break
+		sleep 0.2
+	done
+	grow
+	for m in "${TREE[@]}"; do member_alive "$m" && { kill -KILL "${m%%:*}" 2>/dev/null; n=$((n + 1)); }; done
+	stamp "stopped the running command: ${#TREE[@]} processes in its tree, taskkill $tk, $n killed after the ${GRACE}s grace"
+}
+# slurp <file> -> SL: its non-empty lines, CR removed, joined by spaces
+slurp() {
+	local l
+	SL=
+	while IFS= read -r l || [ -n "$l" ]; do
+		l=${l//$'\r'/}
+		[ -n "$l" ] && SL+=${SL:+ }$l
+	done < "$1"
+}
 # (R13 S61) One cleanup for every exit after discovery started: disconnect only this script's
 # own NCM endpoint (from the helper's "PASS tcp <endpoint> answers" line when discovery did not
 # finish or failed after connecting), never the 4.9 serial, and log whether it worked.
@@ -132,8 +241,10 @@ drop_endpoint() {
 		done < "$O/connect.log"
 	fi
 	if [ -n "$E" ] && [[ $E =~ $NCM_RE ]]; then
-		out=$(timeout 20 "$A" disconnect "$E" 2>&1); rc=$?
-		out=${out//$'\r'/}; out=${out//$'\n'/ }
+		# in the foreground: a signal waits for it, so the disconnect is never cut off (R17 S80:
+		# hard bound, output in a file)
+		timeout -k "$KA" "$QT" "$A" disconnect "$E" > "$O/adb-disconnect.txt" 2>&1; rc=$?
+		slurp "$O/adb-disconnect.txt"; out=$SL
 		stamp "disconnect $E: rc=$rc ($out)"
 	else
 		stamp "disconnect: no NCM endpoint of this script to disconnect"
@@ -141,13 +252,15 @@ drop_endpoint() {
 }
 on_signal() { # $1 name, $2 exit status: stop the running command, disconnect only this
 	trap - INT TERM	# script's own endpoint, write the partial summary
-	if [ -n "$CHILD" ] && [ "$CONNECTING" = 1 ]; then
-		# (R14 S71) an in-flight `adb connect` (bounded: timeout -k 5 20) settles first, so the
-		# disconnect below cannot be overtaken by it
-		note "waiting for the in-flight adb connect to settle before disconnecting"
-		wait "$CHILD" 2>/dev/null
-	elif [ -n "$CHILD" ]; then
-		kill "$CHILD" 2>/dev/null	# the helper or a bounded call: stopped at once
+	if [ -n "$CHILD" ]; then
+		TREE=(); tree_of "$CHILD"	# (R17 S80) first: descendants that outlive their parent stay known
+		if [ "$CONNECTING" = 1 ]; then
+			# (R14 S71) an in-flight `adb connect` (timeout -k $KA $QT) settles first, so the
+			# disconnect below cannot be overtaken by it; (R17 S80) the wait is bounded too
+			note "waiting for the in-flight adb connect to settle before disconnecting"
+			settle $((QT + KA + 2)) || note "WARN the adb connect did not settle within $((QT + KA + 2))s; stopping it"
+		fi
+		stop_tree	# the helper or a bounded call, with its whole process tree: bounded
 	fi
 	drop_endpoint
 	reason="interrupted ($1)"
@@ -163,7 +276,7 @@ HW=$HELPER
 command -v cygpath >/dev/null 2>&1 && HW=$(cygpath -w "$HELPER")
 note "discovery: waiting up to ${WAIT}s for the trial's adb over NCM (romram-adb.ps1, no root)"
 # the helper bounds its own adb calls (-CallTimeoutSec); this bounds the helper as a whole
-bg timeout $((WAIT + 120)) "$PS" -NoProfile -ExecutionPolicy Bypass -File "$HW" -TimeoutSec "$WAIT" -CallTimeoutSec 30 > "$O/connect.log" 2>&1
+bg timeout -k "$KA" $((WAIT + SLACK)) "$PS" -NoProfile -ExecutionPolicy Bypass -File "$HW" -TimeoutSec "$WAIT" -CallTimeoutSec 30 > "$O/connect.log" 2>&1
 hrc=$?
 while IFS= read -r l || [ -n "$l" ]; do
 	l=${l%$'\r'}
@@ -176,17 +289,18 @@ if [ "$E" = "$USB49" ] || ! [[ $E =~ ^(\[fe80::1%[0-9]+\]|169\.254\.42\.1):5555$
 	E=; reason="refused: not the trial's NCM endpoint"; drop_endpoint; write_summary
 	exit 1
 fi
-a() { bg timeout 40 "$A" -s "$E" "$@"; }
-at() { bg timeout 40 "$A" -t "$TID" "$@"; }	# the transport that passed the identity check (S62)
+a() { bg timeout -k "$KA" "$CT" "$A" -s "$E" "$@"; }
+at() { bg timeout -k "$KA" "$CT" "$A" -t "$TID" "$@"; }	# the transport that passed the identity check (S62)
 quit() { reason="refused"; write_summary; drop_endpoint; exit "$1"; }
 # (R13 S62) the transport id adb gives this endpoint now (`adb devices -l`), or nothing
 tid_of() {
 	local l
 	TID=
+	bg timeout -k "$KA" "$QT" "$A" devices -l > "$O/adb-devices.txt" 2>/dev/null
 	while IFS= read -r l; do
 		l=${l%$'\r'}
 		{ [[ $l == "$E "* ]] || [[ $l == "$E"$'\t'* ]]; } && [[ $l =~ [[:space:]]transport_id:([0-9]+) ]] && TID=${BASH_REMATCH[1]}
-	done < <(timeout 20 "$A" devices -l 2>/dev/null)
+	done < "$O/adb-devices.txt"
 	[ -n "$TID" ]
 }
 
@@ -223,7 +337,7 @@ else
 	at root >> "$L" 2>&1
 	bg sleep 4
 	CONNECTING=1
-	bg timeout -k 5 20 "$A" connect "$E" >> "$L" 2>&1	# tracked like every other call (S61)
+	bg timeout -k "$KA" "$QT" "$A" connect "$E" >> "$L" 2>&1	# tracked like every other call (S61)
 	CONNECTING=0
 	bg sleep 2
 	tid_of || { note "refused: adb lists no transport id for $E after adb root"; quit 1; }
@@ -327,7 +441,8 @@ while :; do
 	else
 		bad=$((bad + 1))
 		stamp "cmd kmsg-$n rc=$krc cat_rc=$crc records=$nrec INVALID"
-		st=$(timeout 20 "$A" -s "$E" get-state 2>/dev/null); st=${st%$'\r'}
+		bg timeout -k "$KA" "$QT" "$A" -s "$E" get-state > "$O/adb-get-state.txt" 2>/dev/null
+		slurp "$O/adb-get-state.txt"; st=$SL
 		if [ "$st" != device ]; then reason="trial disconnected (get-state '${st:-none}')"; break; fi
 		line1 "$K"
 		if [[ $L1 == "@m1d model_ok="* ]] && ! hdr_ok "$K"; then

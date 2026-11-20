@@ -23,10 +23,60 @@ check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); ech
 
 # The fakes use bash builtins where they can: under Git Bash every process
 # start costs about 0.1 s.
+# (R17 S80) hang <what>: a stub that ignores TERM (and INT), with a child in its own process
+# group and, with $PHONE/escape, one more child in a process group of its own (set -m), both
+# ignoring TERM too; it sits for 60 s. With $PHONE/late it survives TERM by starting one more
+# such child outside its group at its first TERM. Every pid goes to $PHONE/stub.pids ("grp <pid>"
+# or "esc <pid>") before $PHONE/hung_<what> appears; the test kills what is left by these pids.
+cat > "$W/hang.sh" <<'EOF'
+late() {	# once: the guard is set before any process starts (a second TERM can run it meanwhile)
+	[ -n "${LATE:-}" ] && return
+	LATE=1
+	set -m; (trap '' TERM; exec sleep 60) & echo "esc $!" >> "$PHONE/stub.pids"; set +m
+}
+hang() {
+	trap '' TERM INT
+	[ -e "$PHONE/late" ] && trap late TERM
+	echo "grp $$" >> "$PHONE/stub.pids"
+	sleep 60 & echo "grp $!" >> "$PHONE/stub.pids"
+	if [ -e "$PHONE/escape" ]; then set -m; sleep 60 & echo "esc $!" >> "$PHONE/stub.pids"; set +m; fi
+	touch "$PHONE/hung_$1"
+	while :; do wait; [ $? -gt 128 ] || break; done	# a trapped TERM ends a wait early
+	exit 1
+}
+EOF
+# taskkill.exe stand-in: records the call and kills nothing. Every /PID must be the Windows pid
+# (/proc/<pid>/winpid) of a live Cygwin process below the collector (the parent of this stub's
+# timeout) or of a stub process (stub.pids: one whose parent already ended); anything else (a
+# Cygwin pid, an unmapped one, any call on Linux) is logged BAD.
+cat > "$W/taskkill" <<'EOF'
+#!/bin/bash
+pp() { local st; PP=; { read -r st < "/proc/$1/stat"; } 2>/dev/null || return 1; st=${st##*) }; st=${st#* }; PP=${st%% *}; }
+pp "$PPID"; col=$PP
+echo "taskkill $*" >> "$PHONE/taskkill.log"
+while [ $# -gt 0 ]; do
+	[ "$1" = /PID ] || { shift; continue; }
+	n=$2; shift 2; c=
+	for f in /proc/[0-9]*/winpid; do
+		w=; { read -r w < "$f"; } 2>/dev/null
+		[ "$w" = "$n" ] && { c=${f#/proc/}; c=${c%/winpid}; break; }
+	done
+	ok=; x=$c; k=0
+	[ -n "$c" ] && [ -e "$PHONE/stub.pids" ] && while read -r _ q; do [ "$q" = "$c" ] && ok=1; done < "$PHONE/stub.pids"
+	while [ -z "$ok" ] && [ -n "$x" ] && [ "$k" -lt 64 ] && pp "$x" && [ -n "$PP" ]; do
+		[ "$PP" = "$col" ] && { ok=1; break; }
+		x=$PP; k=$((k + 1))
+	done
+	if [ -n "$ok" ]; then echo "ok $n (pid $c)" >> "$PHONE/taskkill.log"; else echo "BAD $n" >> "$PHONE/taskkill.log"; fi
+done
+exit 0
+EOF
 cat > "$W/ps" <<'EOF'
 #!/bin/bash
+. "${0%/*}/hang.sh"
 echo "ps $*" >> "$PHONE/calls.log"
 [ -e "$PHONE/helper" ] && while IFS= read -r l; do echo "$l"; done < "$PHONE/helper"
+[ -e "$PHONE/helper_ignore" ] && hang helper	# (R17 S80) discovery hangs, ignoring TERM
 [ -e "$PHONE/helper_stall" ] && { touch "$PHONE/helper_stalled"; sleep 60; }	# discovery hangs
 rc=1; [ -e "$PHONE/helper_rc" ] && read -r rc < "$PHONE/helper_rc"
 exit "$rc"
@@ -37,10 +87,14 @@ EOF
 # / model_after (else the trial goes offline); empty (no records), gapstep,
 # drops (cache_dropped per dump), catrc, noend (samples cut off), noirq,
 # nostate (modem_state unreadable), irqstep (mcu_ipc interrupts per dump).
+# (R17 S80) hang_<what> (connect, disconnect, devices, getstate, ident, sample): that call
+# hangs once, ignoring TERM (hang.sh).
 cat > "$W/adb" <<'EOF'
 #!/bin/bash
+. "${0%/*}/hang.sh"
 P=$PHONE
 echo "$*" >> "$P/calls.log"
+hang1() { [ -e "$P/hang_$1" ] && { rm -f "$P/hang_$1"; hang "$1"; }; }
 tid=5; [ -e "$P/tid" ] && read -r tid < "$P/tid"
 ep='[fe80::1%12]:5555'; [ -e "$P/ep" ] && read -r ep < "$P/ep"	# the endpoint adb lists
 if [ "$1" = -s ]; then ser=$2; shift 2; else ser=; fi
@@ -54,17 +108,19 @@ if [ "$1" = -t ]; then	# adb -t <transport id>: the trial's current transport, o
 fi
 case "$1" in
 connect)
-	[ -e "$P/connect_slow" ] && { touch "$P/connect_started"; sleep 3; }
+	hang1 connect
+	[ -e "$P/connect_slow" ] && { touch "$P/connect_started"; sleep 6; }
 	echo "connect-done $2" >> "$P/calls.log"; echo "$1 $2"; exit 0 ;;
-disconnect) echo "$1 $2"; exit 0 ;;
+disconnect) hang1 disconnect; echo "$1 $2"; exit 0 ;;
 devices)
+	hang1 devices
 	echo "List of devices attached"
 	# other devices adb may list: the 4.9 phone's USB serial and an emulator (never to be used)
 	printf '%s device usb:1-1 product:crownltexx model:SM_N960F device:crownlte transport_id:1\n' PHONE_SERIAL
 	printf '%s device product:sdk model:sdk device:generic transport_id:2\n' emulator-5554
 	[ -e "$P/online" ] && [ ! -e "$P/no_tid" ] && printf '%s device product:crownlte model:SM_N960F device:crownlte transport_id:%s\n' "$ep" "$tid"
 	exit 0 ;;
-get-state) [ -e "$P/online" ] && { echo device; exit 0; }; echo offline; exit 1 ;;
+get-state) hang1 getstate; [ -e "$P/online" ] && { echo device; exit 0; }; echo offline; exit 1 ;;
 root)
 	[ -e "$P/root_works" ] && echo 0 > "$P/uid"
 	[ -e "$P/root_boot" ] && { read -r x < "$P/root_boot"; echo "$x" > "$P/boot"; }
@@ -72,6 +128,7 @@ root)
 	echo "restarting adbd as root"; exit 0 ;;
 shell)
 	[ -e "$P/online" ] || { echo "error: device offline" >&2; exit 1; }
+	case "$2" in *modem_state*) hang1 sample ;; *kmsg*) ;; *) hang1 ident ;; esac
 	read -r k < "$P/k" 2>/dev/null || k=0
 	echo "$((200 + 60 * (k + 1))).12 100.00" > "$P/uptime"
 	step=600; [ -e "$P/irqstep" ] && read -r step < "$P/irqstep"
@@ -132,7 +189,7 @@ shell)
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
 esac
 EOF
-chmod +x "$W/ps" "$W/adb"
+chmod +x "$W/ps" "$W/adb" "$W/taskkill"
 touch "$W/helper.ps1"
 : > "$W/times"
 
@@ -154,7 +211,7 @@ setup() {
 # duration goes to $W/times.
 go() {
 	local t0=$SECONDS
-	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
+	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 CROWNLTE_M1D_TASKKILL=$W/taskkill \
 	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=${TMAX:-60} CROWNLTE_M1D_SLEEPMAX=${TSLEEP:-0} CROWNLTE_M1D_SLEEPMIN=${TSLEEP:-0} \
 		timeout 120 bash "$S" "$@" > "$PHONE/out" 2>&1
 	echo $? > "$PHONE/rc"
@@ -323,7 +380,7 @@ go_sig() { # $1 signal, $2 file whose appearance is the moment, $3 grep pattern 
 	# --default-signal: SIGINT may arrive ignored (nohup, a background runner); a shell cannot
 	# trap a signal ignored at its start, so the script under test starts with it reset
 	env --default-signal=INT,TERM \
-	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 \
+	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 CROWNLTE_M1D_TASKKILL=$W/taskkill \
 	CROWNLTE_M1D_WAIT=5 CROWNLTE_M1D_MAXRUN=600 CROWNLTE_M1D_SLEEPMAX=60 CROWNLTE_M1D_SLEEPMIN=60 \
 		bash "$S" "$RUN" > "$PHONE/out" 2>&1 &
 	p=$!
@@ -346,6 +403,8 @@ for sig in TERM INT; do
 	check '[ "$(rc)" = $code ] && [ "$DUR" -lt 10 ]' "$sig while waiting: rc $(rc) after $DUR s (want $code, under 10 s)"
 	check 'summ "stop: interrupted ($sig)" && summ "valid dumps: 1"' "$sig: partial summary written"
 	check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && [ "$(grep -c "^disconnect " "$PHONE/calls.log")" = 1 ]' "$sig: only the own endpoint disconnected"
+	# (R17 S80) the running sleep ends on the TERM to its tree: nothing left for the KILL
+	check 'grep -q "stopped the running command: 1 processes in its tree, taskkill .*, 0 killed after the 5s grace" "$RUN/m1-adb/dumps.log"' "$sig: the sleep was not stopped by the TERM: $(grep "stopped the running" "$RUN/m1-adb/dumps.log")"
 done
 # (R14 S71) TERM while the post-root reconnect is in flight: it settles before the disconnect
 setup sig-connect; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works" "$PHONE/connect_slow"
@@ -358,6 +417,111 @@ go_sig TERM "$PHONE/helper_stalled" -
 check '[ "$(rc)" = 143 ] && [ "$DUR" -lt 10 ]' "TERM during discovery: rc $(rc) after $DUR s"
 check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && summ "stop: interrupted (TERM)"' "TERM during discovery: the endpoint the helper named is disconnected, summary written"
 check '[ "$(nread)" = 0 ]' "TERM during discovery: no read"
+
+# (R17 S80) hard bounds and the bounded process-tree cleanup. go_bg <bound s> [<signal> <file>
+# <pattern or ->]: runs the script in the background (TCALLT, TWAIT, TSLACK: the bounds it gets)
+# and kills it if it still runs <bound> s after its start (or after the signal): the case then
+# fails on its rc. BDUR = tenths of a second it ran (from the signal); LEFT = the stub processes
+# (stub.pids) still alive afterwards, as "grp:<pid>" / "esc:<pid>"; all of them are then killed
+# by their own pid.
+ds() { local t=${EPOCHREALTIME/[.,]/}; DS=$((10#$t / 100000)); }
+live() { local st; { read -r st < "/proc/$1/stat"; } 2>/dev/null || return 1; st=${st##*) }; [ "${st%% *}" != Z ]; }
+go_bg() {
+	local b=$1 p i t0 x pid
+	set -m
+	env --default-signal=INT,TERM \
+	ANDROID_SERIAL=PHONE_SERIAL CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/helper.ps1 CROWNLTE_M1D_TASKKILL=$W/taskkill \
+	CROWNLTE_M1D_WAIT=${TWAIT:-5} CROWNLTE_M1D_SLACK=${TSLACK:-120} ${TCALLT:+CROWNLTE_M1D_CALLT=$TCALLT} \
+	CROWNLTE_M1D_MAXRUN=600 CROWNLTE_M1D_SLEEPMAX=0 CROWNLTE_M1D_SLEEPMIN=0 \
+		bash "$S" "$RUN" > "$PHONE/out" 2>&1 &
+	p=$!
+	set +m
+	ds; t0=$DS
+	if [ $# -gt 1 ]; then
+		for i in $(seq 1 300); do
+			[ -e "$3" ] && { [ "$4" = - ] || grep -q "$4" "$3"; } && break
+			sleep 0.1
+		done
+		sleep 0.5
+		ds; t0=$DS
+		kill -"$2" "$p"
+	fi
+	while kill -0 "$p" 2>/dev/null; do
+		ds; [ $((DS - t0)) -ge $((b * 10)) ] && break
+		sleep 0.2
+	done
+	ds; BDUR=$((DS - t0))
+	if kill -0 "$p" 2>/dev/null; then
+		kill -KILL "$p"; wait "$p" 2>/dev/null; echo "still running at the ${b}s bound" > "$PHONE/rc"
+	else
+		wait "$p"; echo $? > "$PHONE/rc"
+	fi
+	for i in 1 2 3 4 5 6; do	# a killed process may take a moment to vanish
+		LEFT=
+		[ -e "$PHONE/stub.pids" ] && while read -r x pid; do live "$pid" && LEFT+=" $x:$pid"; done < "$PHONE/stub.pids"
+		[ -z "$LEFT" ] && break
+		sleep 0.2
+	done
+	[ -e "$PHONE/stub.pids" ] && while read -r x pid; do live "$pid" && kill -KILL "$pid" 2>/dev/null; done < "$PHONE/stub.pids"
+	echo "$T $((BDUR / 10))" >> "$W/times"
+}
+grpleft() { [[ $LEFT == *grp:* ]]; }	# a stub process of the hung call's own process group
+nstubs() { [ -e "$PHONE/stub.pids" ] && grep -c . "$PHONE/stub.pids" || echo 0; }
+# discovery: a helper that ignores TERM, bound 2 s (wait 2, no slack): KILL 5 s later, then refused
+setup hard-helper; touch "$PHONE/helper_ignore"
+TWAIT=2 TSLACK=0 go_bg 25
+check '[ "$(rc)" = 1 ] && [ "$BDUR" -le 200 ]' "TERM-ignoring helper, 2 s bound: collector ended after $BDUR ds, rc $(rc) (want 1 within 2+5 s, at most 20 s)"
+check '[ "$(nstubs)" = 2 ] && ! grpleft' "TERM-ignoring helper: still alive after the bound:$LEFT"
+check 'grep -q "refused: no trial adb over NCM (helper rc=137" "$PHONE/out" && grep -qF -- "disconnect $EP" "$PHONE/calls.log"' "TERM-ignoring helper: not refused with rc 137 / endpoint not disconnected"
+# an adb shell (sample, over -s) that ignores TERM, bound 4 s: KILL 5 s later, the run goes on
+setup hard-sample; touch "$PHONE/hang_sample"; echo 1 > "$PHONE/dumps_left"
+TCALLT=4 go_bg 50
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 1 ] && [ "$(nstubs)" = 2 ] && ! grpleft' "TERM-ignoring adb shell: rc $(rc), $(nk) dumps, left:$LEFT"
+check 'grep -q "cmd sample-01 rc=137 usable=0" "$RUN/m1-adb/dumps.log" && [ "$BDUR" -le 400 ]' "TERM-ignoring adb shell: sample not KILLed at 4+5 s (took $BDUR ds)"
+# the identity command (over -t) ignores TERM: KILL, refused
+setup hard-ident; touch "$PHONE/hang_ident"
+TCALLT=4 go_bg 40
+check '[ "$(rc)" = 1 ] && grep -q "refused: no identity line" "$PHONE/out" && [ "$(nstubs)" = 2 ] && ! grpleft && [ "$BDUR" -le 300 ]' "TERM-ignoring identity call: rc $(rc) after $BDUR ds, left:$LEFT"
+# adb devices and then adb disconnect ignore TERM, each with a child outside its process group
+# that keeps the output open: both are KILLed and the collector does not wait for that child
+setup hard-devices; touch "$PHONE/hang_devices" "$PHONE/hang_disconnect" "$PHONE/escape"
+TCALLT=4 go_bg 55
+check '[ "$(rc)" = 1 ] && grep -q "refused: adb lists no transport id" "$PHONE/out" && [ "$(nread)" = 0 ]' "TERM-ignoring adb devices: rc $(rc), not refused"
+check '[ "$(nstubs)" = 6 ] && ! grpleft && [ "$BDUR" -le 450 ]' "TERM-ignoring devices/disconnect: collector took $BDUR ds, left:$LEFT"
+check 'grep -qF "disconnect $EP: rc=137" "$RUN/m1-adb/dumps.log"' "TERM-ignoring disconnect: rc 137 not logged"
+# adb get-state ignores TERM: KILLed, read as no state: the trial counts as disconnected
+setup hard-getstate; touch "$PHONE/empty" "$PHONE/hang_getstate" "$PHONE/escape"; echo 99 > "$PHONE/dumps_left"
+TCALLT=4 go_bg 50
+check '[ "$(rc)" = 2 ] && summ "stop: trial disconnected (get-state '"'none'"')" && [ "$(nstubs)" = 3 ] && ! grpleft && [ "$BDUR" -le 400 ]' "TERM-ignoring get-state: rc $(rc) after $BDUR ds, left:$LEFT"
+# the post-root adb connect ignores TERM: KILLed, the run goes on
+setup hard-connect; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works" "$PHONE/hang_connect"; echo 1 > "$PHONE/dumps_left"
+TCALLT=4 go_bg 50
+check '[ "$(rc)" = 0 ] && [ "$(nk)" = 1 ] && [ "$(nstubs)" = 2 ] && ! grpleft && [ "$BDUR" -le 400 ]' "TERM-ignoring adb connect: rc $(rc) after $BDUR ds, left:$LEFT"
+# TERM to the collector while a TERM-ignoring helper / adb shell runs, each with a child in its
+# process group and one outside it: the collector ends within 10 s and the whole tree is gone
+setup sig-hard-helper; touch "$PHONE/helper_ignore" "$PHONE/escape"
+go_bg 25 TERM "$PHONE/hung_helper" -
+check '[ "$(rc)" = 143 ] && [ "$BDUR" -lt 150 ]' "TERM during a TERM-ignoring helper: rc $(rc) after $BDUR ds (want 143, under 15 s)"
+check '[ "$(nstubs)" = 3 ] && [ -z "$LEFT" ]' "TERM during a TERM-ignoring helper: process tree left:$LEFT"
+check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && summ "stop: interrupted (TERM)" && grep -q "stopped the running command: [4-9] processes in its tree" "$RUN/m1-adb/dumps.log"' "TERM during a TERM-ignoring helper: no disconnect / summary / tree line"
+# (and the adb shell starts a child outside its process group on each TERM: it joins the tree)
+setup sig-hard-sample; touch "$PHONE/hang_sample" "$PHONE/escape" "$PHONE/late"; echo 99 > "$PHONE/dumps_left"
+go_bg 25 TERM "$PHONE/hung_sample" -
+check '[ "$(rc)" = 143 ] && [ "$BDUR" -lt 150 ] && [ "$(nstubs)" = 4 ] && [ -z "$LEFT" ]' "TERM during a TERM-ignoring adb shell: rc $(rc) after $BDUR ds, $(nstubs) stub processes, tree left:$LEFT"
+check 'grep -qF -- "disconnect $EP" "$PHONE/calls.log" && summ "stop: interrupted (TERM)"' "TERM during a TERM-ignoring adb shell: no disconnect / summary"
+# TERM while the post-root connect hangs, ignoring TERM: the settle wait is bounded, the connect
+# is KILLed by its own bound, the child that left its process group is stopped by the tree cleanup
+setup sig-hard-connect; echo 2000 > "$PHONE/uid"; touch "$PHONE/root_works" "$PHONE/hang_connect" "$PHONE/escape"
+TCALLT=4 go_bg 40 TERM "$PHONE/hung_connect" -
+check '[ "$(rc)" = 143 ] && grep -q "waiting for the in-flight adb connect to settle" "$PHONE/out" && [ "$BDUR" -lt 300 ]' "TERM during a hung connect: rc $(rc) after $BDUR ds"
+check '[ "$(nstubs)" = 3 ] && [ -z "$LEFT" ] && grep -qF -- "disconnect $EP" "$PHONE/calls.log"' "TERM during a hung connect: tree left:$LEFT, or no disconnect"
+# taskkill: only Windows pids of the collector's own tree (Git Bash); never on Linux
+check '! grep -qs BAD "$W"/*/taskkill.log' "taskkill got a pid that is not a Windows pid of the collector's tree: $(grep -hs BAD "$W"/*/taskkill.log | head -3 | tr "\n" " ")"
+if [ -e "/proc/$$/winpid" ]; then
+	check 'grep -qs "^ok " "$W/sig-hard-helper/taskkill.log" && grep -qs "^taskkill .*/T /F$" "$W/sig-hard-helper/taskkill.log"' "Git Bash: no taskkill /T /F on the helper's tree"
+else
+	check '! ls "$W"/*/taskkill.log > /dev/null 2>&1' "Linux: taskkill called"
+fi
 
 setup noirq; touch "$PHONE/noirq"
 go "$RUN"
@@ -398,7 +562,7 @@ go
 check '[ "$(rc)" = 1 ]' "no argument refused"
 
 setup nohelper
-ANDROID_SERIAL= CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/missing.ps1 bash "$S" "$RUN" > "$PHONE/out" 2>&1
+ANDROID_SERIAL= CROWNLTE_M1D_ADB=$W/adb CROWNLTE_M1D_PS=$W/ps CROWNLTE_M1D_HELPER=$W/missing.ps1 CROWNLTE_M1D_TASKKILL=$W/taskkill bash "$S" "$RUN" > "$PHONE/out" 2>&1
 echo $? > "$PHONE/rc"
 check '[ "$(rc)" = 1 ] && grep -q "NCM helper .* missing" "$PHONE/out"' "missing helper refused"
 
