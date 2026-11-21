@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (round 17, 17b) against a
+# Host test of run-trial.sh, restore-after-hang.sh, rt-journal.sh and rt-op.sh (round 17, 17b, 18) against a
 # mocked phone. The fake adb keeps the phone's state in files and runs the REAL rt-op.sh for every
 # journal subcommand (state, dispatch, abandon, confirm, init) and every launch (exec: detached,
 # its own process group, optionally late or twice), with the phone's paths mapped to those files.
@@ -14,9 +14,14 @@
 # read that lies, signals after the reboot request (once, twice); (rehearsal A2) a newer op that
 # meets a lock held briefly by an older one, the device rehearsal's own reproduction (phone/a2.sh),
 # a worker refused while the lock stays held (the PC reacts at once); (R17b d) a power cut that
-# loses or damages journal lines: never a false "nothing open, RECOVERY normal". (Sol R11c) A
+# loses or damages journal lines: never a false "nothing open, RECOVERY normal". (R18, Sol R12d)
+# The phone's lock is a kernel lock (flock on fd 9; Git Bash has no flock: a perl stand-in that
+# calls the same flock(2)); refused workers go to the phone's diagnostics log; S81-S91. (Sol R11c) A
 # reboot command that queued the reboot and then failed or was killed (e); a capture whose native
-# Windows child outlives it, or a Windows process query that fails (f).
+# Windows child outlives it (f). (R18, Sol R12-P) The capture runs under the job launcher (a fake
+# powershell models capture-launcher.ps1: its self-reported Windows pid, its stop file, its job that
+# kills every child once the launcher is gone, and its failure modes); the PC-side owner lock;
+# the final verdict as the last line; S101-S109.
 # usage: run-trial-test.sh <dir with the scripts> <empty workdir>
 # Prints "run-trial-test: PASS <n> checks".
 set -u
@@ -36,44 +41,58 @@ endstubs() { local f p; for f in "$W"/*/capture.pid "$W"/*/capchild.pid; do [ -e
 trap endstubs EXIT
 # RT_STOP_AT_FAIL=1 (the mutation runner): stop at the first failing check
 check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); echo "FAIL [$T] $2"; [ -n "${RT_STOP_AT_FAIL:-}" ] && exit 1; fi; return 0; }
-WINPIDS=0; [ -r /proc/$$/winpid ] && WINPIDS=1
 
 # identity cygpath (the fakes turn \ into /)
 printf '#!/bin/bash\n[ "$1" = -w ] || [ "$1" = -u ] && shift\necho "$1"\n' > "$W/cygpath"
-# fake capture: -File <script> -Seconds <n> -Out <file>; behaviour from $PHONE/cap_mode
+# (R18) the fake powershell: the capture LAUNCHER (capture-launcher.ps1: -File <launcher> -Script
+# <capture> -Seconds <n> -Out <file> -PidFile <file> -StopFile <file>) and the capture it runs in
+# its own process. Its job object is modelled: every process the capture starts is recorded in the
+# job file, and a reaper kills them all once the launcher has ended, however it ended. The fake
+# Windows pid of the launcher is 7<pid> ($WINPROC/7<pid> maps it back for the fake taskkill).
+# Launcher modes ($PHONE/launch_mode): ok | nojob (exit 97, nothing started) | jobfail (it reports
+# "<pid> -": no job) | nopid (no pid file, no job) | ignorestop (its stop file is ignored).
+# Capture modes ($PHONE/cap_mode), as before.
 cat > "$W/ps" <<'EOF'
 #!/bin/bash
 P=$PHONE
-f=; secs=; out=
-while [ $# -gt 0 ]; do case "$1" in -File) f=$2; shift ;; -Seconds) secs=$2; shift ;; -Out) out=${2//\\//}; shift ;; esac; shift; done
-echo "capture file=$f seconds=$secs out=$out" >> "$P/calls.log"
-echo "capture sha=$(sha256sum < "$f" | cut -c1-64)" >> "$P/calls.log"
+f=; scr=; secs=; out=; pidf=; stopf=
+while [ $# -gt 0 ]; do case "$1" in -File) f=$2; shift ;; -Script) scr=$2; shift ;; -Seconds) secs=$2; shift ;; -Out) out=${2//\\//}; shift ;; -PidFile) pidf=$2; shift ;; -StopFile) stopf=$2; shift ;; esac; shift; done
+echo "launcher file=$f sha=$(sha256sum < "$f" | cut -c1-64)" >> "$P/calls.log"
 echo $$ > "$P/capture.pid"
-winpid() { [ -e "$P/nowinpid" ] || { mkdir -p "$WINPROC/$1"; echo "7$1" > "$WINPROC/$1/winpid"; }; }
-winpid $$
-# the mock Windows process table: "<windows pid> <parent windows pid> <creation ticks> <real pid>"
-echo "7$$ 1 $(date +%s%N) $$" >> "$P/winprocs"
-# a native (non-MSYS) Windows child: detached, so neither /proc's parent links nor a TERM to the
-# capture's own tree reach it; only the Windows process table knows it
-native() { local c; c=$(bash -c 'sleep "$0" > /dev/null 2>&1 < /dev/null & echo $!' "$1"); echo "$c" > "$P/nativechild.pid"; echo "7$c 7$$ $(date +%s%N) $c" >> "$P/winprocs"; }
+lmode=ok; [ -e "$P/launch_mode" ] && read -r lmode < "$P/launch_mode"
+[ "$lmode" = nojob ] && { echo "capture-launcher: job object setup failed (mock): nothing started"; exit 97; }
+echo "capture file=$scr seconds=$secs out=$out" >> "$P/calls.log"
+echo "capture sha=$(sha256sum < "$scr" | cut -c1-64)" >> "$P/calls.log"
+J=$P/job.$$; : > "$J"
+echo "$$" > "$WINPROC/7$$"
+if [ "$lmode" != jobfail ] && [ "$lmode" != nopid ]; then
+	( trap '' TERM HUP INT; while kill -0 $$ 2>/dev/null; do sleep 0.2; done
+	  while read -r c; do kill -KILL "$c" 2>/dev/null; done < "$J"; echo "job-closed $$" >> "$P/events" ) > /dev/null 2>&1 < /dev/null &
+fi
+case $lmode in nopid) ;; jobfail) echo "7$$ -" > "$pidf" ;; *) echo "7$$ job" > "$pidf" ;; esac
+[ "$lmode" != ignorestop ] && ( while kill -0 $$ 2>/dev/null; do [ -e "$stopf" ] && { echo "stopfile $$" >> "$P/events"; kill -KILL $$; exit 0; }; sleep 0.2; done ) > /dev/null 2>&1 < /dev/null &
+echo "capture-launcher: pid 7$$ in a kill-on-close job; running $scr"
+# ---- the capture script, in the launcher's process: its children are in the job ----
+injob() { echo "$1" >> "$J"; }
+zz() { sleep "$1" & injob $!; wait $!; }
+native() { local c; c=$(bash -c 'sleep "$0" > /dev/null 2>&1 < /dev/null & echo $!' "$1"); echo "$c" > "$P/nativechild.pid"; injob "$c"; }
 mode=ok; [ -e "$P/cap_mode" ] && read -r mode < "$P/cap_mode"
 cs=3; [ -e "$P/cap_secs" ] && read -r cs < "$P/cap_secs"
 [ "$mode" = fail ] && { echo "port: failed"; exit 1; }
 echo "READY sent at 0.5s"
 case $mode in	# captures that never end on their own
-hangwrite) sleep 600; exit 0 ;;
-hangtree) sleep 600 & echo $! > "$P/capchild.pid"; winpid $!; wait; exit 0 ;;
-hangtreeign) bash -c "trap '' TERM; while :; do sleep 1; done" & echo $! > "$P/capchild.pid"; winpid $!; wait; exit 0 ;;
+hangwrite) zz 600; exit 0 ;;
+hangtree) sleep 600 & echo $! > "$P/capchild.pid"; injob $!; wait; exit 0 ;;
+hangtreeign) bash -c "trap '' TERM; while :; do sleep 1; done" & echo $! > "$P/capchild.pid"; injob $!; wait; exit 0 ;;
 hangclose)
 	echo "PROBE + ROMRAM-START sent at 1.0s"
 	printf '%s\n' '14,2025,36023837,-;crownlte-diag: ROMRAM container outer_pid=142 started at 33834 ms' >> "$out"
-	echo "done bytes=120 probeSent=True"; sleep 600; exit 0 ;;
-ignoreterm) trap '' TERM; while :; do sleep 1; done ;;
-hangnative) native 600; sleep 600; exit 0 ;;
+	echo "done bytes=120 probeSent=True"; zz 600; exit 0 ;;
+hangnative) native 600; zz 600; exit 0 ;;
 esac
 case $mode in nativechild) native 40; mode=ok ;; nativeends) native 1; mode=ok ;; esac
 [ "$mode" != probefalse ] && echo "PROBE + ROMRAM-START sent at 1.0s"
-sleep "$cs"
+zz "$cs"
 rec='14,2025,36023837,-;crownlte-diag: ROMRAM container outer_pid=142 started at 33834 ms; SIGKILL at 575 s; restart at 600 s'
 case $mode in
 ok) printf '%s\n' "$rec" >> "$out"; echo "done bytes=120 probeSent=True" ;;
@@ -86,29 +105,38 @@ failafter) printf '%s\n' "$rec" >> "$out"; echo "done bytes=120 probeSent=True";
 esac
 exit 0
 EOF
-# the mock Windows process query (RUN_TRIAL_WINPS): "<pid> <parent pid> <ticks>" of every live
-# process of the mock table; winps_fail: the query fails
-cat > "$W/winps" <<'EOF'
-#!/bin/bash
-[ -e "$PHONE/winps_fail" ] && exit 1
-[ -e "$PHONE/winprocs" ] || exit 0
-while read -r w pp t r; do kill -0 "$r" 2>/dev/null && echo "$w $pp $t"; done < "$PHONE/winprocs"
-exit 0
-EOF
-chmod +x "$W/winps"
 # the phone's tools for the mapped rt-op.sh (fbin) and a toolbin with only what it needs (no reboot)
-mkdir -p "$W/fbin/nosync" "$W/fbin/nogrep" "$W/toolbin"
-for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head; do ln -s "$(command -v $t)" "$W/toolbin/$t"; done
+mkdir -p "$W/fbin/nosync" "$W/fbin/nogrep" "$W/fbin/notail" "$W/toolbin"
+for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head tr od cmp wc; do ln -s "$(command -v $t)" "$W/toolbin/$t"; done
+# (R18) flock: the host's (util-linux) or, on Git Bash, a stand-in calling flock(2) on the fd
+if command -v flock > /dev/null; then ln -s "$(command -v flock)" "$W/toolbin/flock"
+else cat > "$W/fbin/flock" <<'EOF'
+#!/usr/bin/perl
+# test stand-in for toybox "flock [-sxun] fd": flock(2) on the inherited fd
+use strict; use Fcntl qw(:flock);
+my ($mode, $nb) = (LOCK_EX, 0); my $fd;
+for (@ARGV) { if (/^-([sxun]+)$/) { for my $c (split //, $1) { $mode = LOCK_SH if $c eq 's'; $mode = LOCK_EX if $c eq 'x'; $mode = LOCK_UN if $c eq 'u'; $nb = 1 if $c eq 'n'; } } elsif (/^\d+$/) { $fd = $_; } else { exit 2; } }
+defined $fd or exit 2;
+my $fh;
+open($fh, ">>&=", $fd) or do { print STDERR "flock: bad fd\n"; exit 1; };
+flock($fh, $mode | ($nb ? LOCK_NB : 0)) or exit 1;
+exit 0;
+EOF
+fi
+FLOCK=$(command -v flock || echo "$W/fbin/flock")
 cat > "$W/fbin/sha256sum" <<'EOF'
 #!/bin/bash
 for f; do [ -f "$f" ] || { echo "sha256sum: $f: No such file" >&2; exit 1; }; read -r h < "$f"
 	# R17b: the device-side read of RECOVERY lies (always the normal image)
 	[ -e "$PHONE/opsha_lie" ] && [[ $f == */RECOVERY ]] && h=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
-	# R17b: every device-side read of RECOVERY happens under a lock
-	# (the lock of the current boot, held by a live process; builtins only: rt-op.sh's PATH is short)
+	# R18: ... only once a flash is journaled done (its own read-back was honest)
+	[ -e "$PHONE/opsha_lie_after_done" ] && [[ $f == */RECOVERY ]] && grep -q " done flash " "$PHONE/journal" && h=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
+	# R17b, R18: every device-side read of RECOVERY happens under the lock: a lock taken on a new
+	# open of the lock file must fail (another description holds it)
 	if [[ $f == */RECOVERY ]]; then
-		read -r cb < "$PHONE/boot"; t=; [ -L "$PHONE/rt-lk.$cb" ] && t=$(readlink "$PHONE/rt-lk.$cb")
-		{ [ -n "$t" ] && kill -0 "${t%%:*}" 2>/dev/null; } || echo "unlocked-recovery-read" >> "$PHONE/events"
+		if ( flock -x -n 8 ) 8>>"$PHONE/rt-lock" 2>/dev/null; then echo "unlocked-recovery-read" >> "$PHONE/events"; fi
+		# R18 S88: a read-back of RECOVERY that fails
+		[ -e "$PHONE/opsha_fail" ] && [ -e "$PHONE/dd_flash_started" ] && { rm -f "$PHONE/opsha_fail"; exit 1; }
 	fi
 	echo "$h  $f"
 	# S79: the staged image replaced right after the worker hashed an image
@@ -116,6 +144,7 @@ for f; do [ -f "$f" ] || { echo "sha256sum: $f: No such file" >&2; exit 1; }; re
 	# S75: RECOVERY corrupted right after the worker read it back
 	[ -e "$PHONE/corrupt_after_readback" ] && [[ $f == */RECOVERY ]] && [ "$h" != 8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e ] && { echo baadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaadbaad > "$f"; rm -f "$PHONE/corrupt_after_readback"; }
 done
+exit 0	# (R18 S88) its status is checked now: a hash that was printed is a success
 EOF
 cat > "$W/fbin/dd" <<'EOF'
 #!/bin/bash
@@ -127,13 +156,26 @@ echo "dd-$k-start" >> "$PHONE/events"; touch "$PHONE/dd_${k}_started"
 s=0; [ -e "$PHONE/dd_slow" ] && read -r s < "$PHONE/dd_slow"
 [ -e "$PHONE/dd_hang" ] && s=30
 sleep "$s"
+# R18 S82: part of the image written, then an error
+[ -e "$PHONE/dd_partial" ] && { echo 9999999999999999999999999999999999999999999999999999999999999999 > "$o"; echo "dd-$k-partial" >> "$PHONE/events"; exit 1; }
 cp "$i" "$o" || exit 1
 echo "dd-$k-wrote $(head -c 64 "$o")" >> "$PHONE/events"
 echo "dd-$k-end" >> "$PHONE/events"
 EOF
-printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
+cat > "$W/fbin/sync" <<'EOF'
+#!/bin/bash
+# R18 S88: the sync after a write fails (once the flash dd has ended)
+if [ -e "$PHONE/sync_fail_after_start" ] && grep -q "^dd-flash-end" "$PHONE/events" 2>/dev/null; then rm -f "$PHONE/sync_fail_after_start"; exit 1; fi
+# R18 S83: a sync that outlives the call that started it (its caller is killed meanwhile)
+if [ -e "$PHONE/sync_slow" ]; then rm -f "$PHONE/sync_slow"; echo "sync-slow-start" >> "$PHONE/events"; sleep 5; echo "sync-slow-end" >> "$PHONE/events"; fi
+exit 0
+EOF
 printf '#!/bin/bash\nexit 1\n' > "$W/fbin/nosync/sync"
 printf '#!/bin/bash\nexit 2\n' > "$W/fbin/nogrep/grep"
+printf '#!/bin/bash
+case " $* " in *" -n 1 "*) exit 2 ;; esac
+exec %s "$@"
+' "$(command -v tail)" > "$W/fbin/notail/tail"	# (R18) only the read-back of the last line fails
 # the phone's reboot command (rt-op.sh's op): $1 recovery or nothing (the system)
 cat > "$W/fbin/reboot" <<'EOF'
 #!/bin/bash
@@ -160,7 +202,7 @@ bash -c 'set -m; (
 	emptyboot) touch "$P/bootid_unreadable"; echo 1111aaaa-2222-3333-4444-$(printf "%012d" $RANDOM) > "$P/boot" ;;
 	*) echo 1111aaaa-2222-3333-4444-$(printf "%012d" $RANDOM) > "$P/boot" ;;
 	esac
-	touch "$P/online" ) > /dev/null 2>&1 < /dev/null &'
+	touch "$P/online" ) > /dev/null 2>&1 < /dev/null 9>&- &'	# the kernel's reboot: not a holder of rt-op.sh's lock
 # (Sol R11c e) the reboot is queued, and then the command fails or is killed
 case $mode in queuefail) exit 1 ;; queuekill) kill -KILL $$ ;; esac
 exit 0
@@ -172,12 +214,17 @@ cat > "$W/launch" <<'EOF'
 d=$1; shift
 path=$W_FBIN:$W_TOOLBIN; [ -e "$PHONE/journal_nosync" ] && path=$W_FBIN/nosync:$path
 [ -e "$PHONE/op_nogrep" ] && path=$W_FBIN/nogrep:$path
+[ -e "$PHONE/op_notail" ] && path=$W_FBIN/notail:$path
 bash -c 'set -m; d=$0; p=$1; shift; ( sleep "$d"; echo $BASHPID >> "$PHONE/pgids"; echo "launch $1 $2" >> "$PHONE/events"; PATH=$p exec "$BASH_BIN" "$PHONE/rt-op.sh" exec "$@" ) > /dev/null 2>&1 < /dev/null &' "$d" "$path" "$@"
 EOF
 # fake adb. State files: online, tseq, kernel, RECOVERY, bright, staged, boot, journal,
 # journal.init, reboot_mode, sys_reboot_mode, return_delay, late_delay, dispatch_rc, nolaunch,
 # dup_launch, launch_delay_<op>, slow_launch, bootid_unreadable, journal_nosync, op_nogrep,
-# sha_lie, state_fail, push_swap, race_read, race_launch_delay, racesrc, hold_lock, hold_secs.
+# sha_lie, state_fail, push_swap, race_read, race_launch_delay, racesrc, hold_lock, hold_secs;
+# (R18) nolaunch_<op> (the launch is held back: held_launch), start_before_withdraw (a held launch
+# runs and starts before the withdrawal), race_on_cleanup (a competing flash at the staged-image
+# cleanup), slow_dispatch (2 s, marker "dispatching"), state_slow (every state call takes 20 s),
+# abandon_noop (abandon answers ok and changes nothing).
 cat > "$W/adb" <<'EOF'
 #!/bin/bash
 P=$PHONE
@@ -190,6 +237,7 @@ state() {
 }
 case "$1" in
 get-state)
+	[ -e "$P/getstate_slow" ] && sleep 20	# (R18 S104) a hanging transport query
 	case $(state) in
 	device) echo device ;;
 	offline) echo "error: device offline" >&2; exit 1 ;;
@@ -224,10 +272,10 @@ shell)
 		# (R17b, A2) hold_lock <op>: at this launch a live process holds the lock for hold_secs
 		if [ -e "$P/hold_lock" ] && [ "$(rd hold_lock "")" = "$op" ]; then
 			rm -f "$P/hold_lock"
-			hp=$(bash -c 'sleep "$0" > /dev/null 2>&1 < /dev/null & echo $!' "$(rd hold_secs 16)")
-			ln -s "$hp:hold" "$P/rt-lk.$b"
+			PATH=$W_FBIN:$W_TOOLBIN:$PATH bash -c '{ flock -x 9 && exec sleep "$0"; } 9>>"$1" > /dev/null 2>&1 < /dev/null &' "$(rd hold_secs 16)" "$P/rt-lock"
 		fi
-		if [ ! -e "$P/nolaunch" ]; then
+		if [ -e "$P/nolaunch_$op" ]; then echo "$op $id $b $src $sha" > "$P/held_launch"
+		elif [ ! -e "$P/nolaunch" ]; then
 			"$W_FBIN/../launch" "$(rd launch_delay_$op 0)" $op $id $b $src $sha
 			[ -e "$P/dup_launch" ] && "$W_FBIN/../launch" 1 $op $id $b $src $sha
 		fi
@@ -235,6 +283,17 @@ shell)
 	*"sh /data/local/tmp/rt-op.sh "*)
 		[ -e "$P/state_fail" ] && exit 1
 		a=${inner#sh /data/local/tmp/rt-op.sh }
+		case "$a" in
+		"state "*) [ -e "$P/state_slow" ] && sleep 20 ;;
+		"dispatch "*) [ -e "$P/slow_dispatch" ] && { rm -f "$P/slow_dispatch"; touch "$P/dispatching"; sleep 2; } ;;
+		"abandon "*) [ -e "$P/abandon_noop" ] && { printf 'ok\n@rtj-end\n'; exit 0; } ;;
+		"withdraw "*)	# (S102) the held launch runs first and starts before the withdrawal
+			if [ -e "$P/start_before_withdraw" ] && [ -s "$P/held_launch" ]; then
+				read -r hop hid hb hsrc hsha < "$P/held_launch"; rm -f "$P/held_launch" "$P/start_before_withdraw"
+				"$W_FBIN/../launch" 0 $hop $hid $hb $hsrc $hsha
+				for i in $(seq 1 150); do grep -q "^$hid start " "$P/journal" && break; sleep 0.1; done
+			fi ;;
+		esac
 		PATH=$path "$BASH_BIN" "$P/rt-op.sh" $a ;;
 	*"sha256sum /dev/block/by-name/RECOVERY"*)
 		[ -e "$P/sha_lie" ] && { echo "8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e  /dev/block/by-name/RECOVERY"; exit 124; }
@@ -256,7 +315,14 @@ shell)
 	*"sha256sum /dev/block/by-name/BOOT"*) echo "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  /dev/block/by-name/BOOT" ;;
 	*"cat /data/local/tmp/rt-journal2"*) cat "$P/journal" ;;
 	*"grep ^boot="*) echo "boot=booted" ;;
-	*"rm -f /data/local/tmp/trial-recovery.img"*) touch "$P/trial_removed" ;;
+	*"rm -f /data/local/tmp/trial-recovery.img"*) touch "$P/trial_removed"
+		# (S101) a competing flash dispatched and run during the staged-image cleanup
+		if [ -e "$P/race_on_cleanup" ]; then
+			rm -f "$P/race_on_cleanup"; b=$(rd boot "")
+			PATH=$path "$BASH_BIN" "$P/rt-op.sh" dispatch cf flash $b > "$P/race.out" 2>&1
+			"$W_FBIN/../launch" 0 flash cf $b "$P/racesrc" "$(rd racesrc "")"
+			for i in $(seq 1 150); do grep -q "^cf done " "$P/journal" && break; sleep 0.1; done
+		fi ;;
 	*pmsg-ramoops*) echo "[  602.284874] reboot: Restarting system" ;;
 	*reset_reason*) echo "reason" ;;
 	*) echo "UNEXPECTED shell $c" >> "$P/calls.log"; exit 1 ;;
@@ -264,9 +330,16 @@ shell)
 *) echo "UNEXPECTED $*" >> "$P/calls.log"; exit 1 ;;
 esac
 EOF
-# fake taskkill: records the call only (a stub that ignores TERM models TerminateProcess delayed
-# by pending serial I/O)
-printf '#!/bin/bash\necho "taskkill $*" >> "$PHONE/calls.log"\n' > "$W/taskkill"
+# fake taskkill /PID <windows pid> /F: kills the process the fake Windows pid maps to (taskkill_noop:
+# it does nothing, as a TerminateProcess held up by pending serial I/O)
+cat > "$W/taskkill" <<'EOF'
+#!/bin/bash
+echo "taskkill $*" >> "$PHONE/calls.log"
+[ -e "$PHONE/taskkill_noop" ] && exit 0
+[ $# = 3 ] && [ "$1" = /PID ] && [ "$3" = /F ] || exit 1
+r=$(cat "$WINPROC/$2" 2>/dev/null) && kill -KILL "$r" 2>/dev/null
+exit 0
+EOF
 chmod +x "$W/cygpath" "$W/ps" "$W/adb" "$W/launch" "$W/taskkill" "$W/fbin/"* "$W/fbin/"*/* 2>/dev/null
 printf 'capture script\n' > "$W/cap.ps1"
 mkdir -p "$W/tmp" "$W/winproc"
@@ -290,14 +363,15 @@ setup() {
 	sed -e "s#^D=/data/local/tmp\$#D=$PHONE#" -e "s#^J=/data/local/tmp/rt-journal2\$#J=$PHONE/journal#" \
 	    -e "s#^M=/data/local/tmp/rt-journal2.init\$#M=$PHONE/journal.init#" -e "s#^T=/dev/block/by-name/RECOVERY\$#T=$PHONE/RECOVERY#" \
 	    -e "s#^BF=/proc/sys/kernel/random/boot_id\$#BF=$PHONE/boot#" -e "s#^PRIV=/data/local/tmp/rt-priv\$#PRIV=$PHONE/rt-priv#" \
-	    -e "s#^HOLD=120\$#HOLD=4#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
+	    -e "s#^LF=/data/local/tmp/rt-lock\$#LF=$PHONE/rt-lock#" -e "s#^DIAG=/data/local/tmp/rt-diag.log\$#DIAG=$PHONE/rt-diag.log#" \
+	    -e "s#^HOLD=120\$#HOLD=${SETUP_HOLD:-4}#" -e "s#^TAKEWAIT=10\$#TAKEWAIT=${SETUP_TAKEWAIT:-10}#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
 	# never the host's own reboot (the build host runs this as root): rt-op.sh's RB is the bare
 	# name, found only on its restricted PATH (fbin, toolbin)
 	grep -qx 'RB=reboot' "$PHONE/rt-op.sh" && ! grep -v '^[[:space:]]*#' "$PHONE/rt-op.sh" | grep -q '/data/local/tmp\|/dev/block\|/proc/sys' ||
 		{ echo "ABORT: the mapped rt-op.sh is not safe to run here"; exit 2; }
 	[ ! -e "$W/toolbin/reboot" ] || { echo "ABORT: a reboot in toolbin"; exit 2; }
 }
-renv() { echo RUN_TRIAL_WINPS="$W/winps" RUN_TRIAL_WINPROC="$W/winproc" WINPROC="$W/winproc" TMPDIR="$W/tmp" PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BASH_BIN" MSYS="$MSYS" RUN_TRIAL_TASKKILL="$W/taskkill" RUN_TRIAL_ADB="$W/adb" RUN_TRIAL_PS="$W/ps" RUN_TRIAL_CYGPATH="$W/cygpath" RUN_TRIAL_TOOLS="$SRC" RUN_TRIAL_REBOOT_GRACE=${TGRACE:-4} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 RETURN_SECS=${TRET:-15}; }
+renv() { echo RTJ_OWNER_LOCK="$PHONE/pc-owner.lock" WINPROC="$W/winproc" TMPDIR="$W/tmp" PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BASH_BIN" MSYS="$MSYS" RUN_TRIAL_TASKKILL="$W/taskkill" RUN_TRIAL_ADB="$W/adb" RUN_TRIAL_PS="$W/ps" RUN_TRIAL_CYGPATH="$W/cygpath" RUN_TRIAL_TOOLS="$SRC" RUN_TRIAL_REBOOT_GRACE=${TGRACE:-4} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 RETURN_SECS=${TRET:-15}; }
 go() { local t0=$SECONDS; env $(renv) ${GOENV:-} timeout 300 bash "$RT" "$TD" ${GOSECS:-3} "${GOCAP:-$W/cap.ps1}" ${GO4:-} > "$PHONE/out" 2>&1; RC=$?; DUR=$((SECONDS - t0)); }
 go_sig() { # $1 signal, $2 file that marks the moment
 	local p i
@@ -309,11 +383,18 @@ go_sig() { # $1 signal, $2 file that marks the moment
 	wait "$p"; RC=$?; SIGDUR=$((SECONDS - SIGT0))
 }
 # the restorer's process guard looks only at this test's own processes
-rah() { env PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BASH_BIN" MSYS="$MSYS" RAH_POLL=1 RAH_PROC_RE="$W/.*(run-trial|modem-m1-run)[.]sh( |\$)" RAH_ADB="$W/adb" RAH_TOOLS="$SRC" RAH_CYGPATH="$W/cygpath" RAH_ADB_WAIT=${RWAIT:-20} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 timeout 300 bash "$RAH" "$@" > "$PHONE/out" 2>&1; RC=$?; }
+rah() { env PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BASH_BIN" MSYS="$MSYS" RAH_POLL=1 RTJ_OWNER_LOCK="$PHONE/pc-owner.lock" RAH_ADB="$W/adb" RAH_TOOLS="$SRC" RAH_CYGPATH="$W/cygpath" RAH_ADB_WAIT=${RWAIT:-20} RTJ_OPWAIT=${TOPW:-20} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 timeout 300 bash "$RAH" "$@" > "$PHONE/out" 2>&1; RC=$?; }
 has() { grep -q -- "$1" "$PHONE/out"; }
+# (R18 C) the last line is the final verdict: lastv ok | armed
+lastv() { case $1 in ok) tail -1 "$PHONE/out" | grep -q "RECOVERY restored (verified $RESTORE)" ;; *) tail -1 "$PHONE/out" | grep -q "RECOVERY MAY BE ARMED: " ;; esac; }
 ev() { grep -c -- "^$1\$" "$PHONE/events"; }
 rec() { cat "$PHONE/RECOVERY"; }
-jr() { grep -q -- "$1" "$PHONE/journal"; }
+# jr/jwait: the journal or (R18) the phone's diagnostics log (refused workers, the reboot command)
+jr() { cat "$PHONE/journal" "$PHONE/rt-diag.log" 2>/dev/null | grep -q -- "$1"; }
+jonly() { grep -q -- "$1" "$PHONE/journal"; }
+# (R18 S90) jcancelled <id>: a restore's start line cancels it; jcanc <op>: some dispatch of <op> is
+jcancelled() { awk -v id="$1" '$2 == "start" && $3 == "restore" { n = split($7, a, ","); for (i = 1; i <= n; i++) if (a[i] == id) f = 1 } END { exit !f }' "$PHONE/journal"; }
+jcanc() { local x; for x in $(grep " dispatched $1 " "$PHONE/journal" | cut -d' ' -f1); do jcancelled "$x" && return 0; done; return 1; }
 jline() { grep -n -- "$1" "$PHONE/journal" | head -1 | cut -d: -f1; }
 jbefore() { local a b; a=$(jline "$1"); b=$(jline "$2"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
 before() { local a b; a=$(grep -n -- "^$1" "$PHONE/events" | head -1 | cut -d: -f1); b=$(grep -n -- "^$2" "$PHONE/events" | head -1 | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
@@ -321,15 +402,31 @@ pinned() { ! grep -v '^\[PHONE_SERIAL\] ' "$PHONE/calls.log" | grep -q '^\['; }
 pinned_s() { ! grep '^\[' "$PHONE/calls.log" | grep -vq -- ' -s PHONE_SERIAL '; }
 capdead() { local p; read -r p < "$PHONE/capture.pid" 2>/dev/null || return 0; ! kill -0 "$p" 2>/dev/null; }
 prog() { grep -q -- "$1" "$TD/trial-progress.log"; }
+# (R18 A) ownerfree: the PC-side owner lock is free (its keeper ends within 0.5 s of its owners);
+# holdowner <secs>: another tool's keeper holds it (HOLDER); a perl process holding flock(2) itself,
+# which also works where flock(2) is released with the process that took it (Git Bash)
+ownerfree() { local i; for i in $(seq 1 30); do perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$PHONE/pc-owner.lock" && return 0; sleep 0.1; done; return 1; }
+holdowner() { rm -f "$PHONE/oheld"; perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; open(my $o, ">", $ARGV[1]); close $o; sleep $ARGV[2]; exit 0' "$PHONE/pc-owner.lock" "$PHONE/oheld" "$1" > /dev/null 2>&1 < /dev/null & HOLDER=$!; waitfor "$PHONE/oheld" 50; }
+waitfor_gone() { local i; [ -n "$1" ] || return 1; for i in $(seq 1 50); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
 waitfor() { local i; for i in $(seq 1 ${2:-200}); do [ -e "$1" ] && return 0; sleep 0.1; done; return 1; }
-jwait() { local i; for i in $(seq 1 $((${2:-30} * 10))); do grep -q -- "$1" "$PHONE/journal" && return 0; sleep 0.1; done; return 1; }
+jwait() { local i; for i in $(seq 1 $((${2:-30} * 10))); do jr "$1" && return 0; sleep 0.1; done; return 1; }
 nrestore() { grep -c " start restore " "$PHONE/journal"; }
 noadbreboot() { ! grep -q "UNEXPECTED adb reboot" "$PHONE/calls.log"; }
 # disp <id> <op> [boot]: a dispatch line; op <op> <id> [src sha]: rt-op.sh exec in the foreground
 disp() { echo "$1 dispatched $2 ${3:-$BOOT0}" >> "$PHONE/journal"; }
 op() { ( PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" exec "$1" "$2" "${OPBOOT:-$BOOT0}" ${3:+"$3"} ${4:+"$4"} ) > /dev/null 2>&1 < /dev/null; }
 opstate() { PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" state "$(cat "$PHONE/boot")" "$@" 2>/dev/null; }
-lockpid() { local t; t=$(readlink "$PHONE/rt-lk.$BOOT0" 2>/dev/null); echo "${t%%:*}"; }
+# (R18) lockfree: nobody holds the phone's lock; holdlock <secs>: a live holder of it (HOLDER, the
+# process itself holds fd 9: killing it releases the lock), plus, for the round-17 scripts, its
+# symlink marker (ignored by round 18)
+lockfree() { ( "$FLOCK" -x -n 9 ) 9>>"$PHONE/rt-lock"; }
+holdlock() {
+	rm -f "$PHONE/held"
+	bash -c '{ "$2" -x 9 && : > "$3" && exec sleep "$0"; } 9>>"$1"' "$1" "$PHONE/rt-lock" "$FLOCK" "$PHONE/held" > /dev/null 2>&1 < /dev/null &
+	HOLDER=$!; waitfor "$PHONE/held" 50
+	ln -s "$HOLDER:hold" "$PHONE/rt-lk.$(cat "$PHONE/boot")" 2>/dev/null
+}
+unhold() { kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null; rm -f "$PHONE"/rt-lk.*; }
 tsec() { local t; t=$(grep -m1 -- "$2" "$1" | grep -o '[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' | head -1); [ -n "$t" ] && echo $((10#${t:0:2} * 3600 + 10#${t:3:2} * 60 + 10#${t:6:2})); }
 # killrt <signal> [all|twice]: one signal to this test's run-trial.sh, its main process only (the child of
 # its timeout wrapper, as the M1 wrapper's kill -TERM <pid>); never to the timeout wrapper, which
@@ -340,7 +437,7 @@ killrt() {
 	for c in /proc/[0-9]*/cmdline; do
 		l=$( { tr '\0' ' ' < "$c"; } 2>/dev/null) || continue
 		[[ $l == timeout* ]] && continue
-		[[ $l == *"run-trial.sh $TD "* ]] || continue
+		[[ $l == *"${KPAT:-run-trial.sh $TD }"* ]] || continue
 		p=${c#/proc/}; p=${p%/cmdline}
 		if [ "${2:-}" != all ]; then
 			if [ -r "/proc/$p/ppid" ]; then q=$( { cat "/proc/$p/ppid"; } 2>/dev/null) || continue	# Cygwin/MSYS
@@ -357,6 +454,8 @@ killrt() {
 	done
 	return 0
 }
+# opx <args>: rt-op.sh in the foreground, as root on the phone (any subcommand)
+opx() { PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" "$@" 2>/dev/null; }
 # opv <sha256>: rt-op.sh verify on the phone, in the foreground (VB: the boot it names)
 opv() { PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" verify "${VB:-$BOOT0}" "$1" 2>/dev/null; }
 killcap() { local p; { read -r p < "$PHONE/capture.pid"; } 2>/dev/null && kill -KILL "$p" 2>/dev/null; { read -r p < "$PHONE/capchild.pid"; } 2>/dev/null && kill -KILL "$p" 2>/dev/null; return 0; }
@@ -367,7 +466,9 @@ check '[ $RC = 0 ]' "rc $RC: $(tail -3 "$PHONE/out" | tr "\n" " ")"
 check '[ "$(rec)" = $RESTORE ] && [ -e "$PHONE/trial_removed" ]' "RECOVERY not restored, or staged image left"
 check 'has "preflight: 4.9 phone, normal RECOVERY, verified restore source" && has "RECOVERY=$IMG BOOT=$BOOTH"' "preflight/readback lines"
 check 'has "capture 3s + reboot recovery" && has "capture done (rc 0): done bytes=120 probeSent=True" && has "capture exited after [0-9]*s, before its deadline"' "capture lines"
-check 'has "wait for Lineage" && has "kernel 4.9.337-lineage" && has "RECOVERY restored (verified $RESTORE)" && has "serial bytes"' "return lines"
+check 'has "wait for Lineage" && has "kernel 4.9.337-lineage" && lastv ok && has "serial bytes"' "return lines / the final verdict last: $(tail -1 "$PHONE/out")"
+check 'grep -q "^launcher file=$W/tmp/rt-cap\.[^ ]*/capture-launcher\.ps1 sha=08128e0ea39c2b0e261c6ba6f89a1a9bf42def644b2f9645ac9ef1dfc93846e6$" "$PHONE/calls.log" && grep -q "^launcher 7[0-9]* job$" "$TD/supervisor.log" && grep -q "^tree job-closed$" "$TD/supervisor.log"' "(R18 B) not the pinned launcher's private copy, or no job: $(grep launcher "$PHONE/calls.log"; tr "\n" "|" < "$TD/supervisor.log")"
+check 'ownerfree' "(R18 A) the owner lock still held after the run"
 check 'pinned && noadbreboot' "an adb call not pinned to PHONE_SERIAL, or adb itself rebooted the phone"
 check 'jr " start flash " && jr " done flash $IMG" && jr " requested reboot-recovery $BOOT0" && jr " confirmed reboot-recovery " && jr " done restore $RESTORE"' "journal lines: $(tr "\n" "|" < "$PHONE/journal")"
 check 'jbefore " done flash " " requested reboot-recovery " && jbefore " confirmed reboot-recovery " " start restore "' "journal order"
@@ -390,41 +491,54 @@ check '[ $RC = 0 ] && grep -q " seconds=470 " "$PHONE/calls.log" && has "capture
 
 # ---- refusals before arming (nothing written) ----------------------------------------------
 T=not-49; setup not-49; echo 6.12.93-crownlte > "$PHONE/kernel"; go
-check '[ $RC = 1 ] && has "refused: the phone is not on its normal 4.9 system" && [ "$(ev dd-flash-start)" = 0 ]' "not on 4.9 (rc $RC)"
+check '[ $RC = 3 ] && has "refused: the phone is not on its normal 4.9 system" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "not on 4.9 (rc $RC: the final verdict cannot verify off 4.9)"
 T=recovery-not-normal; setup recovery-not-normal; echo abcd > "$PHONE/RECOVERY"; go
-check '[ $RC = 1 ] && has "refused: RECOVERY is not the normal image before the trial" && [ "$(ev dd-flash-start)" = 0 ]' "RECOVERY not normal (rc $RC)"
+check '[ $RC = 3 ] && has "refused: RECOVERY is not the normal image before the trial" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "RECOVERY not normal (rc $RC)"
 T=bright-wrong; setup bright-wrong; echo 0000 > "$PHONE/bright"; go
-check '[ $RC = 1 ] && has "refused: /data/local/tmp/bright-recovery.img on the phone is missing or not the normal image" && [ "$(ev dd-flash-start)" = 0 ]' "bad source (rc $RC)"
+check '[ $RC = 1 ] && has "refused: /data/local/tmp/bright-recovery.img on the phone is missing or not the normal image" && [ "$(ev dd-flash-start)" = 0 ] && lastv ok' "bad source (rc $RC)"
 T=boot0-unreadable; setup boot0-unreadable; touch "$PHONE/bootid_unreadable"; go
-check '[ $RC = 1 ] && has "refused: the 4.9 boot id is unreadable" && [ "$(ev dd-flash-start)" = 0 ]' "unreadable boot id (rc $RC)"
-T=unfinished-other-boot; setup unfinished-other-boot; printf 'old dispatched flash %s\nold start flash 999999 %s\n' $BOOTX $BOOTX > "$PHONE/journal"
+check '[ $RC = 3 ] && has "refused: the 4.9 boot id is unreadable" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "unreadable boot id (rc $RC)"
+T=unfinished-other-boot; setup unfinished-other-boot; printf 'old dispatched flash %s\nold start flash 999999 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOTX $BOOTX > "$PHONE/journal"
 sed -i "1i i0 init $BOOTX" "$PHONE/journal"; go
-check '[ $RC = 1 ] && has "refused: the journal shows old flash started on an earlier boot" && [ "$(ev dd-flash-start)" = 0 ]' "an unfinished write from another boot (rc $RC)"
-T=pending-this-boot; setup pending-this-boot; printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s\nr requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"; go
-check '[ $RC = 1 ] && has "refused: the journal shows reboot r requested on this boot" && [ "$(ev dd-flash-start)" = 0 ]' "a reboot requested on this boot (rc $RC)"
-T=pending-happened; setup pending-happened; printf 'i0 init %s\nr dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s\nr requested reboot-recovery %s\n' $BOOTX $BOOTX $BOOTX $BOOTX > "$PHONE/journal"; go
+check '[ $RC = 3 ] && has "refused: the journal shows old flash started on an earlier boot" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "an unfinished write from another boot (rc $RC)"
+T=pending-this-boot; setup pending-this-boot; printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s - -\nr requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"; go
+check '[ $RC = 3 ] && has "refused: the journal shows reboot r requested on this boot" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "a reboot requested on this boot (rc $RC)"
+T=pending-happened; setup pending-happened; printf 'i0 init %s\nr dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s - -\nr requested reboot-recovery %s\n' $BOOTX $BOOTX $BOOTX $BOOTX > "$PHONE/journal"; go
 check '[ $RC = 0 ] && jr "^r confirmed reboot-recovery $BOOT0"' "a reboot requested on an earlier boot is confirmed (rc $RC)"
 T=open-dispatch; setup open-dispatch; disp old flash; go
-check '[ $RC = 1 ] && has "refused: the journal shows old flash dispatched on this boot without a start" && [ "$(ev dd-flash-start)" = 0 ]' "an open dispatch did not fence the preflight (rc $RC)"
+check '[ $RC = 3 ] && has "refused: the journal shows old flash dispatched on this boot without a start" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "an open dispatch did not fence the preflight (rc $RC)"
 T=dispatch-other-boot; setup dispatch-other-boot; printf 'i0 init %s\nold dispatched flash %s\n' $BOOTX $BOOTX > "$PHONE/journal"; go
 check '[ $RC = 0 ]' "a dispatch of an earlier boot (it can never start) fenced (rc $RC)"
 # S74: the journal grammar is strict; damage fences; a missing journal is never recreated
-for d in truncated sameboot unterminated unknown startnodisp doneofreboot reuse bootback empty cancelbyflash currentearlier failedafterrequest; do
+for d in truncated sameboot unterminated unknown startnodisp doneofreboot reuse bootback empty cancelbyflash currentearlier failedafterrequest nultail nulline nomarker initreuse pid0 donenewboot wrongcancels failedafterstart verifiedclean nulinside startafterfailed startbeside; do
 	T=s74-$d; setup s74-$d
 	case $d in
-	truncated) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s\nr requeste reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
-	sameboot) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s\nr requested reboot-recovery %s\nr confirmed reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
+	truncated) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s - -\nr requeste reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
+	sameboot) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s - -\nr requested reboot-recovery %s\nr confirmed reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
 	unterminated) printf 'f dispatched flash %s' $BOOT0 >> "$PHONE/journal" ;;
 	unknown) printf 'f resolved flash %s\n' $BOOT0 >> "$PHONE/journal" ;;
-	startnodisp) printf 'f start flash 9 %s\n' $BOOT0 >> "$PHONE/journal" ;;
-	doneofreboot) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s\nr done reboot-recovery %s\n' $BOOT0 $BOOT0 $RESTORE >> "$PHONE/journal" ;;
+	startnodisp) printf 'f start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 >> "$PHONE/journal" ;;
+	doneofreboot) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s - -\nr done reboot-recovery %s\n' $BOOT0 $BOOT0 $RESTORE >> "$PHONE/journal" ;;
 	reuse) printf 'f dispatched flash %s\nf failed flash busy\nf dispatched flash %s\n' $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
 	bootback) printf 'i0 init %s\nx dispatched flash %s\ny dispatched flash %s\n' $BOOT0 $BOOTX $BOOT0 > "$PHONE/journal"
 		echo 99999999-8888-7777-6666-555555555555 > "$PHONE/boot" ;;	# a third boot: only the going-back rule applies
 	empty) : > "$PHONE/journal" ;;
 	currentearlier) printf 'i0 init %s\nx dispatched flash %s\n' $BOOT0 $BOOTX > "$PHONE/journal" ;;	# the phone is on B0 again
-	failedafterrequest) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s\nr requested reboot-recovery %s\nr failed reboot-recovery reboot-cmd\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;	# (R17b e)
-	cancelbyflash) printf 'f dispatched flash %s\ng dispatched flash %s\ng start flash 9 %s\nf cancelled flash g\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
+	failedafterrequest) printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 9 %s - -\nr requested reboot-recovery %s\nr failed reboot-recovery reboot-cmd\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;	# (R17b e)
+	nultail) printf '\0' >> "$PHONE/journal" ;;	# (R18 S85) a NUL-only unterminated tail
+	nulline) printf 'f dispatched flash %s\n\0\0\0\n' $BOOT0 >> "$PHONE/journal" ;;	# a zeroed line
+	nomarker) rm -f "$PHONE/journal.init" ;;	# (S87) a journal without its init marker
+	initreuse) printf 'i0 dispatched flash %s\n' $BOOT0 >> "$PHONE/journal" ;;	# the init id reused
+	pid0) printf 'f dispatched flash %s\nf start flash 0 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
+	donenewboot) printf 'f dispatched flash %s\nf start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\nx dispatched flash %s\nf done flash 1111111111111111111111111111111111111111111111111111111111111111\n' $BOOT0 $BOOT0 $BOOTX >> "$PHONE/journal"
+		echo $BOOTX > "$PHONE/boot" ;;	# a done after a newer boot (on the newest boot)
+	wrongcancels) printf 'o dispatched flash %s\nr dispatched restore %s\nr start restore 9 %s %s -\n' $BOOT0 $BOOT0 $BOOT0 $RESTORE >> "$PHONE/journal" ;;
+	failedafterstart) printf 'f dispatched flash %s\nf start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\nf failed flash dd\n' $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
+	verifiedclean) printf 'v1 verified %s %s\n' $RESTORE $BOOT0 >> "$PHONE/journal" ;;	# a resolution of nothing
+	nulinside) printf 'f dispatched fl\0ash %s\n' $BOOT0 >> "$PHONE/journal" ;;	# (R18 S85) a NUL inside a line that is valid without it
+	startafterfailed) printf 'f dispatched flash %s\nf failed flash conflict\nf start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 >> "$PHONE/journal" ;;	# a start whose dispatch had ended
+	startbeside) printf 'f dispatched flash %s\nf start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\ng dispatched flash %s\ng start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;	# two writes at once
+	cancelbyflash) printf 'f dispatched flash %s\ng dispatched flash %s\ng start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\nf cancelled flash g\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal" ;;
 	esac
 	rah --status
 	check '[ $RC = 3 ] && has "journal: damaged"' "S74 $d: damage not fenced (rc $RC): $(grep journal: "$PHONE/out" | head -2 | tr "\n" " ")"
@@ -432,27 +546,29 @@ for d in truncated sameboot unterminated unknown startnodisp doneofreboot reuse 
 	check '[ $RC = 3 ] && has "the phone journal is damaged" && [ "$(ev dd-restore-start)" = 0 ]' "S74 $d: the restorer acted on a damaged journal (rc $RC)"
 done
 go
-check '[ $RC = 1 ] && has "refused: the phone journal is damaged" && [ "$(ev dd-flash-start)" = 0 ]' "S74: a trial over a damaged journal (rc $RC)"
+check '[ $RC = 3 ] && has "refused: the phone journal is damaged" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "S74: a trial over a damaged journal (rc $RC)"
 T=s74-missing; setup s74-missing; rm -f "$PHONE/journal"; go
-check '[ $RC = 1 ] && has "missing although it was initialized" && [ ! -e "$PHONE/journal" ] && [ "$(ev dd-flash-start)" = 0 ]' "S74: a missing journal recreated or not refused (rc $RC)"
+check '[ $RC = 3 ] && has "missing although it was initialized" && [ ! -e "$PHONE/journal" ] && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "S74: a missing journal recreated or not refused (rc $RC)"
 T=uninitialized; setup uninitialized; rm -f "$PHONE/journal" "$PHONE/journal.init"; go
-check '[ $RC = 1 ] && has "not initialized (restore-after-hang.sh --init-journal" && [ ! -e "$PHONE/journal" ]' "an uninitialized journal (rc $RC)"
+check '[ $RC = 3 ] && has "not initialized (restore-after-hang.sh --init-journal" && [ ! -e "$PHONE/journal" ] && lastv armed' "an uninitialized journal (rc $RC)"
 rah --init-journal
 check '[ $RC = 0 ] && has "journal initialized on boot $BOOT0" && [ -e "$PHONE/journal.init" ] && [ "$(wc -l < "$PHONE/journal")" = 1 ]' "--init-journal (rc $RC)"
+# (R18 S108) --init-journal ends with the final verdict (fenced), printed last
+check 'lastv ok && ! has "RECOVERY verified"' "S108: --init-journal without the final fenced verdict last: $(tail -1 "$PHONE/out")"
 rah --init-journal
-check '[ $RC = 3 ] && has "the journal or its marker exists"' "--init-journal twice (rc $RC)"
+check '[ $RC = 3 ] && has "the journal or its marker exists" && lastv ok' "--init-journal twice (rc $RC)"
 go
 check '[ $RC = 0 ]' "a trial after --init-journal (rc $RC)"
 T=init-armed; setup init-armed; rm -f "$PHONE/journal" "$PHONE/journal.init"; echo abcd > "$PHONE/RECOVERY"; rah --init-journal
-check '[ $RC = 3 ] && has "initialized only over a verified normal RECOVERY" && [ ! -e "$PHONE/journal" ]' "--init-journal over an armed RECOVERY (rc $RC)"
+check '[ $RC = 3 ] && has "initialized only over a verified normal RECOVERY" && [ ! -e "$PHONE/journal" ] && lastv armed' "--init-journal over an armed RECOVERY (rc $RC)"
 T=state-fail; setup state-fail; touch "$PHONE/state_fail"; go
-check '[ $RC = 1 ] && has "no complete answer from rt-op.sh" && [ "$(ev dd-flash-start)" = 0 ]' "no answer from the validator (rc $RC)"
+check '[ $RC = 3 ] && has "no complete answer from rt-op.sh" && [ "$(ev dd-flash-start)" = 0 ] && lastv armed' "no answer from the validator (rc $RC: nothing can be verified)"
 
 # ---- the flash ---------------------------------------------------------------------------------
 # signals in the middle of the flash write: the write finishes (journal), then the restore
 T=hup-mid-flash; setup hup-mid-flash; echo 3 > "$PHONE/dd_slow"
 go_sig HUP "$PHONE/dd_flash_started"
-check '[ $RC = 129 ] && has "interrupted (HUP) during flash: finishing it first"' "HUP mid-flash (rc $RC)"
+check '[ $RC = 129 ] && has "interrupted (HUP) during flash: finishing it first" && ! grep -q "^launcher file=" "$PHONE/calls.log"' "HUP mid-flash (rc $RC), or a capture started after it"
 check 'before dd-flash-end dd-restore-start && jbefore " done flash " " start restore " && [ "$(rec)" = $RESTORE ] && [ "$(grep -c "^rebooted" "$PHONE/events")" = 0 ]' "restore over a live flash, or rebooted: $(tr "\n" " " < "$PHONE/events")"
 T=term-mid-flash; setup term-mid-flash; echo 3 > "$PHONE/dd_slow"
 go_sig TERM "$PHONE/dd_flash_started"
@@ -473,7 +589,7 @@ check '[ $RC = 3 ] && has "RECOVERY STILL ARMED" && [ "$(nrestore)" = 0 ] && pro
 # a flash launch that arrives late: the exit restore cancels it, the late launch refuses
 T=flash-late-launch; setup flash-late-launch; echo 20 > "$PHONE/launch_delay_flash"; TOPW=8 go
 jwait " rejected flash [0-9]* \(not-dispatched\|busy\)" 45
-check '[ $RC = 1 ] && has "has not started within 8s" && jr " cancelled flash .*r1_" && ! jr " start flash " && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "a late flash launch (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+check '[ $RC = 1 ] && has "has not started within 8s" && jcanc flash && ! jr " start flash " && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "a late flash launch (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
 # the dispatch cannot be journaled (a failing sync): nothing is launched, RECOVERY not armed
 T=journal-nosync; setup journal-nosync; touch "$PHONE/journal_nosync"; go
 check '[ $RC = 3 ] && has "could not be journaled" && ! grep -q "^dispatch flash" "$PHONE/events" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "a dispatch whose sync fails (rc $RC)"
@@ -512,20 +628,59 @@ killcap
 # the reboot op never starts within the wait: the restore cancels it, its late launch refuses
 T=reboot-late-launch; setup reboot-late-launch; echo 25 > "$PHONE/launch_delay_reboot-recovery"; TOPW=8 go
 jwait " rejected reboot-recovery [0-9]* " 45; sleep 1
-check '[ $RC = 4 ] && jr " cancelled reboot-recovery " && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ] && [ "$(rec)" = $RESTORE ]' "a late reboot launch (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+check '[ $RC = 4 ] && jonly " withdrawn reboot-recovery " && has "withdrawn on the phone (it can never run)" && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ] && [ "$(rec)" = $RESTORE ] && lastv ok' "a late reboot launch (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
 # S73: a reboot op of an earlier boot arriving on a later boot is refused (stale boot), also in
 # the middle of a restore
 T=s73-late-reboot; setup s73-late-reboot; echo $IMG > "$PHONE/RECOVERY"
-printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s\nx1 requested reboot-recovery %s\nx2 dispatched reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
+printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s - -\nx1 requested reboot-recovery %s\nx2 dispatched reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
 "$W/launch" 9 reboot-recovery x2 $BOOT0
 echo 6 > "$PHONE/dd_slow"; RWAIT=60 rah --reboot-first x1; R1=$RC; sleep 6
 check '[ $R1 = 0 ] && [ "$(grep -c "^reboot-cmd recovery" "$PHONE/events")" = 0 ] && ! grep -q "^rebooted recovery" "$PHONE/events" && [ "$(rec)" = $RESTORE ]' "S73: a reboot of an earlier boot fired later (rc $R1): $(tr "\n" " " < "$PHONE/events")"
-check 'jr "^x2 rejected reboot-recovery [0-9]* \(busy\|not-dispatched\)\|^x2 failed reboot-recovery \(stale-boot\|reboot-pending\)" && ! jr "^x2 start"' "S73: the late reboot op was not refused: $(tr "\n" "|" < "$PHONE/journal")"
+# (refused on the phone, or, on a slow host, killed by the normal reboot it raced, before any start)
+check '{ jr "^x2 rejected reboot-recovery [0-9]* \(busy\|not-dispatched\)\|^x2 failed reboot-recovery \(stale-boot\|reboot-pending\)" || before "launch reboot-recovery x2" "rebooted system"; } && ! jr "^x2 start"' "S73: the late reboot op was not refused: $(tr "\n" "|" < "$PHONE/journal")"
+# (R18 S102) a reboot op that has not started within the wait is withdrawn first; a worker that
+# arrives while the capture is being stopped (a launcher that needs its taskkill) can never run
+T=s102-late-reboot; setup s102-late-reboot; echo 20 > "$PHONE/launch_delay_reboot-recovery"; echo hangwrite > "$PHONE/cap_mode"; echo ignorestop > "$PHONE/launch_mode"; TOPW=8 go
+jwait " rejected reboot-recovery [0-9]* " 30; sleep 1
+check '[ $RC = 4 ] && jonly " withdrawn reboot-recovery " && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ] && [ "$(grep -c "^rebooted" "$PHONE/events")" = 0 ] && [ "$(rec)" = $RESTORE ] && lastv ok' "S102: a refused reboot ran later (rc $RC): $(tr "\n" "|" < "$PHONE/journal"); $(tr "\n" " " < "$PHONE/events")"
+killcap
+# ... and one that starts just before its withdrawal: not refused, INDETERMINATE, nothing written
+T=s102-start-before-withdraw; setup s102-start-before-withdraw; touch "$PHONE/nolaunch_reboot-recovery" "$PHONE/start_before_withdraw"; echo 4 > "$PHONE/late_delay"; echo 2 > "$PHONE/return_delay"; TOPW=8 go
+NR=$(grep " dispatched reboot-recovery " "$PHONE/journal" | head -1 | cut -d' ' -f1)
+check '[ $RC = 3 ] && has "TRIAL INDETERMINATE" && has "restore-after-hang.sh --reboot-first $NR" && ! jonly " withdrawn " && [ "$(nrestore)" = 0 ] && lastv armed' "S102: a started reboot op announced as refused (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+waitfor "$PHONE/rebooted_flag" 150; waitfor "$PHONE/online" 100; sleep 1; rah
+check '[ $RC = 0 ] && [ "$(rec)" = $RESTORE ] && lastv ok' "S102: the restorer after the late reboot (rc $RC)"
+killcap
+# (R18 S103) a second TERM during the restore after the trial: no more restore, rc 3 and the handoff
+T=s103-term2-restore; setup s103-term2-restore; echo 8 > "$PHONE/dd_slow"
+( waitfor "$PHONE/dd_restore_started" 600; killrt TERM twice; date +%s > "$PHONE/t2" ) & go; wait; D2=$(( $(date +%s) - $(cat "$PHONE/t2") ))
+check '[ $D2 -le 3 ]' "S103: the second TERM did not stop the run at once ($D2 s after it; the restore write had seconds to go)"
+check '[ $RC = 3 ] && has "interrupted again (TERM) during the reboot step or its restore: stopping now" && has "RECOVERY MAY BE ARMED: stopped by a second signal" && [ "$(nrestore)" = 1 ] && ! has "RECOVERY restored (verified"' "S103: a second TERM during the restore (rc $RC)"
+# (R18 S104) a TERM while the flash dispatch is in flight: dispatched, never launched; the exit
+# restore cancels it; the signal's status
+T=s104-sig-dispatch; setup s104-sig-dispatch; touch "$PHONE/slow_dispatch"
+( waitfor "$PHONE/dispatching" 600; killrt TERM ) & go; wait
+check '[ $RC = 143 ] && jonly " dispatched flash " && ! jonly " start flash " && [ "$(ev dd-flash-start)" = 0 ] && jcanc flash && has "stopped by a signal after the dispatch" && lastv ok' "S104: an op launched after the signal (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+# ... a second TERM while a state call hangs (20 s): it stops at once
+T=s104-slow-state; setup s104-slow-state; echo 30 > "$PHONE/late_delay"; echo 3 > "$PHONE/return_delay"; echo 60 > "$PHONE/cap_secs"
+( jwait " requested reboot-recovery " 100; touch "$PHONE/state_slow" "$PHONE/getstate_slow"; sleep 2; date +%s > "$PHONE/t1"; killrt TERM twice ) & go; wait
+check '[ $RC = 3 ] && has "interrupted again (TERM)" && [ $(( $(date +%s) - $(cat "$PHONE/t1") )) -lt 9 ]' "S104: the two TERMs waited for a hanging adb call (rc $RC, $(( $(date +%s) - $(cat "$PHONE/t1") )) s from the first)"
+rm -f "$PHONE/state_slow" "$PHONE/getstate_slow"; waitfor "$PHONE/rebooted_flag" 300; waitfor "$PHONE/online" 100; killcap
+# ... the readiness deadline holds in every state: an abandon that changes nothing ends at it
+T=s104-abandon-noop; setup s104-abandon-noop; echo abcd > "$PHONE/RECOVERY"
+printf 'u2 dispatched flash %s\nu2 start flash 999999 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 >> "$PHONE/journal"
+touch "$PHONE/abandon_noop"; t0=$SECONDS; TOPW=5 rah; D=$((SECONDS - t0))
+check '[ $RC = 3 ] && has "at the deadline" && [ $D -lt 60 ] && lastv armed' "S104: the readiness wait in 'dead' had no deadline (rc $RC after $D s)"
+# ... restore-after-hang interrupted after its --reboot-first request: the handoff
+T=s104-rah-handoff; setup s104-rah-handoff; echo $IMG > "$PHONE/RECOVERY"; echo noop > "$PHONE/sys_reboot_mode"
+printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s - -\nx1 requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
+( jwait " requested reboot-system " 100; sleep 0.5; KPAT="restore-after-hang.sh --reboot-first x1" killrt TERM twice ) & RWAIT=120 rah --reboot-first x1; wait
+check '[ $RC = 3 ] && has "interrupted again (TERM)" && has "RECOVERY MAY BE ARMED: stopped by a second signal .*the normal reboot .* requested on boot $BOOT0 .*restore-after-hang.sh once the phone is back on 4.9 with a NEW boot id" && [ "$(ev dd-restore-start)" = 0 ]' "S104: no handoff after --reboot-first was interrupted (rc $RC): $(tail -2 "$PHONE/out" | tr "\n" " ")"
 # no return, empty or unchanged boot id after it
 T=no-return; setup no-return; echo noreturn > "$PHONE/reboot_mode"; TRET=3 go
-check '[ $RC = 2 ] && has "PHONE DID NOT RETURN (hang?)" && has "RECOVERY STILL ARMED"' "no return (rc $RC)"
+check '[ $RC = 3 ] && has "PHONE DID NOT RETURN (hang?)" && lastv armed' "S109: no return (rc $RC): not rc 3 with RECOVERY MAY BE ARMED last"
 T=empty-boot1; setup empty-boot1; echo emptyboot > "$PHONE/reboot_mode"; echo bytes0 > "$PHONE/cap_mode"; go
-check '[ $RC = 6 ] && has "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable" && [ "$(nrestore)" = 0 ] && has "RECOVERY STILL ARMED"' "empty BOOT1 (rc $RC)"
+check '[ $RC = 3 ] && has "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable" && [ "$(nrestore)" = 0 ] && lastv armed' "S109: empty BOOT1 (rc $RC): not rc 3 with RECOVERY MAY BE ARMED last"
 T=same-boot1; setup same-boot1; echo sameboot > "$PHONE/reboot_mode"; echo 14 > "$PHONE/return_delay"; TGRACE=10 go
 check '[ $RC = 3 ] && has "TRIAL INDETERMINATE: the 4.9 boot id did not change" && [ "$(nrestore)" = 0 ]' "same boot after the return (rc $RC)"
 # a failing restore source, TERM during the capture and right after the request
@@ -533,22 +688,28 @@ T=restore-fails; setup restore-fails
 ( waitfor "$PHONE/rebooted_flag" 300; echo 0000 > "$PHONE/bright" ) & go; wait
 check '[ $RC = 3 ] && has "RECOVERY STILL ARMED: /data/local/tmp/bright-recovery.img is missing or not the normal image" && [ "$(rec)" = $IMG ]' "restore refused on a bad source (rc $RC)"
 # (R17b) a TERM during the capture after the reboot: the capture is stopped, the phone followed;
-# one that does not return in time stays rc 2 (nothing restored)
+# one that does not return in time: rc 3, RECOVERY MAY BE ARMED (nothing restored)
 T=term-capture; setup term-capture; echo 60 > "$PHONE/cap_secs"; echo 60 > "$PHONE/return_delay"; TRET=5
 go_sig TERM "$PHONE/rebooted_flag"; TRET=
-check '[ $RC = 2 ] && has "interrupted (TERM) .*following the phone through its reboot and return" && has "stopping the capture now" && has "PHONE DID NOT RETURN" && has "RECOVERY STILL ARMED" && capdead && [ "$(nrestore)" = 0 ]' "TERM during the capture, no return (rc $RC)"
+check '[ $RC = 3 ] && has "interrupted (TERM) .*following the phone through its reboot and return" && has "stopping the capture now" && has "PHONE DID NOT RETURN" && lastv armed && capdead && [ "$(nrestore)" = 0 ]' "TERM during the capture, no return (rc $RC)"
 # a late reboot (beyond the grace): INDETERMINATE, nothing restored under it, the run sheet step named
 T=term-after-request; setup term-after-request; echo 30 > "$PHONE/late_delay"; echo 30 > "$PHONE/return_delay"
 ( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & go; wait
 NR=$(grep " requested reboot-recovery " "$PHONE/journal" | head -1 | cut -d' ' -f1)
-check '[ $RC = 3 ] && has "RECOVERY STILL ARMED" && [ "$(nrestore)" = 0 ] && jr " requested reboot-recovery " && has "RECOVERY MAY BE ARMED: .*Interrupted after the reboot request.*restore-after-hang.sh --reboot-first $NR"' "TERM after a late request (rc $RC)"
+check '[ $RC = 3 ] && has "RECOVERY STILL ARMED" && [ "$(nrestore)" = 0 ] && jr " requested reboot-recovery " && lastv armed && has "RECOVERY MAY BE ARMED: .*Interrupted after the reboot request.*restore-after-hang.sh --reboot-first $NR"' "TERM after a late request (rc $RC)"
 killcap
 # (Sol R11 #2) a TERM right after the request: the phone is followed through the trial and its
 # return, RECOVERY restored and verified, then the signal's status
 T=r11-term-pending; setup r11-term-pending; echo 2 > "$PHONE/late_delay"; echo 3 > "$PHONE/return_delay"; echo 60 > "$PHONE/cap_secs"
-( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & go; wait
+( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & GOSECS=40 go; wait
 check '[ $RC = 143 ] && [ "$(rec)" = $RESTORE ] && jr " confirmed reboot-recovery " && jr " done restore $RESTORE" && grep -q "^rebooted recovery=$IMG" "$PHONE/events"' "R11 #2: TERM during the pending reboot (rc $RC), RECOVERY $(rec | cut -c1-8): $(tr "\n" "|" < "$PHONE/journal")"
 check 'has "interrupted (TERM) .*following the phone through its reboot and return" && has "stopping the capture now" && has "RECOVERY restored (verified $RESTORE)" && capdead && prog "capture-stop signal"' "R11 #2: the return path did not run as described"
+killcap
+# (R18) a TERM only after the reboot step has returned (its "reboot-done" progress line): the return
+# path too (deferred: the reboot may still come), not an exit under the pending request
+T=r18-term-after-handoff; setup r18-term-after-handoff; echo 8 > "$PHONE/late_delay"; echo 3 > "$PHONE/return_delay"; echo 60 > "$PHONE/cap_secs"
+( for i in $(seq 1 600); do grep -q "reboot-done rc=0" "$TD/trial-progress.log" 2>/dev/null && break; sleep 0.1; done; sleep 0.3; killrt TERM ) & TGRACE=20 go; wait
+check '[ $RC = 143 ] && [ "$(rec)" = $RESTORE ] && jr " done restore $RESTORE" && has "interrupted (TERM) after the reboot request: following the phone" && lastv ok' "R18: a TERM after the reboot step returned (rc $RC), RECOVERY $(rec | cut -c1-8): $(grep -i "interrupted\|ARMED" "$PHONE/out" | head -3 | tr "\n" " ")"
 killcap
 # the same TERM sent to every process with run-trial.sh's command line (the capture supervisor too)
 T=r11-term-all; setup r11-term-all; echo 2 > "$PHONE/late_delay"; echo 3 > "$PHONE/return_delay"; echo 60 > "$PHONE/cap_secs"
@@ -565,7 +726,9 @@ killcap
 T=r11-term-twice; setup r11-term-twice; echo 40 > "$PHONE/late_delay"; echo 2 > "$PHONE/return_delay"; echo 60 > "$PHONE/cap_secs"
 ( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM twice ) & TGRACE=30 go; wait
 NR=$(grep " requested reboot-recovery " "$PHONE/journal" | head -1 | cut -d' ' -f1)
-check '[ $RC = 3 ] && has "interrupted again (TERM) during the reboot step: stopping now" && has "RECOVERY MAY BE ARMED: .*Interrupted after the reboot request.*restore-after-hang.sh --reboot-first $NR" && [ "$(nrestore)" = 0 ] && capdead' "R11 #2: a second TERM (rc $RC)"
+check '[ $RC = 3 ] && has "interrupted again (TERM) during the reboot step or its restore: stopping now" && has "RECOVERY MAY BE ARMED: .*Interrupted after the reboot request.*restore-after-hang.sh --reboot-first $NR" && [ "$(nrestore)" = 0 ]' "R11 #2: a second TERM (rc $RC)"
+waitfor_dead() { local i p; read -r p < "$PHONE/capture.pid" 2>/dev/null || return 0; for i in $(seq 1 100); do kill -0 "$p" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+check 'waitfor_dead' "R11 #2 (S103): the capture was not cancelled after the second TERM"
 waitfor "$PHONE/rebooted_flag" 600; waitfor "$PHONE/online" 100; sleep 1
 rah
 check '[ $RC = 0 ] && jr "^$NR confirmed reboot-recovery " && [ "$(rec)" = $RESTORE ]' "R11 #2: after a second TERM the restorer did not restore (rc $RC)"
@@ -581,36 +744,53 @@ for m in bytes0 probefalse noline fail failafter nostart; do
 	fail|failafter) why="capture script exited 1" ;;
 	nostart) why="ROMRAM container outer_pid=... started' record" ;;
 	esac
-	check '[ $RC = 5 ] && has "TRIAL FAILED: .*$why" && [ "$(rec)" = $RESTORE ] && has "RECOVERY restored, but the trial itself FAILED (rc 5)"' "capture $m: rc $RC, or not '$why'"
+	check '[ $RC = 5 ] && has "TRIAL FAILED: .*$why" && [ "$(rec)" = $RESTORE ] && has "the trial itself FAILED (rc 5)" && lastv ok' "capture $m: rc $RC, or not '$why'"
 done
 
-# ---- the capture supervisor (capture-loss 16.2, Sol S76/S77) -----------------------------------
-for m in hangwrite hangclose hangtree ignoreterm hangtreeign; do
+# ---- the capture supervisor (capture-loss 16.2, Sol S76/S77; R18 S105-S107: the job launcher) -----
+for m in hangwrite hangclose hangtree hangtreeign hangnative; do
 	T=capture-$m; setup capture-$m; echo $m > "$PHONE/cap_mode"; go
-	CPID=$(cat "$PHONE/capture.pid" 2>/dev/null)
+	LP=$(cat "$PHONE/capture.pid" 2>/dev/null)
 	t1=$(tsec "$PHONE/out" "capture timed out after"); t2=$(tsec "$PHONE/out" "^\[.*\] capture \(exited after\|still running\)")
 	check '[ $RC = 5 ] && has "capture timed out after 1[89]s (deadline: 3s + 15s)" && has "TRIAL FAILED: capture timed out after" && prog "capture-timeout" && prog "capture-stop"' "$m: timeout not recorded as a capture failure (rc $RC)"
-	check 'grep -q "^timeout 1[89]$" "$TD/supervisor.log"' "$m: the supervisor did not stop it at its deadline: $(tr "\n" "|" < "$TD/supervisor.log")"
-	check 'has "RECOVERY restored, but the trial itself FAILED (rc 5)" && jr " confirmed reboot-recovery " && [ "$(rec)" = $RESTORE ] && grep -q "^rebooted recovery=$IMG" "$PHONE/events"' "$m: the RECOVERY steps did not run as usual"
-	# S77: native taskkill gets the capture's Windows pid only (the fake Windows pids are 7<pid>)
-	check '[ "$(grep -c "^taskkill /PID 7$CPID /T /F$" "$PHONE/calls.log")" = 1 ] && [ "$(grep -c "^taskkill" "$PHONE/calls.log")" = 1 ]' "$m: no single tree termination by the Windows pid: $(grep taskkill "$PHONE/calls.log" | tr "\n" " ")"
-	case $m in
-	ignoreterm|hangtreeign)
-		check 'has "capture still running 5s after the termination request (Windows pid 7$CPID; survivors: " && [ -s "$TD/capture.at-stop.log" ] && has "not judged: the snapshot at the stop"' "$m: survivors not reported by Windows pid, or the output not isolated"
-		[ $m = hangtreeign ] && check 'has "survivors: .* windows .*7$(cat "$PHONE/capchild.pid")" && ! has "survivors: $CPID "' "S77: the surviving child is not named by its Windows pid (only the root checked?)"
-		killcap ;;
-	*) check 'has "capture exited after the termination request" && ! kill -0 "$CPID" 2>/dev/null' "$m: the capture was not stopped" ;;
-	esac
+	check 'grep -q "^timeout 1[89]$" "$TD/supervisor.log" && grep -q "^launcher 7$LP job$" "$TD/supervisor.log" && grep -q "^stopped$" "$TD/supervisor.log"' "$m: the supervisor record: $(tr "\n" "|" < "$TD/supervisor.log")"
+	check 'has "the trial itself FAILED (rc 5)" && jr " confirmed reboot-recovery " && [ "$(rec)" = $RESTORE ] && grep -q "^rebooted recovery=$IMG" "$PHONE/events" && lastv ok' "$m: the RECOVERY steps did not run as usual"
+	# (R18) the stop is the launcher's own stop file: no taskkill needed; its job took every child down
+	check 'grep -q "^stopfile $LP$" "$PHONE/events" && ! grep -q "^taskkill" "$PHONE/calls.log" && has "capture exited after the termination request (its job closed with it)" && ! kill -0 "$LP" 2>/dev/null' "$m: not stopped through its stop file: $(grep -i capture "$PHONE/out" | tail -2 | tr "\n" " ")"
 	[ -n "$t1" ] && [ -n "$t2" ] && check '[ $((t2 - t1)) -le 6 ]' "$m: the stop recorded later than the grace ($t1 -> $t2)"
-	[ $m = hangtree ] && check '! kill -0 "$(cat "$PHONE/capchild.pid")" 2>/dev/null' "$m: the capture's child was left running"
-	[ $m = hangclose ] && check 'grep -q "ROMRAM container outer_pid=142 started" "$TD/serial-ready.bin" && grep -q "done bytes=120" "$TD/capture.log"' "$m: the bytes so far were not kept"
+	case $m in
+	hangtree|hangtreeign) check 'waitfor_gone "$(cat "$PHONE/capchild.pid")"' "$m: the capture's child outlived the launcher's job" ;;
+	hangnative) check 'waitfor_gone "$(cat "$PHONE/nativechild.pid")"' "S105: the native child outlived the launcher's job" ;;
+	hangclose) check 'grep -q "ROMRAM container outer_pid=142 started" "$TD/serial-ready.bin" && grep -q "done bytes=120" "$TD/capture.log"' "$m: the bytes so far were not kept" ;;
+	esac
 done
-# S77: no Windows pid for the capture: native taskkill is not called with a bash pid
-T=capture-nowinpid; setup capture-nowinpid; echo hangwrite > "$PHONE/cap_mode"; touch "$PHONE/nowinpid"; go
-check '[ $RC = 5 ] && ! grep -q "^taskkill" "$PHONE/calls.log" && grep -q "^launch [0-9]* -$" "$TD/supervisor.log" && has "capture exited after the termination request"' "S77: taskkill without a Windows pid (rc $RC): $(grep taskkill "$PHONE/calls.log" | tr "\n" " ")"
+# (R18 S106) a launcher that ignores its stop file: taskkill /F on the Windows pid IT reported, once
+T=s106-ignorestop; setup s106-ignorestop; echo hangwrite > "$PHONE/cap_mode"; echo ignorestop > "$PHONE/launch_mode"; go; LP=$(cat "$PHONE/capture.pid")
+check '[ $RC = 5 ] && [ "$(grep -c "^taskkill" "$PHONE/calls.log")" = 1 ] && grep -q "^taskkill /PID 7$LP /F$" "$PHONE/calls.log" && grep -q "^taskkill 7$LP$" "$TD/supervisor.log" && grep -q "^stopped$" "$TD/supervisor.log" && ! kill -0 "$LP" 2>/dev/null && lastv ok' "S106: the launcher not killed once by its own Windows pid (rc $RC): $(grep taskkill "$PHONE/calls.log" | tr "\n" " ")"
+# ... that survives the taskkill too: reported, left alone, its output judged from the snapshot
+T=s106-survivor; setup s106-survivor; echo hangwrite > "$PHONE/cap_mode"; echo ignorestop > "$PHONE/launch_mode"; touch "$PHONE/taskkill_noop"; go; LP=$(cat "$PHONE/capture.pid")
+check '[ $RC = 5 ] && has "capture still running 5s after the termination request (Windows pid 7$LP; survivors: the launcher 7$LP): left alone" && grep -q "^survivor 7$LP$" "$TD/supervisor.log" && [ -s "$TD/capture.at-stop.log" ] && has "not judged: the snapshot at the stop" && lastv ok' "S106: a surviving launcher not reported (rc $RC)"
+killcap
+# (R18 S105) the launcher's own failures are capture failures (rc 5), whatever the capture did
+for lm in nojob jobfail nopid; do
+	T=s105-$lm; setup s105-$lm; echo $lm > "$PHONE/launch_mode"; go
+	case $lm in nojob) why="the capture launcher could not set up its job object" ;; *) why="its launcher reported no job object" ;; esac
+	check '[ $RC = 5 ] && has "TRIAL FAILED: .*$why" && [ "$(rec)" = $RESTORE ] && lastv ok' "S105 $lm: rc $RC, or not '$why'"
+done
+check '! grep -q "^capture sha" "$W/s105-nojob/calls.log"' "S105: a launcher without its job ran the capture"
+# no pid and a hang: stopped through its stop file; never a taskkill without a reported pid
+T=s106-nopid-hang; setup s106-nopid-hang; echo hangwrite > "$PHONE/cap_mode"; echo nopid > "$PHONE/launch_mode"; go
+check '[ $RC = 5 ] && ! grep -q "^taskkill" "$PHONE/calls.log" && grep -q "^stopped tree unknown$" "$TD/supervisor.log" && has "its launcher reported no job: its children are not known to have ended"' "S106: no pid reported (rc $RC): $(tr "\n" "|" < "$TD/supervisor.log")"
+# a launcher that is not the pinned one is refused before anything touches the phone
+T=launcher-not-pinned; setup launcher-not-pinned; mkdir -p "$PHONE/tools"; cp "$SRC/rt-op.sh" "$SRC/rt-journal.sh" "$SRC/capture-launcher.ps1" "$PHONE/tools/"
+echo "# changed" >> "$PHONE/tools/capture-launcher.ps1"; GOENV="RUN_TRIAL_TOOLS=$PHONE/tools" go
+check '[ $RC = 1 ] && has "is not the pinned launcher" && ! grep -q "^\[" "$PHONE/calls.log"' "(R18 B) another launcher not refused (rc $RC)"
 # S76: the deadline is enforced from the launch, not after the reboot step (a slow launch call)
 T=s76-slow-reboot-step; setup s76-slow-reboot-step; echo hangwrite > "$PHONE/cap_mode"; echo 23 > "$PHONE/slow_launch"; GOSECS=1 go
 check 'grep -q "^timeout 1[67]$" "$TD/supervisor.log" && has "capture timed out after 1[67]s"' "S76: the deadline (16 s) not enforced during the reboot step: $(tr "\n" "|" < "$TD/supervisor.log")"
+# (R18 S105) a capture that would end at 19 s against its 16 s deadline is stopped and failed
+T=s105-late-exit; setup s105-late-exit; echo 19 > "$PHONE/cap_secs"; GOSECS=1 go
+check '[ $RC = 5 ] && has "capture timed out after 1[67]s" && ! grep -q "^exit " "$TD/supervisor.log"' "S105: a capture past its deadline accepted (rc $RC): $(tr "\n" "|" < "$TD/supervisor.log")"
 killcap
 T=s76-late-finish; setup s76-late-finish; echo 18 > "$PHONE/cap_secs"; echo 23 > "$PHONE/slow_launch"; GOSECS=1 go
 check '[ $RC = 5 ] && has "capture timed out"' "S76: a capture still running at its deadline (it would end at 18 s) accepted (rc $RC)"
@@ -619,9 +799,9 @@ check '[ $RC = 0 ] && has "capture 9s + reboot recovery" && grep -q " seconds=9 
 T=secs-bad; setup secs-bad; GOSECS=abc go
 check '[ $RC = 1 ] && has "refused: capture-seconds .abc. is not a number" && ! grep -q "\] push " "$PHONE/calls.log"' "a non-numeric capture-seconds (rc $RC)"
 # a signal while a capture that ignores termination runs: bounded cleanup
-T=capture-ignoreterm-sig; setup capture-ignoreterm-sig; echo ignoreterm > "$PHONE/cap_mode"; echo 3 > "$PHONE/return_delay"
+T=capture-ignorestop-sig; setup capture-ignorestop-sig; echo hangwrite > "$PHONE/cap_mode"; echo ignorestop > "$PHONE/launch_mode"; touch "$PHONE/taskkill_noop"; echo 3 > "$PHONE/return_delay"
 go_sig TERM "$PHONE/rebooted_flag"
-check '[ $RC = 143 ] && has "capture still running 5s after the termination request" && [ "$(rec)" = $RESTORE ] && [ $SIGDUR -lt 45 ]' "TERM with a capture that ignores termination (rc $RC, $SIGDUR s from the TERM)"
+check '[ $RC = 143 ] && has "capture still running 5s after the termination request" && [ "$(rec)" = $RESTORE ] && [ $SIGDUR -lt 90 ] && lastv ok' "TERM with a capture that cannot be stopped (rc $RC, $SIGDUR s from the TERM)"
 killcap
 
 # ---- the expected digests (S34 follow-up, S79) ------------------------------------------------
@@ -655,8 +835,10 @@ disp p1 flash; disp p2 restore; op flash p1 "$PHONE/staged" $IMG
 check 'jr "^p1 failed flash superseded$" && ! jr "^p1 start" && [ "$(rec)" = $RESTORE ]' "a superseded flash ran: $(tr "\n" "|" < "$PHONE/journal")"
 op restore p2 "$PHONE/bright" $RESTORE
 check 'jr "^p2 done restore $RESTORE$"' "the newest restore did not run"
+o=$(opx withdraw p2 $BOOT0)
+check 'grep -q "^refused: p2 is not a dispatch" <<< "$o" && ! jonly "^p2 withdrawn"' "(R18) a started op was withdrawn: $(tr "\n" "|" <<< "$o")"
 disp p3 flash; disp p4 restore; op restore p4 "$PHONE/bright" $RESTORE; op flash p3 "$PHONE/staged" $IMG
-check 'jr "^p3 cancelled flash p4$" && jbefore "^p4 start restore" "^p3 cancelled flash p4" && jr "^p3 rejected flash [0-9]* not-dispatched$" && ! jr "^p3 start" && [ "$(rec)" = $RESTORE ]' "a restore did not cancel the earlier dispatch: $(tr "\n" "|" < "$PHONE/journal")"
+check 'jonly "^p4 start restore [0-9]* $BOOT0 $RESTORE p3$" && jr "^p3 rejected flash [0-9]* not-dispatched$" && ! jr "^p3 start" && [ "$(rec)" = $RESTORE ]' "a restore did not cancel the earlier dispatch: $(tr "\n" "|" < "$PHONE/journal")"
 disp p5 restore; disp p6 flash; op flash p6 "$PHONE/staged" $IMG
 check 'jr "^p6 failed flash conflict$" && ! jr "^p6 start"' "a flash ran beside another open dispatch"
 op flash p7 "$PHONE/staged" $IMG
@@ -667,8 +849,8 @@ printf 'q1 dispatched restore %s\n' $BOOT0 >> "$PHONE/journal"
 op restore p5 "$PHONE/bright" $RESTORE
 check 'jr "^p5 failed restore superseded$"' "an older restore ran under a newer open dispatch"
 op restore q1 "$PHONE/bright" $RESTORE; op restore q1 "$PHONE/bright" $RESTORE
-check '[ "$(grep -c "^q1 start" "$PHONE/journal")" = 1 ] && jr "^q1 rejected restore [0-9]* not-dispatched$"' "a dispatch ran twice"
-check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ ! -L "$PHONE/rt-lk.$BOOT0" ] && [ "$(opstate | grep "^state ")" = "state clear" ]' "protocol: a flash was written, the lock was left, or the journal not clear: $(opstate | tr "\n" "|")"
+check '[ "$(grep -c "^q1 start" "$PHONE/journal")" = 1 ] && jr "^q1 rejected restore [0-9]* not-dispatched$" && ! jonly " rejected "' "a dispatch ran twice, or a refusal written into the journal"
+check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && lockfree && [ "$(opstate | grep "^state ")" = "state clear" ]' "protocol: a flash was written, the lock was left, or the journal not clear: $(opstate | tr "\n" "|")"
 # a dispatch whose boot is not the current one fails (stale boot) under the lock
 T=op-stale-boot; setup op-stale-boot; disp s1 restore $BOOT0; echo 99999999-8888-7777-6666-555555555555 > "$PHONE/boot"
 OPBOOT=$BOOT0 op restore s1 "$PHONE/bright" $RESTORE
@@ -676,11 +858,11 @@ check 'jr "^s1 failed restore stale-boot$" && [ "$(ev dd-restore-start)" = 0 ]' 
 # the device fences a started op that has no end (defence in depth: the PC closes or refuses it
 # first): an unfinished write of an earlier boot, a dead writer of this boot not yet abandoned
 T=op-open-fence; setup op-open-fence
-printf 'i0 init %s\nu1 dispatched flash %s\nu1 start flash 9 %s\n' $BOOTX $BOOTX $BOOTX > "$PHONE/journal"
+printf 'i0 init %s\nu1 dispatched flash %s\nu1 start flash 9 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOTX $BOOTX $BOOTX > "$PHONE/journal"
 disp r1 restore; op restore r1 "$PHONE/bright" $RESTORE
 check 'jr "^r1 failed restore open-op$" && [ "$(ev dd-restore-start)" = 0 ]' "a restore admitted beside an unfinished write of an earlier boot: $(tr "\n" "|" < "$PHONE/journal")"
 T=op-open-fence2; setup op-open-fence2; echo $IMG > "$PHONE/staged"
-printf 'u2 dispatched flash %s\nu2 start flash 999999 %s\n' $BOOT0 $BOOT0 >> "$PHONE/journal"
+printf 'u2 dispatched flash %s\nu2 start flash 999999 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 >> "$PHONE/journal"
 disp f2 flash; op flash f2 "$PHONE/staged" $IMG
 check 'jr "^f2 failed flash open-op$" && [ "$(ev dd-flash-start)" = 0 ]' "a flash admitted beside a dead writer not yet closed: $(tr "\n" "|" < "$PHONE/journal")"
 # the device refuses a source whose private copy does not have the expected hash (nothing written)
@@ -688,68 +870,63 @@ T=op-badsrc; setup op-badsrc; echo abcd > "$PHONE/staged"; disp c1 flash; op fla
 check 'jr "^c1 failed flash source-sha$" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ -z "$(ls -A "$PHONE/rt-priv" 2>/dev/null)" ]' "a source of the wrong hash written, or its private copy left: $(tr "\n" "|" < "$PHONE/journal")"
 # the device refuses any op while a reboot requested on an earlier boot is not confirmed yet
 T=op-unconfirmed; setup op-unconfirmed
-printf 'i0 init %s\nr dispatched reboot-recovery %s\nr start reboot-recovery 9 %s\nr requested reboot-recovery %s\n' $BOOTX $BOOTX $BOOTX $BOOTX > "$PHONE/journal"
+printf 'i0 init %s\nr dispatched reboot-recovery %s\nr start reboot-recovery 9 %s - -\nr requested reboot-recovery %s\n' $BOOTX $BOOTX $BOOTX $BOOTX > "$PHONE/journal"
 disp w1 restore; op restore w1 "$PHONE/bright" $RESTORE
 check 'jr "^w1 failed restore unconfirmed-reboot$" && [ "$(ev dd-restore-start)" = 0 ]' "an op admitted before an earlier boot's reboot was confirmed: $(tr "\n" "|" < "$PHONE/journal")"
 # S72: a duplicate launch of the same id never closes the live op; the restorer waits for it
 T=s72-dup; setup s72-dup; echo $IMG > "$PHONE/staged"; echo 16 > "$PHONE/dd_slow"
 disp f1 flash; "$W/launch" 0 flash f1 $BOOT0 "$PHONE/staged" $IMG; waitfor "$PHONE/dd_flash_started"
 "$W/launch" 0 flash f1 $BOOT0 "$PHONE/staged" $IMG; jwait "^f1 rejected flash [0-9]* busy$" 25
-rah; R1=$RC; sleep 1
+TOPW=45 rah; R1=$RC; sleep 1	# (the 16 s mock dd applies to the restore too)
 check '[ $R1 = 0 ] && [ "$(rec)" = $RESTORE ] && jr "^f1 done flash $IMG" && jbefore "^f1 done flash" " start restore " && ! jr "^f1 failed"' "S72: the restorer (rc $R1) and the original dd: RECOVERY $(rec | cut -c1-8): $(tr "\n" "|" < "$PHONE/journal")"
-# the lock: live, dead, garbage, group alive, another boot, a stale break lock
+# (R18) the lock is a kernel lock: a live holder is respected; its end releases it; a holder killed
+# while its child (a dd) still holds fd 9 keeps it (S83); a lock file that is a directory or a
+# symlink is refused, never stalled on or redirected (S86)
 T=op-lock; setup op-lock
-sleep 30 & lp=$!
-ln -s "$lp:x" "$PHONE/rt-lk.$BOOT0"; disp k1 restore; op restore k1 "$PHONE/bright" $RESTORE
-check 'jr "^k1 rejected restore [0-9]* busy$" && ! jr "^k1 start" && [ "$(lockpid)" = $lp ]' "a live lock was not respected"
-kill $lp; wait $lp 2>/dev/null
-op restore k1 "$PHONE/bright" $RESTORE
-check 'jr "^k1 done restore" && [ ! -L "$PHONE/rt-lk.$BOOT0" ]' "a dead holder's lock was not broken: $(tr "\n" "|" < "$PHONE/journal")"
-ln -s "garbage" "$PHONE/rt-lk.$BOOT0"; disp k2 restore; op restore k2 "$PHONE/bright" $RESTORE
-check 'jr "^k2 rejected restore [0-9]* busy$"' "a lock without a holder pid was broken"
-rm -f "$PHONE/rt-lk.$BOOT0"
-bash -c 'set -m; bash -c "sleep 17 & echo \$\$ > \"$PHONE/grp\"; exit 0" & wait' > /dev/null 2>&1
-ln -s "$(cat "$PHONE/grp"):x" "$PHONE/rt-lk.$BOOT0"; op restore k2 "$PHONE/bright" $RESTORE
-check '[ "$(grep -c "^k2 rejected restore" "$PHONE/journal")" = 2 ] && ! kill -0 "$(cat "$PHONE/grp")" 2>/dev/null' "a lock whose holder's group still runs (its dd) was broken"
-sleep 9; op restore k2 "$PHONE/bright" $RESTORE
-check 'jr "^k2 done restore"' "the lock was not broken once the group had ended"
-ln -s "1:x" "$PHONE/rt-lk.$BOOTX"; disp k3 restore; op restore k3 "$PHONE/bright" $RESTORE
-check 'jr "^k3 done restore"' "another boot's lock blocked"
-ln -s "999999:x" "$PHONE/rt-lk.$BOOT0"; ln -s "999998" "$PHONE/rt-lk.$BOOT0.brk"; disp k4 restore; op restore k4 "$PHONE/bright" $RESTORE
-check 'jr "^k4 rejected restore [0-9]* busy$" && [ -L "$PHONE/rt-lk.$BOOT0.brk" ]' "a stale break lock was broken (it must fail closed)"
-rm -f "$PHONE/rt-lk.$BOOT0" "$PHONE/rt-lk.$BOOT0.brk"
+holdlock 60; disp k1 restore; op restore k1 "$PHONE/bright" $RESTORE
+check 'jr "^k1 rejected restore [0-9]* busy$" && ! jr "^k1 start" && ! lockfree' "a live lock was not respected"
+unhold; op restore k1 "$PHONE/bright" $RESTORE
+check 'jr "^k1 done restore" && lockfree' "the lock not free once its holder ended: $(tr "\n" "|" < "$PHONE/journal")"
+bash -c '{ "$1" -x 9 && { sleep 14 < /dev/null > /dev/null 2>&1 & echo $! > "$2"; }; exec sleep 60; } 9>>"$0"' "$PHONE/rt-lock" "$FLOCK" "$PHONE/child.pid" > /dev/null 2>&1 < /dev/null &
+hsh=$!; waitfor "$PHONE/child.pid"; sleep 0.3; kill -KILL $hsh; wait $hsh 2>/dev/null; cpid=$(cat "$PHONE/child.pid")
+disp k2 restore; op restore k2 "$PHONE/bright" $RESTORE
+check 'jr "^k2 rejected restore [0-9]* busy$" && ! jr "^k2 start" && kill -0 $cpid 2>/dev/null' "S83: a lock whose holder was killed while its child holds fd 9 was taken"
+while kill -0 $cpid 2>/dev/null; do sleep 0.5; done
+op restore k2 "$PHONE/bright" $RESTORE
+check 'jr "^k2 done restore"' "the lock not free once the child had ended"
+rm -f "$PHONE/rt-lock"; mkdir "$PHONE/rt-lock"; disp k3 restore 2>/dev/null; o=$(opstate); op restore k3 "$PHONE/bright" $RESTORE
+check '! jr "^k3 \(start\|rejected\)" && grep -q "refused: the lock file .* is not a regular file" <<< "$o" && [ -d "$PHONE/rt-lock" ] && [ -z "$(ls -A "$PHONE/rt-lock")" ]' "S86: a directory as the lock file was used: $(tr "\n" "|" <<< "$o")"
+rmdir "$PHONE/rt-lock"; : > "$PHONE/elsewhere"; ln -s "$PHONE/elsewhere" "$PHONE/rt-lock"; o=$(opstate)
+check '[ -L "$PHONE/rt-lock" ] && grep -q "refused: the lock file .* is not a regular file" <<< "$o" && [ ! -s "$PHONE/elsewhere" ]' "S86: a symlink as the lock file was followed: $(tr "\n" "|" <<< "$o")"
+rm -f "$PHONE/rt-lock"
 # racing restores: never two writers, the older never writes
 for i in 1 2 3 4; do
 	disp q${i}a restore; disp q${i}b restore
 	"$W/launch" 0 restore q${i}a $BOOT0 "$PHONE/bright" $RESTORE; "$W/launch" 0 restore q${i}b $BOOT0 "$PHONE/bright" $RESTORE
-	jwait "^q${i}a \(rejected\|failed\|cancelled\)" 20; jwait "^q${i}b \(rejected\|failed\|done\)" 20; sleep 0.5
-	check '! jr "^q${i}a start" && [ "$(grep -c "^q${i}b start" "$PHONE/journal")" = 1 ] && jr "^q${i}b done restore"' "racing restores (A2: exactly the newer one starts): $(grep "^q$i" "$PHONE/journal" | tr "\n" "|")"
+	jwait "^q${i}b \(rejected\|failed\|done\)" 30; jwait "^q${i}a \(rejected\|failed\)" 30; sleep 0.5
+	check '! jr "^q${i}a start" && [ "$(grep -c "^q${i}b start" "$PHONE/journal")" = 1 ] && jr "^q${i}b done restore" && { jonly "^q${i}a failed restore superseded$" || jcancelled q${i}a; }' "racing restores (A2: exactly the newer one starts): $(grep "^q$i" "$PHONE/journal" | tr "\n" "|")"
 done
-check '[ ! -L "$PHONE/rt-lk.$BOOT0" ]' "racing restores left the lock"
+check 'lockfree' "racing restores left the lock held"
 # (rehearsal A2) a newer op that meets a lock held briefly (an older op refusing itself) runs
 T=a2-brief-lock; setup a2-brief-lock
-sleep 2 & lp=$!
-ln -s "$lp:x" "$PHONE/rt-lk.$BOOT0"; disp b1 restore; op restore b1 "$PHONE/bright" $RESTORE; wait $lp 2>/dev/null
-check 'jr "^b1 done restore $RESTORE$" && ! jr "^b1 rejected" && [ ! -L "$PHONE/rt-lk.$BOOT0" ]' "A2: a newer op gave up on a briefly held lock: $(tr "\n" "|" < "$PHONE/journal")"
+disp b1 restore; holdlock 2; op restore b1 "$PHONE/bright" $RESTORE; unhold
+check 'jr "^b1 done restore $RESTORE$" && ! jr "^b1 rejected" && lockfree' "A2: a newer op gave up on a briefly held lock: $(tr "\n" "|" < "$PHONE/journal")"
 # (R17b) rt-op.sh verify: under the lock, refused while anything is dispatched or open, no journal line
 T=op-verify; setup op-verify
 o=$(opv $RESTORE); r=$?
-check '[ $r = 0 ] && grep -qx "state clear" <<< "$o" && grep -qx "gen 1 i0 init $BOOT0" <<< "$o" && grep -qx "recovery $RESTORE" <<< "$o" && grep -qx ok <<< "$o" && [ "$(wc -l < "$PHONE/journal")" = 1 ] && [ ! -L "$PHONE/rt-lk.$BOOT0" ]' "verify on a clear journal (rc $r): $(tr "\n" "|" <<< "$o")"
+check '[ $r = 0 ] && grep -qx "state clear" <<< "$o" && grep -qx "gen 1 i0 init $BOOT0" <<< "$o" && grep -qx "recovery $RESTORE" <<< "$o" && grep -qx ok <<< "$o" && [ "$(wc -l < "$PHONE/journal")" = 1 ] && lockfree' "verify on a clear journal (rc $r): $(tr "\n" "|" <<< "$o")"
 o=$(opv $IMG); r=$?
 check '! grep -q unlocked-recovery-read "$PHONE/events"' "R17b: verify read RECOVERY outside the lock"
 check '[ $r = 3 ] && grep -qx mismatch <<< "$o" && grep -qx "recovery $RESTORE" <<< "$o"' "verify of another hash (rc $r): $(tr "\n" "|" <<< "$o")"
 disp v1 flash; o=$(opv $RESTORE); r=$?
 check '[ $r = 3 ] && grep -q "^refused: the journal is dispatched" <<< "$o" && ! grep -q "^recovery " <<< "$o" && ! grep -qx ok <<< "$o"' "verify beside an open dispatch (rc $r): $(tr "\n" "|" <<< "$o")"
-sleep 30 & lp=$!
-printf 'v1 start flash %s %s\n' $lp $BOOT0 >> "$PHONE/journal"; o=$(opv $RESTORE); r=$?
-check '[ $r = 3 ] && grep -q "^refused: the journal is running" <<< "$o" && ! grep -q "^recovery " <<< "$o"' "verify beside a running write (rc $r): $(tr "\n" "|" <<< "$o")"
-kill $lp; wait $lp 2>/dev/null
+printf 'v1 start flash 4242 %s %s -\n' $BOOT0 $RESTORE >> "$PHONE/journal"; o=$(opv $RESTORE); r=$?
+check '[ $r = 3 ] && grep -q "^refused: the journal is dead" <<< "$o" && ! grep -q "^recovery " <<< "$o"' "verify beside a started write (rc $r): $(tr "\n" "|" <<< "$o")"
 printf 'v1 done flash %s\n' $RESTORE >> "$PHONE/journal"; o=$(opv $RESTORE); r=$?
 check '[ $r = 0 ] && grep -qx "gen 4 v1 done flash $RESTORE" <<< "$o"' "verify after the op ended (rc $r): $(tr "\n" "|" <<< "$o")"
-sleep 30 & lp=$!
-ln -s "$lp:x" "$PHONE/rt-lk.$BOOT0"; o=$(opv $RESTORE); r=$?
-check '[ $r = 75 ] && grep -qx busy <<< "$o" && ! grep -q "^recovery " <<< "$o" && [ "$(readlink "$PHONE/rt-lk.$BOOT0")" = "$lp:x" ]' "verify without the lock (rc $r): $(tr "\n" "|" <<< "$o")"
-kill $lp; wait $lp 2>/dev/null; rm -f "$PHONE/rt-lk.$BOOT0"
+holdlock 60; o=$(opv $RESTORE); r=$?
+check '[ $r = 75 ] && grep -qx busy <<< "$o" && ! grep -q "^recovery " <<< "$o" && ! lockfree' "verify without the lock (rc $r): $(tr "\n" "|" <<< "$o")"
+unhold
 o=$(VB=$BOOTX opv $RESTORE); r=$?
 check '[ $r = 3 ] && grep -q "^refused: boot $BOOT0 is not $BOOTX" <<< "$o"' "verify for another boot (rc $r)"
 printf 'v2 resolved flash\n' >> "$PHONE/journal"; o=$(opv $RESTORE); r=$?
@@ -761,35 +938,44 @@ check '[ $RC = 0 ] && ! has "already the normal image" && jr "^cf done flash $IM
 # ... only dispatched at the read (it starts later): the restore cancels it
 T=r11-race-dispatched; setup r11-race-dispatched; echo $IMG > "$PHONE/racesrc"; echo 1 > "$PHONE/race_read"; echo 8 > "$PHONE/race_launch_delay"
 rah; jwait "^cf \(rejected\|failed\|done\)" 30; sleep 0.5
-check '[ $RC = 0 ] && ! has "already the normal image" && jr "^cf cancelled flash " && ! jr "^cf start" && [ "$(rec)" = $RESTORE ]' "R11 #1: verified beside a dispatched flash (rc $RC), RECOVERY $(rec | cut -c1-8): $(tr "\n" "|" < "$PHONE/journal")"
+check '[ $RC = 0 ] && ! has "already the normal image" && jcancelled cf && ! jr "^cf start" && [ "$(rec)" = $RESTORE ]' "R11 #1: verified beside a dispatched flash (rc $RC), RECOVERY $(rec | cut -c1-8): $(tr "\n" "|" < "$PHONE/journal")"
 # ... at the trial's own read-back after its flash: never rebooted into another image
 Z3=3333333333333333333333333333333333333333333333333333333333333333
 T=r11-race-trial; setup r11-race-trial; echo $Z3 > "$PHONE/racesrc"; echo 2 > "$PHONE/race_read"; echo 3 > "$PHONE/dd_slow"; go
 check '[ $RC = 1 ] && has "flash failed on the phone: unverified" && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ] && ! grep -q "^rebooted" "$PHONE/events" && jr "^cf done flash $Z3" && [ "$(rec)" = $RESTORE ]' "R11 #1: the trial went on after a competing flash (rc $RC): $(grep -E "reboot|wrote" "$PHONE/events" | tr "\n" " ")"
 # ... at the trial's preflight read: refused, nothing flashed
 T=r11-race-preflight; setup r11-race-preflight; echo $Z3 > "$PHONE/racesrc"; echo 1 > "$PHONE/race_read"; echo 3 > "$PHONE/dd_slow"; go; jwait "^cf \(done\|failed\)" 30
-check '[ $RC = 1 ] && has "refused: RECOVERY is not the normal image before the trial (not verified" && ! grep -q "^dispatch flash" "$PHONE/events" && ! grep -q "^dd-flash-wrote $IMG" "$PHONE/events"' "R11 #1: a trial armed beside a competing flash at its preflight (rc $RC): $(grep -E "^dispatch|wrote" "$PHONE/events" | tr "\n" " ")"
+check '[ $RC = 3 ] && has "refused: RECOVERY is not the normal image before the trial (not verified" && lastv armed && ! grep -q "^dispatch flash" "$PHONE/events" && ! grep -q "^dd-flash-wrote $IMG" "$PHONE/events"' "R11 #1: a trial armed beside a competing flash at its preflight, or verified after it (rc $RC): $(grep -E "^dispatch|wrote" "$PHONE/events" | tr "\n" " ")"
 # ... with a device read that lies: this side's read between two checks of the same journal
 T=r11-gen-liar; setup r11-gen-liar; echo $IMG > "$PHONE/racesrc"; echo 1 > "$PHONE/race_read"; echo 3 > "$PHONE/dd_slow"; touch "$PHONE/opsha_lie"
 rah --status; jwait "^cf \(done\|failed\)" 30
 check '[ $RC = 3 ] && ! has "status: nothing open" && [ "$(rec)" = $IMG ]' "R17b: a status verified around a write (a lying device read, rc $RC)"
-# mkdir/ln exclusivity of the mock (one of several racing creators wins), as toybox on the phone
+# (R18) the competing flash ends honestly (done) while this side waits; the device's later reads lie:
+# only the journal generation, which changed around this side's read, stops the verification
+T=r18-gen-liar; setup r18-gen-liar; echo $IMG > "$PHONE/racesrc"; echo 1 > "$PHONE/race_read"; echo 3 > "$PHONE/dd_slow"; touch "$PHONE/opsha_lie_after_done"
+rah --status; jwait "^cf \(done\|unresolved\)" 30
+check '[ $RC = 3 ] && ! has "status: nothing open" && jonly "^cf done flash $IMG" && [ "$(rec)" = $IMG ]' "R18: a status verified across a write that ended between the two checks (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+# (R18) a clear journal and a device read that lies: only this side's own read-back stops it
+T=r18-own-read; setup r18-own-read; echo $IMG > "$PHONE/RECOVERY"; touch "$PHONE/opsha_lie"
+rah --status
+check '[ $RC = 3 ] && ! has "status: nothing open" && has "not verified"' "R18: a status verified on the device's word alone (rc $RC)"
+# (R18) flock exclusivity in the mock (one of several racing holders wins), as toybox on the phone
 for i in 1 2 3; do
-	rm -f "$PHONE/lk"; for j in 1 2 3 4 5 6; do ( ln -s "$j:t" "$PHONE/lk" 2>/dev/null && echo won ) & done > "$PHONE/lk.out"; wait
-	check '[ "$(grep -c won "$PHONE/lk.out")" = 1 ]' "ln -s is not exclusive in the mock"
+	for j in 1 2 3 4 5 6; do ( { "$FLOCK" -x -n 9 && { echo won; sleep 1; }; } 9>>"$PHONE/lk" ) & done > "$PHONE/lk.out"; wait
+	check '[ "$(grep -c won "$PHONE/lk.out")" = 1 ]' "flock is not exclusive in the mock"
 done
 rm -f "$PHONE/lk"
 # journal failures in rt-op.sh: nothing is written when an append cannot be synced or read back;
 # a done that cannot be journaled leaves the op open (dead), and the PC closes it after review
 T=op-nosync; setup op-nosync; echo $IMG > "$PHONE/staged"; disp n1 flash; touch "$PHONE/journal_nosync"
 "$W/launch" 0 flash n1 $BOOT0 "$PHONE/staged" $IMG; sleep 3
-check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ ! -L "$PHONE/rt-lk.$BOOT0" ]' "rt-op wrote although its journal sync failed: $(tr "\n" "|" < "$PHONE/journal")"
-T=op-nogrep; setup op-nogrep; echo $IMG > "$PHONE/staged"; disp n2 flash; touch "$PHONE/op_nogrep"
+check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && lockfree' "rt-op wrote although its journal sync failed: $(tr "\n" "|" < "$PHONE/journal")"
+T=op-notail; setup op-notail; echo $IMG > "$PHONE/staged"; disp n2 flash; touch "$PHONE/op_notail"	# (R18) jput reads its line back with tail
 "$W/launch" 0 flash n2 $BOOT0 "$PHONE/staged" $IMG; sleep 3
 check '[ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "rt-op wrote although its journal read-back failed: $(tr "\n" "|" < "$PHONE/journal")"
 # reboot admission: a write and reboot-recovery refused under a requested reboot; reboot-system admitted
 T=op-reboot-admission; setup op-reboot-admission
-printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s\nr requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
+printf 'r dispatched reboot-recovery %s\nr start reboot-recovery 999999 %s - -\nr requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
 disp w1 restore; op restore w1 "$PHONE/bright" $RESTORE
 check 'jr "^w1 failed restore reboot-pending$" && [ "$(ev dd-restore-start)" = 0 ]' "a write admitted under a requested reboot"
 disp w2 reboot-recovery; op reboot-recovery w2
@@ -797,8 +983,79 @@ check 'jr "^w2 failed reboot-recovery reboot-pending$"' "a second reboot-recover
 echo noop > "$PHONE/sys_reboot_mode"; disp w3 reboot-system; op reboot-system w3
 check 'jr "^w3 requested reboot-system $BOOT0$" && grep -q "^reboot-cmd system" "$PHONE/events"' "reboot-system not admitted under a requested reboot: $(tr "\n" "|" < "$PHONE/journal")"
 # a liveness answer that cannot be had is not "gone"; a dead writer is closed (abandoned)
-T=dead-writer; setup dead-writer; printf 'y1 dispatched flash %s\ny1 start flash 999999 %s\n' $BOOT0 $BOOT0 >> "$PHONE/journal"; echo abcd > "$PHONE/RECOVERY"; rah
-check '[ $RC = 0 ] && jr "^y1 abandoned flash $BOOT0$" && [ "$(rec)" = $RESTORE ]' "a dead writer not closed and restored (rc $RC)"
+T=dead-writer; setup dead-writer; printf 'y1 dispatched flash %s\ny1 start flash 999999 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOT0 $BOOT0 >> "$PHONE/journal"; echo abcd > "$PHONE/RECOVERY"; rah
+check '[ $RC = 0 ] && jr "^y1 abandoned flash $BOOT0$" && jbefore "^y1 abandoned" " start restore " && [ "$(rec)" = $RESTORE ] && [ "$(opstate | grep "^state ")" = "state clear" ]' "a dead writer not closed and restored (rc $RC)"
+
+# ==== (R18, Sol R12d) S81-S91: reproduced against round 17b first (see the round-18 report) ====
+# oexec: exec (opx: see the helpers above)
+# S81: init checks under the lock: a delayed init never replaces a journal made meanwhile
+T=s81-init-race; setup s81-init-race; rm -f "$PHONE/journal" "$PHONE/journal.init"
+holdlock 4
+( exec env PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" init late > "$PHONE/late.out" 2>&1 ) & lp=$!
+sleep 1; printf 'i9 init %s\ni9r dispatched reboot-system %s\n' $BOOT0 $BOOT0 > "$PHONE/journal"; : > "$PHONE/journal.init"
+wait $lp; unhold
+check 'grep -q "refused: the journal or its marker exists" "$PHONE/late.out" && [ "$(head -1 "$PHONE/journal")" = "i9 init $BOOT0" ] && jonly "^i9r dispatched"' "S81: a delayed init replaced the journal: $(tr "\n" "|" < "$PHONE/journal") / $(tr "\n" "|" < "$PHONE/late.out")"
+# S82: a write that ended without proof leaves the slot unresolved: no flash, no clean status,
+# until a restore is done (or a verification reads the original)
+T=s82-partial; setup s82-partial; echo $IMG > "$PHONE/staged"; touch "$PHONE/dd_partial"
+disp p1 flash; op flash p1 "$PHONE/staged" $IMG; rm -f "$PHONE/dd_partial"
+st=$(opstate | grep "^state ")
+check 'jonly "^p1 unresolved flash dd$" && [ "$st" = "state unresolved" ] && opstate | grep -q "^slot unresolved p1"' "S82: a partial write left '$st': $(tr "\n" "|" < "$PHONE/journal")"
+disp p2 flash; op flash p2 "$PHONE/staged" $IMG
+check 'jonly "^p2 failed flash unresolved$" && [ "$(ev dd-flash-start)" = 1 ]' "S82: a flash admitted on an unresolved slot"
+rah --status
+check '[ $RC = 3 ] && ! has "status: nothing open"' "S82: --status passed an unresolved slot (rc $RC)"
+rah
+check '[ $RC = 0 ] && [ "$(rec)" = $RESTORE ] && [ "$(opstate | grep "^state ")" = "state clear" ] && jonly " done restore $RESTORE$"' "S82: the restorer did not resolve the slot (rc $RC)"
+T=s82-abandoned; setup s82-abandoned
+printf 'y1 dispatched flash %s\ny1 start flash 4242 %s %s -\n' $BOOT0 $BOOT0 $IMG >> "$PHONE/journal"
+opx abandon y1 $BOOT0 > /dev/null
+l0=$(wc -l < "$PHONE/journal"); rah --status; R0=$RC
+check '[ $R0 = 3 ] && [ "$(wc -l < "$PHONE/journal")" = $l0 ] && ! has "status: nothing open"' "(R18) --status resolved or passed an unresolved slot (rc $R0)"
+o=$(opv $RESTORE); r=$?
+check '[ $r = 3 ] && grep -q "^refused: the slot is unresolved" <<< "$o" && [ "$(wc -l < "$PHONE/journal")" = $l0 ] && [ "$(opstate | grep "^state ")" = "state unresolved" ]' "(R18) a verify without an id resolved or touched an unresolved slot (rc $r): $(tr "\n" "|" <<< "$o")"
+check 'jonly "^y1 abandoned flash $BOOT0$" && [ "$(opstate | grep "^state ")" = "state unresolved" ]' "S82: an abandoned write left the slot resolved: $(opstate | tr "\n" "|")"
+rah
+check '[ $RC = 0 ] && has "RECOVERY already the normal image" && jonly " verified $RESTORE $BOOT0$" && [ "$(opstate | grep "^state ")" = "state clear" ] && [ "$(ev dd-restore-start)" = 0 ]' "S82: a verification of the original did not resolve the slot (rc $RC): $(tr "\n" "|" < "$PHONE/journal")"
+# S83: a call killed while its child (a sync) runs: the child keeps the lock; nobody else writes
+T=s83-orphan; setup s83-orphan; touch "$PHONE/sync_slow"
+( exec env PATH=$W_FBIN:$W_TOOLBIN "$BASH_BIN" "$PHONE/rt-op.sh" dispatch o1 restore $BOOT0 > /dev/null 2>&1 ) & ap=$!
+for i in $(seq 1 100); do grep -q "^sync-slow-start" "$PHONE/events" && break; sleep 0.1; done
+kill -KILL $ap; wait $ap 2>/dev/null
+"$W/launch" 0 restore o1 $BOOT0 "$PHONE/bright" $RESTORE
+jwait "^o1 \(done\|failed\|rejected\)" 40; sleep 0.5
+check 'grep -q "^sync-slow-end" "$PHONE/events" && before sync-slow-end dd-restore-start' "S83: a write ran while the killed call's child still held the lock: $(tr "\n" " " < "$PHONE/events")"
+# S84: workers refused during a reboot's hold never write the journal; the request stays verified
+T=s84-busy-workers; SETUP_HOLD=16 setup s84-busy-workers; echo noop > "$PHONE/sys_reboot_mode"
+for i in 1 2 3 4; do disp w$i restore; done
+disp r1 reboot-system; "$W/launch" 0 reboot-system r1 $BOOT0; jwait "^r1 requested" 20
+for i in 1 2 3 4; do "$W/launch" 0 restore w$i $BOOT0 "$PHONE/bright" $RESTORE; done
+sleep 12
+check '! jonly " rejected " && [ "$(grep -c "^w[1-4] rejected restore [0-9]* busy$" "$PHONE/rt-diag.log" 2>/dev/null)" = 4 ] && [ "$(opstate | grep "^state ")" = "state reboot-pending" ]' "S84: refused workers wrote into the journal: $(tr "\n" "|" < "$PHONE/journal")"
+sleep 6
+# S88: the restore source is pinned to the original; every status is checked
+T=s88-restore-digest; setup s88-restore-digest; echo $IMG > "$PHONE/staged"
+disp r1 restore; op restore r1 "$PHONE/staged" $IMG
+check 'jonly "^r1 failed restore not-original$" && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ]' "S88: a restore from another image ran: $(tr "\n" "|" < "$PHONE/journal")"
+T=s88-sync; setup s88-sync; echo $IMG > "$PHONE/staged"; touch "$PHONE/sync_fail_after_start"
+disp f1 flash; op flash f1 "$PHONE/staged" $IMG
+check 'jonly "^f1 unresolved flash sync$" && ! jonly "^f1 done"' "S88: a failed sync ignored: $(tr "\n" "|" < "$PHONE/journal")"
+T=s88-readback; setup s88-readback; echo $IMG > "$PHONE/staged"; touch "$PHONE/opsha_fail"
+disp f1 flash; op flash f1 "$PHONE/staged" $IMG
+check 'jonly "^f1 unresolved flash readback-unreadable$" && [ "$(opstate | grep "^state ")" = "state unresolved" ]' "S88: a read-back that failed taken as a clean failure: $(tr "\n" "|" < "$PHONE/journal")"
+# S89: an admin call waits for the lock longer than any hold (here a 1 s worker wait, a 40 s hold)
+T=s89-admin-wait; SETUP_TAKEWAIT=1 setup s89-admin-wait; echo abcd > "$PHONE/RECOVERY"
+holdlock 40; t0=$SECONDS; rah; D=$((SECONDS - t0)); unhold
+check '[ $RC = 0 ] && [ "$(rec)" = $RESTORE ] && [ $D -ge 35 ]' "S89: an admin call gave up while the lock was held (rc $RC after $D s)"
+# S90: a restore checks its source before it cancels anything (one start line records it)
+T=s90-cancel-order; setup s90-cancel-order
+disp o1 flash; disp r1 restore; op restore r1 "$PHONE/missing.img" $RESTORE
+check 'jonly "^r1 failed restore no-source$" && ! jcancelled o1 && ! jonly "^o1 cancelled" && opstate | grep -q "^item o1 flash dispatched"' "S90: an older dispatch cancelled by a restore that never started: $(tr "\n" "|" < "$PHONE/journal")"
+# S91: the boot is read after the lock is taken: a worker that waited across a reboot is stale
+T=s91-boot-after-lock; setup s91-boot-after-lock
+disp s1 restore; holdlock 4; "$W/launch" 0 restore s1 $BOOT0 "$PHONE/bright" $RESTORE; sleep 1.5
+echo $BOOTX > "$PHONE/boot"; jwait "^s1 \(done\|failed\|rejected\)" 30; unhold
+check 'jonly "^s1 failed restore stale-boot$" && [ "$(ev dd-restore-start)" = 0 ]' "S91: a worker admitted with the boot read before its lock: $(tr "\n" "|" < "$PHONE/journal")"
 
 # ---- restore-after-hang.sh --------------------------------------------------------------------
 # (rehearsal A2) phone/a2.sh as a mock case: 10 rounds of two restores, a then b, dispatched and
@@ -807,8 +1064,8 @@ T=a2-phone-repro; setup a2-phone-repro; ok=0; bad=
 for r in 1 2 3 4 5 6 7 8 9 10; do
 	disp a$r restore; disp b$r restore
 	"$W/launch" 0 restore a$r $BOOT0 "$PHONE/bright" $RESTORE; "$W/launch" 0 restore b$r $BOOT0 "$PHONE/bright" $RESTORE
-	jwait "^b$r \(done\|rejected\|failed\)" 40; jwait "^a$r \(failed\|cancelled\|rejected\)" 40
-	for i in $(seq 1 150); do [ -L "$PHONE/rt-lk.$BOOT0" ] || break; sleep 0.1; done
+	jwait "^b$r \(done\|rejected\|failed\)" 40; jwait "^a$r \(failed\|rejected\)" 40
+	for i in $(seq 1 150); do lockfree && break; sleep 0.1; done
 	if [ "$(grep -c "^[ab]$r start " "$PHONE/journal")" = 1 ] && jr "^b$r start restore" && jr "^b$r done restore $RESTORE" && [ "$(opstate | grep "^state ")" = "state clear" ]; then ok=$((ok + 1)); else bad="$bad $r"; fi
 done
 check '[ $ok = 10 ]' "A2 (phone/a2.sh): rounds without exactly the newer start:$bad: $(grep -E "^[ab]($(echo $bad | tr " " "|")) " "$PHONE/journal" | tr "\n" "|")"
@@ -816,11 +1073,11 @@ check '[ $ok = 10 ]' "A2 (phone/a2.sh): rounds without exactly the newer start:$
 # its op wait) and reacts: a restore is dispatched again, a flash fails clearly, a reboot is refused
 T=a2-pc-restore; setup a2-pc-restore; echo abcd > "$PHONE/RECOVERY"; echo restore > "$PHONE/hold_lock"; echo 16 > "$PHONE/hold_secs"
 t0=$SECONDS; TOPW=100 rah; D=$((SECONDS - t0))
-check '[ $RC = 0 ] && jr "^rahr1_[^ ]* rejected restore [0-9]* busy$" && jr "^rahr2_[^ ]* done restore $RESTORE$" && [ "$(rec)" = $RESTORE ] && [ $D -lt 70 ]' "A2: the restorer did not react to a refused worker (rc $RC, $D s): $(tr "\n" "|" < "$PHONE/journal")"
-T=a2-pc-flash; setup a2-pc-flash; echo flash > "$PHONE/hold_lock"; echo 16 > "$PHONE/hold_secs"; TOPW=100 go
-check '[ $RC = 1 ] && has "flash failed on the phone: rejected-busy" && jr " rejected flash [0-9]* busy$" && jr " cancelled flash " && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ $DUR -lt 90 ]' "A2: a refused flash worker (rc $RC, $DUR s)"
-T=a2-pc-reboot; setup a2-pc-reboot; echo reboot-recovery > "$PHONE/hold_lock"; echo 16 > "$PHONE/hold_secs"; TOPW=100 go
-check '[ $RC = 4 ] && has "TRIAL FAILED: reboot request refused (rt-op.sh: rejected-busy)" && ! grep -q "^reboot-cmd" "$PHONE/events" && [ "$(rec)" = $RESTORE ] && [ $DUR -lt 90 ]' "A2: a refused reboot worker (rc $RC, $DUR s)"
+check '[ $RC = 0 ] && jr "^rahr1_[^ ]* rejected restore [0-9]* busy$" && jr "^rahr1_[^ ]* done restore $RESTORE$" && [ "$(rec)" = $RESTORE ] && [ $D -lt 120 ]' "A2: the restorer did not react to a refused worker (rc $RC, $D s): $(tr "\n" "|" < "$PHONE/journal")"
+T=a2-pc-flash; setup a2-pc-flash; echo flash > "$PHONE/hold_lock"; echo 45 > "$PHONE/hold_secs"; TOPW=150 go
+check '[ $RC = 1 ] && has "flash failed on the phone: rejected-busy" && jr " rejected flash [0-9]* busy$" && jr " withdrawn flash " && [ "$(ev dd-flash-start)" = 0 ] && [ "$(rec)" = $RESTORE ] && [ $DUR -lt 150 ]' "A2: a refused flash worker (rc $RC, $DUR s)"
+T=a2-pc-reboot; setup a2-pc-reboot; echo reboot-recovery > "$PHONE/hold_lock"; echo 45 > "$PHONE/hold_secs"; TOPW=150 go
+check '[ $RC = 4 ] && has "TRIAL FAILED: reboot request refused (rt-op.sh: rejected-busy)" && jr " withdrawn reboot-recovery " && ! grep -q "^reboot-cmd" "$PHONE/events" && [ "$(rec)" = $RESTORE ] && [ $DUR -lt 150 ]' "A2: a refused reboot worker (rc $RC, $DUR s)"
 # (R17b d) a power cut with /data fsync_mode=nobarrier: the journal of a trial (flash done, reboot
 # requested) loses its tail at every line, is cut in the middle of every line, or has a line
 # zeroed; the phone is on a new boot and RECOVERY still holds the trial image. Neither --status
@@ -834,7 +1091,7 @@ pc_case() { # <name> : the journal is in $PHONE/journal already
 	check '[ "$S1" = 3 ] && { [ $R1 = 3 ] || { [ $R1 = 0 ] && [ "$(rec)" = $RESTORE ]; }; } && ! { [ $R1 = 0 ] && [ "$(rec)" != $RESTORE ]; }' "power cut $1: --status rc $S1, restorer rc $R1 with RECOVERY $(rec | cut -c1-8)"
 }
 IMGP=5555555555555555555555555555555555555555555555555555555555555555
-JL=("i0 init $BOOT0" "f1 dispatched flash $BOOT0" "f1 start flash 999999 $BOOT0" "f1 done flash $IMGP" "b1 dispatched reboot-recovery $BOOT0" "b1 start reboot-recovery 999999 $BOOT0" "b1 requested reboot-recovery $BOOT0")
+JL=("i0 init $BOOT0" "f1 dispatched flash $BOOT0" "f1 start flash 999999 $BOOT0 $IMGP -" "f1 done flash $IMGP" "b1 dispatched reboot-recovery $BOOT0" "b1 start reboot-recovery 999999 $BOOT0 - -" "b1 requested reboot-recovery $BOOT0")
 for k in 1 2 3 4 5 6 7; do
 	T=powercut-keep$k; setup powercut-keep$k; printf '%s\n' "${JL[@]:0:$k}" > "$PHONE/journal"; pc_case "keep $k lines"
 	T=powercut-torn$k; setup powercut-torn$k; { [ $k -gt 1 ] && printf '%s\n' "${JL[@]:0:$((k - 1))}"; l=${JL[$((k - 1))]}; printf '%s' "${l:0:$(( ${#l} / 2 ))}"; } > "$PHONE/journal"; pc_case "line $k torn"
@@ -854,26 +1111,17 @@ done
 T=e-op; setup e-op; echo queuekill > "$PHONE/reboot_mode"; echo 30 > "$PHONE/late_delay"
 disp r1 reboot-recovery; op reboot-recovery r1; disp w1 restore; op restore w1 "$PHONE/bright" $RESTORE
 check 'jr "^r1 requested reboot-recovery $BOOT0$" && jr "^r1 rejected reboot-recovery [0-9]* reboot-cmd$" && ! jr "^r1 failed" && jr "^w1 failed restore reboot-pending$" && [ "$(ev dd-restore-start)" = 0 ] && [ "$(opstate | grep "^state ")" = "state reboot-pending" ]' "R11c e: a write admitted after a killed reboot command: $(tr "\n" "|" < "$PHONE/journal")"
-# (Sol R11c f) a native Windows child of the capture still running when the capture exits: not a
-# success; it is terminated by its Windows pid, survivors reported; rc 5, RECOVERY steps as usual
+# (Sol R11c f, R18) a native Windows child of the capture still running when the capture exits: the
+# launcher's job kills it when the launcher exits (the capture's end is the job's end)
 T=f-nativechild; setup f-nativechild; echo nativechild > "$PHONE/cap_mode"; go; NCH=$(cat "$PHONE/nativechild.pid")
-check '[ $RC = 5 ] && has "TRIAL FAILED: .*native.*7$NCH" && grep -q "^taskkill /PID 7$NCH /T /F$" "$PHONE/calls.log" && [ "$(rec)" = $RESTORE ] && jr " done restore $RESTORE"' "R11c f: success with a native child still running (rc $RC): $(grep -i "capture\|FAILED" "$PHONE/out" | tr "\n" " ")"
-check 'grep -q "^tree .*7$NCH" "$TD/supervisor.log" && grep -q "^survivor .*7$NCH" "$TD/supervisor.log" && [ -s "$TD/capture.at-stop.log" ]' "R11c f: the supervisor record does not name the native child: $(tr "\n" "|" < "$TD/supervisor.log")"
-kill -KILL "$NCH" 2>/dev/null
+check '[ $RC = 0 ] && grep -q "^tree job-closed$" "$TD/supervisor.log" && waitfor_gone "$NCH" && lastv ok' "R11c f: the native child outlived the capture's job (rc $RC)"
 T=f-nativeends; setup f-nativeends; echo nativeends > "$PHONE/cap_mode"; go
 check '[ $RC = 0 ] && ! grep -q "^taskkill" "$PHONE/calls.log"' "R11c f: a native child that ended before the capture failed the trial (rc $RC)"
-T=f-hangnative; setup f-hangnative; echo hangnative > "$PHONE/cap_mode"; go; NCH=$(cat "$PHONE/nativechild.pid")
-check '[ $RC = 5 ] && has "survivors: .*7$NCH" && ! has "capture exited after the termination request"' "R11c f: a native child surviving the deadline stop not reported (rc $RC): $(grep -i "capture" "$PHONE/out" | tr "\n" " ")"
-kill -KILL "$NCH" 2>/dev/null; killcap
-T=f-winps-fails; setup f-winps-fails; touch "$PHONE/winps_fail"; go
-check '[ $RC = 5 ] && has "TRIAL FAILED: .*Windows process tree.*could not be checked"' "R11c f: an unchecked Windows process tree taken as success (rc $RC)"
-T=f-nowinpid-exit; setup f-nowinpid-exit; touch "$PHONE/nowinpid"; go
-check '[ $RC = 5 ] && has "TRIAL FAILED: .*Windows process tree.*could not be checked"' "R11c f: no Windows pid for the capture, taken as success (rc $RC)"
 T=rah-already; setup rah-already; rah
-check '[ $RC = 0 ] && has "RECOVERY already the normal image ($RESTORE)" && [ "$(ev dd-restore-start)" = 0 ] && pinned && pinned_s' "already normal (rc $RC)"
+check '[ $RC = 0 ] && has "RECOVERY already the normal image ($RESTORE)" && [ "$(ev dd-restore-start)" = 0 ] && pinned && pinned_s && lastv ok' "already normal (rc $RC)"
 check '! grep -q "^\[..:..:..\] BOOT " "$PHONE/out"' "S75: an extra unchecked hash after the verified result"
 T=rah-restore; setup rah-restore; echo abcd > "$PHONE/RECOVERY"; rah
-check '[ $RC = 0 ] && has "RECOVERY restored ($RESTORE)" && [ "$(rec)" = $RESTORE ] && jr " done restore $RESTORE" && pinned_s' "restore (rc $RC)"
+check '[ $RC = 0 ] && has "RECOVERY restored ($RESTORE)" && [ "$(rec)" = $RESTORE ] && jr " done restore $RESTORE" && pinned_s && lastv ok' "restore (rc $RC)"
 T=rah-rc124; setup rah-rc124; echo abcd > "$PHONE/RECOVERY"; touch "$PHONE/sha_lie"; rah
 check '[ $RC = 3 ] && ! has "RECOVERY already the normal image"' "S75: a hash from an adb call that returned 124 accepted (rc $RC)"
 T=rah-bright-wrong; setup rah-bright-wrong; echo abcd > "$PHONE/RECOVERY"; echo 0000 > "$PHONE/bright"; rah
@@ -884,9 +1132,9 @@ T=rah-not-49; setup rah-not-49; echo 6.12.93-crownlte > "$PHONE/kernel"; rah
 check '[ $RC = 3 ] && has "RECOVERY STILL ARMED: not the normal 4.9 system"' "not 4.9 (rc $RC)"
 T=rah-dispatch; setup rah-dispatch; echo $IMG > "$PHONE/staged"; disp f9 flash; "$W/launch" 60 flash f9 $BOOT0 "$PHONE/staged" $IMG
 rah; R1=$RC; jwait "^f9 \(rejected\|failed\)" 90
-check '[ $R1 = 0 ] && { jr "^f9 cancelled flash " || jr "^f9 failed flash superseded$"; } && ! jr "^f9 start" && [ "$(rec)" = $RESTORE ] && [ "$(ev dd-flash-start)" = 0 ]' "B1: a late flash after the restorer (rc $R1): $(tr "\n" "|" < "$PHONE/journal")"
+check '[ $R1 = 0 ] && { jcancelled f9 || jr "^f9 failed flash superseded$"; } && ! jr "^f9 start" && [ "$(rec)" = $RESTORE ] && [ "$(ev dd-flash-start)" = 0 ]' "B1: a late flash after the restorer (rc $R1): $(tr "\n" "|" < "$PHONE/journal")"
 T=rah-pending; setup rah-pending; echo $IMG > "$PHONE/RECOVERY"
-printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s\nx1 requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"; rah
+printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s - -\nx1 requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"; rah
 check '[ $RC = 3 ] && has "reboot x1 requested on this boot" && [ "$(ev dd-restore-start)" = 0 ]' "a reboot requested on this boot (rc $RC)"
 rah --accept-unfinished x1
 check '[ $RC = 3 ] && has "it cannot be accepted, only a new boot ends it: restore-after-hang.sh --reboot-first x1" && [ "$(ev dd-restore-start)" = 0 ]' "B2: --accept-unfinished overrides a requested reboot (rc $RC)"
@@ -895,10 +1143,10 @@ check '[ $RC = 3 ] && has "does not name a reboot requested on this boot" && ! g
 rah --reboot-first x1
 check '[ $RC = 0 ] && has "new boot .* (was $BOOT0)" && before "rebooted system" dd-restore-start && [ "$(rec)" = $RESTORE ] && jr "^x1 confirmed reboot-recovery " && jr " requested reboot-system $BOOT0" && jr " confirmed reboot-system "' "--reboot-first (rc $RC): $(tr "\n" " " < "$PHONE/events")"
 T=rah-reboot-ignored; setup rah-reboot-ignored; echo $IMG > "$PHONE/RECOVERY"; echo noop > "$PHONE/sys_reboot_mode"
-printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s\nx1 requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
+printf 'x1 dispatched reboot-recovery %s\nx1 start reboot-recovery 999999 %s - -\nx1 requested reboot-recovery %s\n' $BOOT0 $BOOT0 $BOOT0 >> "$PHONE/journal"
 RWAIT=4 rah --reboot-first x1
 check '[ $RC = 3 ] && has "no new boot within 15 min after the normal reboot" && [ "$(ev dd-restore-start)" = 0 ] && [ "$(rec)" = $IMG ]' "a normal reboot that did not happen (rc $RC)"
-T=rah-unfinished; setup rah-unfinished; echo abcd > "$PHONE/RECOVERY"; printf 'i0 init %s\nx2 dispatched flash %s\nx2 start flash 999999 %s\n' $BOOTX $BOOTX $BOOTX > "$PHONE/journal"; rah
+T=rah-unfinished; setup rah-unfinished; echo abcd > "$PHONE/RECOVERY"; printf 'i0 init %s\nx2 dispatched flash %s\nx2 start flash 999999 %s 1111111111111111111111111111111111111111111111111111111111111111 -\n' $BOOTX $BOOTX $BOOTX > "$PHONE/journal"; rah
 check '[ $RC = 3 ] && has "x2 flash started on an earlier boot" && [ "$(ev dd-restore-start)" = 0 ]' "an unfinished write from another boot (rc $RC)"
 rah --accept-unfinished wrong-id
 check '[ $RC = 3 ] && has "does not name an unfinished write"' "a wrong id accepted (rc $RC)"
@@ -910,8 +1158,51 @@ disp s1 flash; rah --status
 check '[ $RC = 3 ] && has "status: NOT clear (journal dispatched" && [ "$(wc -l < "$PHONE/journal")" = 2 ]' "--status with an open dispatch (rc $RC)"
 rah --status extra
 check '[ $RC = 3 ] && has "usage: restore-after-hang.sh"' "--status with an argument (rc $RC)"
-T=rah-trial-running; setup rah-trial-running; mkdir -p "$PHONE/x"; printf 'sleep 20\n' > "$PHONE/x/run-trial.sh"
-bash "$PHONE/x/run-trial.sh" & p=$!; sleep 0.5; rah; kill $p 2>/dev/null; wait $p 2>/dev/null
-check '[ $RC = 3 ] && has "a run-trial.sh / modem-m1-run.sh is still running"' "restorer while a trial runs (rc $RC)"
+# ---- (R18 A, S101) one owner per phone on the PC ---------------------------------------------
+T=s101-owner; setup s101-owner; holdowner 60; go
+check '[ $RC = 1 ] && has "refused: another tool owns the phone on this PC" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: a second controller touched the phone (rc $RC): $(head -3 "$PHONE/calls.log" | tr "\n" " ")"
+echo abcd > "$PHONE/RECOVERY"; rah
+check '[ $RC = 3 ] && has "refused: another tool owns the phone on this PC" && ! grep -q "^\[" "$PHONE/calls.log" && [ "$(rec)" = abcd ]' "S101: the restorer ran beside the owner (rc $RC)"
+unhold; echo $RESTORE > "$PHONE/RECOVERY"; go
+check '[ $RC = 0 ] && lastv ok' "the owner lock not free once its holder ended (rc $RC)"
+# the ownership is inherited only with the owner's token, while the owner's keeper holds the lock,
+# by a process its owner started (fake-owner.sh stands in for the wrapper: it takes the ownership
+# and runs the given command as its child)
+T=s101-token; setup s101-token
+cat > "$W/fake-owner.sh" <<'EOF'
+log() { :; }; A=/bin/false; . "$1/rt-journal.sh"; shift
+rtj_own fake-wrapper || exit 9
+# FAKE_KILL_KEEPER=1: its keeper dies first (the lock is free although the owner still runs)
+[ "${FAKE_KILL_KEEPER:-0}" = 1 ] && { kill -KILL "$RTJ_KEEPER"; wait "$RTJ_KEEPER" 2>/dev/null; sleep 0.5; }
+"$@"
+EOF
+env $(renv) bash "$W/fake-owner.sh" "$SRC" bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?
+check '[ $RC = 0 ] && lastv ok' "S101: the ownership not inherited by the owner's child (rc $RC): $(tail -2 "$PHONE/out" | tr "\n" " ")"
+ownerfree; : > "$PHONE/calls.log"
+env $(renv) bash "$W/fake-owner.sh" "$SRC" env RT_OWNER_TOKEN=other-tok bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?
+check '[ $RC = 1 ] && has "refused: another tool owns the phone" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: a foreign token accepted (rc $RC)"
+ownerfree; : > "$PHONE/calls.log"
+env $(renv) bash "$W/fake-owner.sh" "$SRC" sleep 20 > /dev/null 2>&1 & FO=$!
+for i in $(seq 1 50); do [ -s "$PHONE/pc-owner.lock.owner" ] && ! ownerfree 2>/dev/null && break; sleep 0.1; done
+env $(renv) RT_OWNER_TOKEN="$(cat "$PHONE/pc-owner.lock.owner")" bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?
+kill $FO 2>/dev/null; wait $FO 2>/dev/null
+check '[ $RC = 1 ] && has "refused: another tool owns the phone" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: the owner's token accepted from a process the owner did not start (rc $RC)"
+ownerfree; : > "$PHONE/calls.log"
+env $(renv) RT_OWNER_TOKEN="$(cat "$PHONE/pc-owner.lock.owner")" bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?
+check '[ $RC = 1 ] && has "refused: another tool owns the phone" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: a stale token accepted after its owner ended (rc $RC)"
+ownerfree; : > "$PHONE/calls.log"
+env $(renv) FAKE_KILL_KEEPER=1 bash "$W/fake-owner.sh" "$SRC" bash "$RT" "$TD" 3 "$W/cap.ps1" > "$PHONE/out" 2>&1; RC=$?
+check '[ $RC = 1 ] && has "refused: another tool owns the phone" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: the ownership inherited while nobody held the lock (rc $RC)"
+# the owner's child keeps the ownership after the owner itself is gone (killed): nobody else can start
+env $(renv) bash "$W/fake-owner.sh" "$SRC" bash -c 'log() { :; }; A=/bin/false; . "$0/rt-journal.sh"; rtj_own child && touch "$PHONE/child-owns" && sleep 15; touch "$PHONE/child-done"' "$SRC" > /dev/null 2>&1 & FO=$!
+waitfor "$PHONE/child-owns" 100; kill -KILL $FO 2>/dev/null; wait $FO 2>/dev/null; sleep 1.5; : > "$PHONE/calls.log"
+rah; R1=$RC
+check '[ $R1 = 3 ] && has "refused: another tool owns the phone" && ! grep -q "^\[" "$PHONE/calls.log"' "S101: the lock released while the owner's child still ran (rc $R1)"
+waitfor "$PHONE/child-done" 300; check 'ownerfree' "S101: the lock not released after the owner and its child ended"
+# S101: a competing flash dispatched during the staged-image cleanup: the final verdict, taken
+# after every cleanup, does not verify it
+T=s101-race-cleanup; setup s101-race-cleanup; R4=4444444444444444444444444444444444444444444444444444444444444444
+echo $R4 > "$PHONE/racesrc"; touch "$PHONE/race_on_cleanup"; go
+check '[ $RC = 3 ] && grep -q "^cf done flash $R4" "$PHONE/journal" && ! has "RECOVERY restored (verified" && lastv armed' "S101: verified although a competing flash ran in the cleanup (rc $RC): $(tail -2 "$PHONE/out" | tr "\n" " ")"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi

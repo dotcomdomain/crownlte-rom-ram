@@ -1,16 +1,22 @@
 #!/bin/bash
-# Mutation check of run-trial-test.sh (round 17, 17b): each mutant of run-trial.sh, restore-after-hang.sh,
+# Mutation check of run-trial-test.sh (round 17, 17b, 18): each mutant of run-trial.sh, restore-after-hang.sh,
 # rt-journal.sh or rt-op.sh (a safety-relevant line removed or weakened) must make the test fail.
 # The unmutated test must pass first. Mutants run JOBS at a time (default 6); (R17b) each stops at
 # its first failing check (RT_STOP_AT_FAIL).
+# (R18 S110) Each mutant's result is classified: KILLED-ASSERT (a check of the test failed: a
+# "FAIL [" line), KILLED-WATCHDOG (the per-mutant watchdog, 2400 s, ended the test), SURVIVED (the
+# test passed), HARNESS (the test ended non-zero without a failed check: an ABORT, a crash, a syntax
+# error). Only the first two count as killed; any HARNESS result fails the run. A mutant that does
+# not change its file, or does not parse, is BROKEN (and fails the run as well).
 # usage: run-trial-mutants.sh <dir with the scripts and the test> <empty workdir>
+#   (MUT_ONLY="<name> ...": prepare and run only those mutants, for a re-check)
 # Prints "run-trial-mutants: <killed>/<total> killed"; exit 1 unless all.
 set -u
 SRC=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
 JOBS=${JOBS:-6}
-FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh"
+FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh capture-launcher.ps1"
 mkdir -p "$W/baseline"; for f in $FILES; do cp "$SRC/$f" "$W/baseline/"; done
 bash "$W/baseline/run-trial-test.sh" "$W/baseline" "$W/baseline/tw" > "$W/baseline.log" 2>&1 ||
 	{ echo "baseline FAILS: $(tail -3 "$W/baseline.log" | tr '\n' ' ')"; exit 1; }
@@ -18,87 +24,133 @@ echo "baseline: $(tail -1 "$W/baseline.log")"
 : > "$W/list"
 mut() { # name file sed-expression: prepared now, run in parallel below
 	local name=$1 f=$2 expr=$3 d=$W/$1 g
+	[ -n "${MUT_ONLY:-}" ] && ! [[ " $MUT_ONLY " == *" $name "* ]] && return	# MUT_ONLY="<names>": only those
 	mkdir -p "$d"
 	for g in $FILES; do cp "$SRC/$g" "$d/"; done
 	sed "$expr" "$SRC/$f" > "$d/$f"
 	if cmp -s "$SRC/$f" "$d/$f"; then echo "BROKEN mutant $name: no change"; echo "$name broken" >> "$W/list"; return; fi
+	if ! bash -n "$d/$f" 2>/dev/null; then echo "BROKEN mutant $name: does not parse"; echo "$name broken" >> "$W/list"; return; fi
 	echo "$name" >> "$W/list"
 }
 R=run-trial.sh; H=restore-after-hang.sh; L=rt-journal.sh; O=rt-op.sh
-# ---- rt-op.sh: the lock ----
-mut op-no-lock $O 's#^\ttake || rej busy$#\ttake || true#'
-mut op-breaks-live-lock $O 's#^\talive "\$h" && return 1$#\t:#;s# && ! alive "\$h"; then rm -f# ; then rm -f#'
-mut op-lock-shell-only $O 's#^alive() { kill -0 "\$1" 2>/dev/null || kill -0 -- "-\$1" 2>/dev/null; }$#alive() { kill -0 "$1" 2>/dev/null; }#'
-mut op-garbage-holder-broken $O 's#^\tis_pid "\$h" || return 1$#\t:#'
-mut op-brk-forced $O 's#^\tln -s "\$\$" "\$LK.brk" 2>/dev/null || return 1$#\tln -sf "$$" "$LK.brk" 2>/dev/null || return 1#'
-# ---- rt-op.sh: admission ----
-mut op-not-dispatched-ok $O 's#^\t\[ "\$st" = D \] && \[ "\$o0" = "\$OP" \] && \[ "\$b0" = "\$ab" \] || rej not-dispatched$#\ttrue || rej not-dispatched#'
-mut op-stale-boot-ok $O 's#^\t\[ "\$ab" = "\$CB" \] || fail stale-boot$#\t:#'
-mut op-open-op-ok $O 's#^\t\tS) fail open-op ;;$#\t\tS) ;;#'
-mut op-unconfirmed-ok $O 's#\[ "\$b" = "\$CB" \] || fail unconfirmed-reboot#true || fail unconfirmed-reboot#'
-mut op-pending-admits-all $O 's#\[ "\$OP" = reboot-system \] || fail reboot-pending ;;#: ;;#'
-mut op-not-superseded $O 's#^\t\[ "\$after" = 0 \] || fail superseded$#\t:#'
-mut op-no-conflict $O 's#^\t\[ -z "\$older" \] || \[ "\$OP" = restore \] || \[ "\$OP" = reboot-system \] || fail conflict$#\t:#'
-mut op-no-cancel $O 's#^\t\tfor x in \$older; do jput .*cancelled.*$#\t\t:#'
-# ---- rt-op.sh: journal appends and the bytes written ----
-mut op-start-unchecked $O 's#^\tjput "\$NONCE start \$OP \$\$ \$CB" || { rel; exit 4; }$#\tjput "$NONCE start $OP $$ $CB" || true#'
-mut op-jput-no-sync $O 's#>> "\$J" && sync && tail -n 4#>> "$J" \&\& tail -n 4#'
-mut op-jput-no-readback $O 's#&& sync && tail -n 4 "\$J" | grep -qxF -- "\$1"; }#\&\& sync; }#'
+# ---- (R18) rt-op.sh: the kernel lock (S83, S86, S89) ----
+mut op-no-lock $O 's#^lock() { lk_=0; while ! flock -x -n 9 2>/dev/null; do#lock() { return 0; while ! flock -x -n 9 2>/dev/null; do#'
+mut op-lock-no-retry $O 's#\[ "\$lk_" -gt "\${1:-\$TAKEWAIT}" \] && return 1#return 1#'
+mut op-lockfile-unchecked $O 's#^lockfile_ok() { .*$#lockfile_ok() { :; }#'
+mut op-state-ignores-lock $O 's#^\tif lock 2; then LOCKED=1; else LOCKED=0; fi$#\tLOCKED=1#'
+mut op-admin-unlocked $O '/^admin_start() {$/,/^}$/s#^\tlock || { echo busy; end 75; }$#\t:#'
+mut op-init-unlocked $O '/^c_init() {$/,/^}$/s#^\tlock || { echo busy; end 75; }$#\t:#'
+mut op-boot-before-lock $O 's#^\tlock || { diag "\$NONCE rejected \$OP \$\$ busy"; exit 3; }$#\tcurboot; lock || { diag "$NONCE rejected $OP $$ busy"; exit 3; }#;s#^\tcurboot || { diag "\$NONCE rejected \$OP \$\$ boot-unreadable"; exit 3; }$#\t:#'
+# ---- (R18) rt-op.sh: one journal writer (S84) ----
+mut op-diag-into-journal $O 's#^diag() { printf .%s\\n. "\$\*" >> "\$DIAG" 2>/dev/null; return 0; }$#diag() { printf "%s\\n" "$*" >> "$J" 2>/dev/null; return 0; }#'
+mut op-jput-no-sync $O 's#^jput() { printf .%s\\n. "\$1" >> "\$J" || return 1; sync || return 1; #jput() { printf "%s\\n" "$1" >> "$J" || return 1; #'
+mut op-jput-no-readback $O 's#; jl=\$(tail -n 1 "\$J") || return 1; \[ "\$jl" = "\$1" \]; }$#; }#'
+# ---- (R18) rt-op.sh: admission ----
+mut op-not-dispatched-ok $O 's#^\t\[ "\$st" = D \] && \[ "\$o0" = "\$OP" \] && \[ "\$b0" = "\$ab" \] || { diag#\ttrue || { diag#'
+mut op-admit-ignored $O 's#^\t\[ -z "\$AREASON" \] || fail "\$AREASON"$#\t:#'
+mut op-open-op-ok $O 's#^\t\tS) AREASON=open-op; return 0 ;;$#\t\tS) ;;#'
+mut op-unconfirmed-ok $O 's#\[ "\$xb" = "\$a_b" \] || { AREASON=unconfirmed-reboot; return 0; }#:#'
+mut op-pending-admits-all $O 's#\[ "\$a_op" = reboot-system \] || { AREASON=reboot-pending; return 0; } ;;#: ;;#'
+mut op-not-superseded $O 's#\[ "\$aseen" = 1 \] && { AREASON=superseded; return 0; }#:#'
+mut op-no-conflict $O 's#\*) AREASON=conflict; return 0 ;; esac; fi#*) ;; esac; fi#'
+mut op-unresolved-admits-flash $O 's#^\t\[ "\$UNRES" = 1 \] && case "\$a_op" in flash|reboot-recovery) AREASON=unresolved ;; esac$#\t:#'
+# ---- (R18) rt-op.sh: the bytes written (S82, S88, S90) ----
+mut op-restore-any-source $O 's#\[ "\$OP" = flash \] || \[ "\$want" = "\$ORIG" \] || fail not-original#:#'
+mut op-no-source-check $O 's#hashof "\$PD/img" && \[ "\$HO" = "\$want" \] || pfail source-sha#:#'
 mut op-dd-from-source $O 's#dd if="\$PD/img" of=#dd if="$src" of=#'
-mut op-no-source-check $O 's#^\t\t\[ "\$have" = "\$want" \] || wfail source-sha$#\t\t:#'
-mut op-no-request-line $O 's#^\t\tjput "\$NONCE requested \$OP \$CB" || fail journal$#\t\t:#'
-# (R17b, Sol R11c e) a reboot command that started may have queued the reboot, whatever its status
-mut op-reboot-cmd-fail-closes $O 's#\[ "\$rc" = 0 \] || jput "\$NONCE rejected \$OP \$\$ reboot-cmd"#[ "$rc" = 0 ] || fail reboot-cmd#'
-mut v-failed-after-request-ok $O 's#case "\$st" in D|S) ;; Q) bad="line \$n: failed of a requested reboot"; break ;;#case "$st" in D|S|Q) ;;#'
-# ---- rt-op.sh: the validator ----
+mut op-start-unchecked $O 's#jput "\$NONCE start \$OP \$\$ \$CB \$want \$cancels" || { rm -rf "\$PD"; exit 4; }#jput "$NONCE start $OP $$ $CB $want $cancels"#'
+mut op-failed-dd-resolved $O 's#conv=fsync 2>/dev/null || unres dd#conv=fsync 2>/dev/null || fail dd#'
+mut op-sync-ignored $O 's#^\t\tsync || unres sync$#\t\tsync#'
+mut op-readback-status-ignored $O 's#^\t\thashof "\$T" || unres readback-unreadable$#\t\thashof "$T"#'
+mut op-no-request-line $O 's#^\t\tjput "\$NONCE requested \$OP \$CB" || exit 4#\t\t:#'
+mut op-reboot-cmd-fail-closes $O 's#\[ "\$rc" = 0 \] || diag "\$NONCE rejected \$OP \$\$ reboot-cmd"#[ "$rc" = 0 ] || fail reboot-cmd#'
+mut op-withdraw-started $O 's#\[ "\$st" = D \] && \[ "\$b" = "\$CB" \] || { echo "refused: \$NONCE is not a dispatch#true || { echo "refused: $NONCE is not a dispatch#'
+mut op-stale-boot-ok $O 's#^\t\[ "\$ab" = "\$CB" \] || fail stale-boot$#\t:#'
+# ---- (R18) rt-op.sh: the byte-exact validator (S85, S87) ----
+mut v-nul-ok $O 's#tr -d .\\000. < "\$SNAP" | cmp -s - "\$SNAP" || {#true || {#'
+mut v-lastbyte-ok $O 's#\[ "\$lc" = .\\n. \] || {#true || {#'
+mut v-marker-unchecked $O 's#\[ -e "\$M" \] || { JERR="the journal has no init marker"; return 1; }#:#'
+mut v-pid0-ok $O 's#^is_pid() { case "\$1" in .*0\*|#is_pid() { case "$1" in "")  return 1 ;; X|#'
+mut v-initreuse-ok $O 's#eval "S_\$id=I"; ALLIDS=" \$id"#ALLIDS=" $id"#'
+mut v-done-any-boot $O 's# && \[ "\$4" = "\$h0" \] && \[ "\$b0" = "\$LB" \] || { bad="line \$n: bad done"# \&\& [ "$4" = "$h0" ] || { bad="line $n: bad done"#'
+mut v-cancels-unchecked $O 's#\[ "\$7" = "\$wcx" \] || {#true || {#'
+mut v-start-unadmitted $O 's#\[ -z "\$AREASON" \] || { bad=#true || { bad=#'
+mut v-failed-after-start-ok $O 's#failed) \[ "\$\#" = 4 \] && \[ "\$st" = D \]#failed) [ "$\#" = 4 ] \&\& [ -n "$st" ]#'
+mut v-verified-anytime $O 's# && is_boot "\$4" && \[ "\$UNRES" = 1 \] || { bad="line \$n: bad verified"# \&\& is_boot "$4" || { bad="line $n: bad verified"#'
+mut v-unresolved-forgotten $O 's#eval "S_\$id=U; V_\$id=unresolved; X_\$id=\$4"; UNRES=1; UNRESBY=\$id#eval "S_$id=X; V_$id=unresolved; X_$id=$4"#'
+mut v-abandoned-resolves $O 's#flash|restore) eval "S_\$id=U; V_\$id=abandoned; X_\$id=\$4"; UNRES=1; UNRESBY=\$id ;;#flash|restore) eval "S_$id=X; V_$id=abandoned; X_$id=$4" ;;#'
 mut v-unknown-verb-ok $O 's#\*) bad="line \$n: unknown verb"; break ;;#*) ;;#'
 mut v-sameboot-confirm-ok $O 's# && \[ "\$4" != "\$b0" \] || { bad="line \$n: bad confirm"# || { bad="line $n: bad confirm"#'
 mut v-boot-back-ok $O 's#\*" \$1 "\*) return 1 ;;#*" $1 "*) return 0 ;;#'
-mut v-unterminated-ok $O 's#\[ -n "\$line" \] && bad="line \$((n + 1)): unterminated last line"; break#break#'
 mut v-missing-is-uninitialized $O 's#if \[ -e "\$M" \]; then JERR="the journal is missing#if false; then JERR="the journal is missing#'
 mut v-id-reuse-ok $O 's# && is_boot "\$4" && \[ -z "\$st" \] || { bad="line \$n: bad dispatch"# \&\& is_boot "$4" || { bad="line $n: bad dispatch"#'
-mut v-start-without-dispatch $O 's|start) \[ "\$#" = 5 \] && \[ "\$st" = D \] && \[ "\$3" = "\$o0" \] && is_pid "\$4" && \[ "\$5" = "\$b0" \] && |start) [ "$#" = 5 ] \&\& is_pid "$4" \&\& |'
+mut v-start-without-dispatch $O 's#start) \[ "\$\#" = 7 \] && \[ "\$st" = D \] && #start) [ "$\#" = 7 ] \&\& #'
 mut v-current-boot-earlier-ok $O 's#\[ "\$cb" = "\$LB" \] || { JERR="the current boot appears before a later boot"; return 1; }#:#'
-mut v-cancel-by-anything $O 's#\[ "\$cs" = S \] && \[ "\$co" = restore \] || {#true || {#'
 mut v-dispatch-not-open $O 's#D) \[ "\$b" = "\$cb" \] && { jq=1;#D) false \&\& { jq=1;#'
-mut v-scan-state-kept $O 's#^	for id in \$ALLIDS; do unset .*$#	:#'
-mut v-running-ignored $O 's#elif alive "\$p"; then jr=1;#elif false; then jr=1;#'
+mut v-scan-state-kept $O 's#^\tfor id in \$ALLIDS; do unset .*$#\t:#'
+# ---- (R18) rt-op.sh: verify ----
+mut op-verify-not-clear-ok $O 's#case "\$JSTATE" in clear|unresolved) ;; \*)#case "$JSTATE" in *) ;; clear)#'
+mut op-verify-no-compare $O 's#^\tif \[ "\$JSTATE" = clear \] && \[ "\$got" = "\$want" \]; then echo ok; end 0; fi$#\techo ok; end 0#'
+mut op-verify-gen-constant $O 's#JOK=1; JGEN="\$n \$jl"#JOK=1; JGEN=1#'
+mut op-verify-read-unlocked $O 's#^\thashof "\$T" || { echo "refused: RECOVERY could not be read"; end 3; }$#\tflock -u 9; hashof "$T" || { echo "refused: RECOVERY could not be read"; end 3; }#'
+mut op-verify-resolves-without-id $O 's#\[ "\$want" = "\$ORIG" \] && \[ -n "\$NONCE" \] || { echo "refused: the slot is unresolved#true || { echo "refused: the slot is unresolved#'
 # ---- rt-journal.sh ----
-mut hash-rc-ignored $L '/^\to=\$(rtj_adb 60 shell .su -c .sha256sum/s# || return 1$##'
+mut hash-rc-ignored $L '/^\trtj_adb 60 shell "su -c .sha256sum/s# || return 1$##'
 mut own-readback-skipped $L 's#^\t\t\t\trtj_verify "\$cb" "\$RTJ_SHA"; vr=\$?$#\t\t\t\tvr=0#'
 mut dispatch-failure-ignored $L '/rtj_admin dispatch "\$id" "\$op" "\$cb" ||/s#|| {.*$#|| true#'
-mut write-mode-allows-dispatch $L 's#^\t\t\t\[ "\$mode" = restore \] && return 0$#\t\t\treturn 0#'
+mut write-mode-allows-dispatch $L 's#^\t\t\t\[ "\$mode" = restore \] || \[ "\$mode" = reboot-system \] && return 0$#\t\t\treturn 0#'
 mut pending-allows-all $L 's#^\t\t\t\[ "\$mode" = reboot-system \] && return 0$#\t\t\treturn 0#'
-mut final-not-clear $L 's#^rtj_final() { rtj_verify "\$1" "\$RTJ_RESTORE"; }$#rtj_final() { RTJ_HASH=$(rtj_recovery_sha); [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }#;s#if \[ "\$RTJ_STATE" = clear \] && rtj_final "\$cb"; then#if rtj_final "$cb"; then#'
-# ---- (R17b) the fenced verification (Sol R11 #1) ----
-mut lib-final-unfenced $L 's#^rtj_final() { rtj_verify "\$1" "\$RTJ_RESTORE"; }$#rtj_final() { RTJ_HASH=; rtj_state "$1" \&\& [ "$RTJ_STATE" = clear ] \&\& RTJ_HASH=$(rtj_recovery_sha) \&\& [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }#'
+mut final-not-clear $L 's#^rtj_final() { rtj_verify "\$1" "\$RTJ_RESTORE" fin; }$#rtj_final() { RTJ_HASH=$(rtj_recovery_sha); [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }#'
+mut lib-final-unfenced $L 's#^rtj_final() { rtj_verify "\$1" "\$RTJ_RESTORE" fin; }$#rtj_final() { RTJ_HASH=; rtj_state "$1" \&\& [ "$RTJ_STATE" = clear ] \&\& RTJ_HASH=$(rtj_recovery_sha) \&\& [ "$RTJ_HASH" = "$RTJ_RESTORE" ]; }#'
+mut lib-final-no-resolve $L 's#^rtj_final() { rtj_verify "\$1" "\$RTJ_RESTORE" fin; }$#rtj_final() { rtj_verify "$1" "$RTJ_RESTORE"; }#'
 mut lib-no-gen-compare $L 's#^\t\tif \[ "\$g1" != "\$RTJ_VGEN" \]; then#\t\tif false; then#'
-mut lib-no-second-check $L '/^\t\trh=\$(rtj_recovery_sha)$/{n;d}'
+mut lib-no-second-check $L '/^\t\trtj_hashv "\$RTJ_SLOT"; rh=\$RTJ_HV$/{n;d}'
 mut lib-no-own-read $L 's#^\t\t\[ "\$rh" = "\$want" \] || {.*$#\t\t:#'
 mut lib-unverified-uncertain $L 's#^\t\t\t\t\[ "\$vr" = 1 \] && { RTJ_FAIL=unverified; return 1; }$#\t\t\t\t:#'
-mut op-verify-no-lock $O '/^verify)$/,/^exec)$/s#^\ttake || { echo "busy"; end 75; }$#\t:#'
-mut op-verify-not-clear-ok $O 's#^\tif \[ "\$JSTATE" != clear \]; then$#\tif false; then#'
-mut op-verify-no-compare $O 's#^\tif is_sha "\$got" && \[ "\$got" = "\$want" \]; then echo ok; end 0; fi$#\techo ok; end 0#'
-mut op-verify-gen-constant $O 's#^\tJGEN="\$n \$jl"$#\tJGEN=1#'
-mut op-verify-read-unlocked $O '/^verify)$/,/^exec)$/{s#^\tgot=\$(sha256sum "\$T" | cut -c1-64)$#\trel; got=$(sha256sum "$T" | cut -c1-64)#}'
-mut rt-preflight-unfenced $R 's#^rtj_verify "\$BOOT0" "\$RESTORE" || {#[ "$(rtj_recovery_sha)" = "$RESTORE" ] || {#'
+mut lib-ignores-rejected-dispatch $L 's#^\t\t\tdispatched) _rtj_refused "\$op" "\$id" "\$cb" "\$src \$sha" "\$rest" && return 1 ;;$#\t\t\tdispatched) ;;#'
+mut lib-ignores-rejected-reboot $L 's#^\t\t\tdispatched) _rtj_refused "\$op" "\$id" "\$cb" "" "\$rest" && return 1 ;;$#\t\t\tdispatched) ;;#'
+mut lib-no-relaunch $L 's#if \[ "\${_RTJ_RL:-0}" -lt "\$RTJ_RELAUNCH" \]; then#if false; then#'
+mut lib-no-withdraw $L 's#^\trtj_admin withdraw "\$id" "\$cb" || return 1$#\ttrue || return 1#'
+mut lib-admin-short $L 's#^RTJ_ADMINWAIT=\${RTJ_ADMINWAIT:-200}$#RTJ_ADMINWAIT=${RTJ_ADMINWAIT:-5}#'
+# (R18 S104) the readiness deadline in every state; a signal after the dispatch launches nothing;
+# adb calls waited for interruptibly
+mut lib-ready-deadline-running-only $L 's#^\t\t\[ "\$it" -gt 0 \] && \[ "\$SECONDS" -ge "\$dl" \] && {#\t\tfalse \&\& {#'
+mut lib-launch-after-signal $L 's#^\t_rtj_stopped "after the dispatch of \$id \$op, before its launch (the dispatch stays open: a restore cancels it)" && return 2$#\t:#'
+mut lib-adb-foreground $L 's#^rtj_adb() { local t=\$1 p; shift; \[ "\$t" -lt 1 \] && return 124; timeout -k 5 "\$t" "\$A" \${RTJ_S:+-s "\$RTJ_S"} "\$@" & p=\$!; rtj_wait "\$p"; }$#rtj_adb() { local t=$1; shift; [ "$t" -lt 1 ] \&\& return 124; timeout -k 5 "$t" "$A" ${RTJ_S:+-s "$RTJ_S"} "$@"; }#'
+# (R18 A) the owner lock: an inherited ownership needs the owner's token AND its held lock
+mut own-token-unchecked $L 's#^\t\t\[ "\$(cat "\$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "\$RT_OWNER_TOKEN" \] || return 1$#\t\t:#'
+mut own-lock-unchecked $L 's#^\t\t_rtj_lockprobe 2>/dev/null && return 1\t.*$#\t\t:#'
+mut own-parent-unchecked $L 's#^\t\tgrep -qx "\$PPID" "\$RTJ_OWNER_LOCK.pids" 2>/dev/null || return 1\t.*$#\t\t:#'
+mut own-keeper-no-lock $L 's#^flock(\$f, LOCK_EX | LOCK_NB) or exit 1;$#1;#'
+mut own-keeper-ignores-children $L 's#^\tif (open(my \$r, "<", \$pidf)) {.*$#\t1;#'
+mut own-no-retry $L 's#^	for try in $(seq 1 15); do$#	for try in 1; do#'
+mut own-child-not-registered $L 's#^\t\techo "\$\$" >> "\$RTJ_OWNER_LOCK.pids" || return 1$#\t\t:#'
+# (R18 C) the final verdict is the fenced verification
+mut verdict-unfenced $L 's#^\tif \[ -z "\$why" \] && rtj_final "\$cb"; then#\tif [ -z "$why" ] \&\& rtj_hashv "$RTJ_SLOT" \&\& [ "$RTJ_HV" = "$RTJ_RESTORE" ]; then RTJ_HASH=$RTJ_HV;#'
+mut rt-preflight-unfenced $R 's#^rtj_verify "\$BOOT0" "\$RESTORE" "\${RID}v" || {#[ "$(rtj_recovery_sha)" = "$RESTORE" ] || {#'
 mut rah-status-unfenced $H 's#^  if \[ "\$RTJ_STATE" = clear \] && rtj_verify "\$CB" "\$RESTORE"; then$#  if [ "$RTJ_STATE" = clear ] \&\& [ "$(rtj_recovery_sha)" = "$RESTORE" ]; then#'
-# ---- (R17b, rehearsal A2) the lock is tried again before busy ----
-mut lib-ignores-rejected-dispatch $L '/^rtj_dispatch() {/,/^}/s|^\t\t\tdispatched)\t# (R17b, A2)|\t\t\tnever)\t# (R17b, A2)|'
-mut lib-ignores-rejected-reboot $L '/^rtj_reboot() {/,/^}/s|^\t\t\tdispatched)\t# (R17b, A2)|\t\t\tnever)\t# (R17b, A2)|'
 mut rah-status-trusts-journal $H 's#^  if \[ "\$RTJ_STATE" = clear \] && rtj_verify "\$CB" "\$RESTORE"; then$#  if [ "$RTJ_STATE" = clear ]; then#'
-mut op-take-no-retry $O 's#^\t\tk=\$((k + 1)); \[ "\$k" -gt "\$TAKEWAIT" \] && return 1$#\t\treturn 1#'
 # ---- run-trial.sh: signals ----
-mut no-deferral $R 's#^  if \[ -n "\$CRIT" \]; then$#  if false; then#'
+mut no-deferral $R 's#^  if \[ -n "\$CRIT" \] || \[ "\$ONEXIT" = 1 \]; then$#  if false; then#'
 mut hup-not-trapped $R "s#^trap 'on_sig HUP' HUP\$#:#"
-mut no-stop-after-flash $R '0,/^stop_if_asked$/s/^stop_if_asked$/:/'
-# (R17b, Sol R11 #2) a signal after the reboot request: the return path, a second signal, the message
-mut sig-no-return-deferral $R 's#^if \[ "\$RRC" = 0 \]; then CRIT=return; else CRIT=; fi$#CRIT=#'
-mut sig-no-second-stop $R 's#^    if { \[ "\$CRIT" = return \] || \[ "\$CRIT" = reboot \]; } && \[ -n "\$STOPSIG" \]; then$#    if false; then#'
+mut no-stop-after-flash $R '/^\[ "\$FRC" = 1 \] && {/,/^stop_if_asked$/s/^stop_if_asked$/:/'
+# (R17b, R18 S103) after the reboot handoff: the return path; a second signal stops at once (sticky
+# through the restore and the exit), no restore and no waiting after it
+mut sig-no-return-deferral $R 's#^\[ "\$RRC" = 0 \] && CRIT=return\t.*$#CRIT=#'
 mut sig-capture-not-stopped $R 's#^if \[ -n "\$STOPSIG" \] && \[ -n "\$SUP" \] && kill -0 "\$SUP" 2>/dev/null; then$#if false; then#'
-mut sig-no-armed-message $R 's#^      log "RECOVERY MAY BE ARMED: this run was interrupted#      : "RECOVERY MAY BE ARMED: this run was interrupted#'
 mut sig-req-not-recorded $R 's#^REQ=1\t#REQ=0\t#'
-mut sig-not-consumed $R 's#^  if \[ -n "\$STOPSIG" \] && \[ "\$rc" != 2 \]#  if false \&\& [ "$rc" != 2 ]#'
+mut sig-not-sticky $R 's#^  \[ "\$REQ" = 1 \] && \[ -n "\$STOPSIG" \] && escalate "\$1"\t.*$#  [ "$REQ" = 1 ] \&\& [ -n "$STOPSIG" ] \&\& [ "$CRIT" = return ] \&\& escalate "$1"#'
+mut sig-escalate-goes-on $R '/^escalate() {$/,/^}$/s#^  exit 3$#  return#'
+mut sig-exit-trap-restores $R 's#^  \[ "\$ESC" = 1 \] && exit 3\t.*$#  :#'
+mut sig-not-consumed $R 's#^    elif \[ -n "\$STOPSIG" \]; then$#    elif false; then#'
+# (R18) a message of a signal handler during a redirected adb call reaches the terminal
+mut log-not-saved-stdout $R 's#else echo "\[\$(date +%H:%M:%S)\] \$\*" >&5; fi; }#else echo "[$(date +%H:%M:%S)] $*"; fi; }#'
+# ---- run-trial.sh: (R18 A, C) the owner, the final verdict after every cleanup ----
+mut rt-no-owner $R 's#^rtj_own run-trial || {#true || {#'
+mut rt-no-verdict $R 's#^  if \[ "\$VERDICT" = 1 \]; then$#  if false; then#'
+mut rt-verdict-rc-ignored $R 's#^    if \[ "\$vr" != 0 \]; then$#    if false; then#'
+mut rt-verdict-printed-early $R 's#LOGF=\$vf rtj_verdict#rtj_verdict#g'
+mut rt-cleanup-after-verdict $R 's#^    \[ "\$PUSHED" = 1 \] && \[ "\$ARMED" = 0 \] && ab 30 shell .*$#    :#;s#^    cat "\$vf" >&5$#    ab 30 shell "su -c '"'"'rm -f /data/local/tmp/trial-recovery.img'"'"'" > /dev/null 2>\&1; cat "$vf" >\&5#'
 # ---- run-trial.sh: the reboot, the return, launch evidence ----
 mut gone-on-first-none $R 's#\[ "\$nones" -ge 3 \] && { gone=1; break; }#[ "$nones" -ge 1 ] \&\& { gone=1; break; }#'
 mut offline-is-none $R 's#^    \*offline\*) echo offline ;;$#    *offline*) echo none ;;#'
@@ -107,30 +159,32 @@ mut boot0-unchecked $R 's#^\[\[ \$BOOT0 =~ \$BOOTID_RE \]\] || {#true || {#'
 mut bytes0-ok $R 's#^  elif \[ "\${BASH_REMATCH\[1\]}" = 0 \]; then$#  elif false; then#'
 mut probe-unchecked $R 's#^    if \[\[ \$CLINE != \*"probeSent=True"\* \]\]; then$#    if false; then#'
 mut container-record-unchecked $R 's#^    elif ! grep -aqE "crownlte-diag: ROMRAM container outer_pid=\[0-9\]+ started" "\$CAPBIN" 2>/dev/null; then$#    elif false; then#'
-mut capture-rc-ignored $R 's#^  \[ "\$CAPEXIT" = 0 \] || CAPFAIL=#  true || CAPFAIL=#'
+mut capture-rc-ignored $R 's#^  elif \[ "\$CAPEXIT" != 0 \]; then CAPFAIL=#  elif false; then CAPFAIL=#'
 mut journal-not-checked $R 's#^rtj_ready "\$BOOT0" || {#true || {#'
-mut rc2-lost $R 's#restore_recovery || { \[ "\$rc" = 2 \] || \[ "\$rc" = 6 \] || rc=3; }#restore_recovery || rc=3#'
 mut no-archive $R 's#^  \[ -e "\$D/\$f" \] && OLD="\$OLD \$f"$#  :#'
 mut serial-not-pinned $R 's#^export ANDROID_SERIAL=\${ANDROID_SERIAL:-PHONE_SERIAL}$#:#'
-# ---- run-trial.sh: the capture supervisor (S76, S77) ----
-mut sup-no-deadline $R 's#^    while kill -0 "\$cp" 2>/dev/null \&\& \[ "\$SECONDS" -lt "\$dl" \] \&\& \[ "\$stop" = 0 \]; do$#    while kill -0 "$cp" 2>/dev/null \&\& [ "$stop" = 0 ]; do#'
+# (R18 S102) a reboot op not started within the wait: withdrawn under the phone's lock before rc 4
+mut reboot-not-withdrawn $R 's#^   if \[ "\$RTJ_STARTED" = 0 \] && rtj_admin withdraw "\$NR" "\$BOOT0"; then$#   if [ "$RTJ_STARTED" = 0 ]; then#'
+mut reboot-never-refused $R 's#^   if \[ "\$RTJ_STARTED" = 0 \] && rtj_admin withdraw "\$NR" "\$BOOT0"; then$#   if false; then#'
+# ---- run-trial.sh: the capture supervisor (S76, R18 S105, S106: the job launcher) ----
+mut sup-no-deadline $R 's#^    while kill -0 "\$cp" 2>/dev/null && \[ "\$SECONDS" -lt "\$dl" \] && \[ "\$stop" = 0 \]; do$#    while kill -0 "$cp" 2>/dev/null \&\& [ "$stop" = 0 ]; do#'
 mut sup-deadline-wrong $R 's#dl=\$((t0 + SECS + CAP_MARGIN))#dl=$((t0 + 2 * SECS + CAP_MARGIN))#'
 mut sup-margin-60 $R 's#^CAP_MARGIN=15\t#CAP_MARGIN=60\t#'
 mut sup-grace-30 $R 's#^CAP_GRACE=5\t#CAP_GRACE=30\t#'
-mut sup-no-taskkill $R 's#^    \[ -n "\$w" \] && timeout -k 1 3 "\$TK" /PID "\$w" /T /F > /dev/null 2>&1$#    :#'
-mut sup-taskkill-bash-pid $R 's#^    \[ -n "\$w" \] || w=\$(winpid "\$cp").*$#    [ -n "$w" ] || w=$cp#'
-mut sup-term-root-only $R 's#^    kill -TERM \$tree 2>/dev/null$#    kill -TERM "$cp" 2>/dev/null#'
-mut sup-survivors-root-only $R 's#left=; wl=; for p in \$tree; do#left=; wl=; for p in $cp; do#'
-# (R17b, Sol R11c f) the capture's whole Windows process tree, by Windows pid
-mut sup-exit-tree-unchecked $R 's#^      if \[ -z "\$w" \] || ! wsnap; then echo "tree unknown" >> "\$SUPF"; exit 0; fi$#      echo "tree clear" >> "$SUPF"; exit 0#'
-mut sup-tree-unknown-ok $R 's#^  if \[ -n "\$CAPTREEUNK" \]; then$#  if false; then#'
-mut sup-native-ignored $R 's#^  elif \[ -n "\$CAPNATIVE" \]; then$#  elif false; then#'
-mut sup-native-no-taskkill $R 's#^      for x in \$WALIVE; do timeout -k 1 3 "\$TK" /PID "\$x" /T /F > /dev/null 2>&1; done$#      :#'
-mut sup-stop-native-unchecked $R 's#^      walive; nat=\$WALIVE$#      nat=#'
+mut sup-no-stopfile $R 's#^    : > "\$CAPSTOPF"$#    :#'
+mut sup-no-taskkill $R 's#^      timeout -k 1 3 "\$TK" /PID "\$lp" /F > /dev/null 2>&1$#      :#'
+mut sup-taskkill-tree $R 's#"\$TK" /PID "\$lp" /F#"$TK" /PID "$lp" /T /F#'
+mut sup-taskkill-unguarded $R 's#^    if kill -0 "\$cp" 2>/dev/null && \[ -n "\$lp" \]; then$#    if [ -n "$lp" ]; then#'
+mut sup-launcher-pid-ignored $R 's#read -r lp job < "\$CAPPIDF"; echo "launcher \$lp \${job:--}"#lp=; job=job; echo "launcher $lp ${job:--}"#g'
+mut sup-tree-unchecked $R 's#^  \[ "\$CAPTREE" = job-closed \] || CAPFAIL=#  true || CAPFAIL=#'
+mut sup-nojob-ok $R 's#^  if \[ "\$CAPEXIT" = 97 \]; then CAPFAIL=#  if false; then CAPFAIL=#'
 mut sup-no-isolation $R 's#^  \[ -n "\$CAPSURV" \] || return 0$#  return 0#'
 mut octal $R 's|SECS=\$((10#\$SECS))|SECS=$(($SECS))|'
+# (R18 B) the launcher: pinned, a private copy executed
+mut launcher-unpinned $R 's#^\[ "\$(sha256sum < "\$LAUNCHX" | cut -c1-64)" = "\$LAUNCHER_SHA" \] || {#true || {#'
+mut launcher-not-private $R 's#-File "\$(\$CYG -w "\$LAUNCHX")"#-File "$($CYG -w "$TOOLS/capture-launcher.ps1")"#'
 # ---- run-trial.sh: the digests (S79) ----
-mut cap-not-private $R 's#-File "\$(\$CYG -w "\$CAPX")"#-File "$($CYG -w "$CAP")"#'
+mut cap-not-private $R 's#-Script "\$(\$CYG -w "\$CAPX")"#-Script "$($CYG -w "$CAP")"#'
 mut cap-digest-unchecked $R 's#^  \[ "\$CAPH" = "\$EXPC" \] || {#  true || {#'
 mut exp-img-unchecked $R 's#^  \[ "\$H" = "\$EXPH" \] || {#  true || {#'
 mut exp-conflict-ignored $R 's#^\[ -n "\$EI" \] && \[ -n "\$EE" \] && \[ "\$EI" != "\$EE" \] && {.*$#:#'
@@ -138,7 +192,12 @@ mut exp-format-unchecked $R 's#^  \[\[ \$EXPH =~ \^\[0-9a-f\]{64}\$ \]\] || {#  
 mut exp-not-lowercased $R 's#^EI=\${4:-}; EI=\${EI,,}; #EI=${4:-}; #'
 mut staged-unchecked $R 's#^\[ "\$PH" = "\$H" \] || {#true || {#'
 # ---- restore-after-hang.sh ----
-mut rah-no-process-check $H 's#^  if \[\[ \$l =~ \$PROC_RE \]\]; then$#  if false; then#'
+# (R18 A, C, S104, S108) the owner lock, the final verdict (also after --init-journal), the handoff
+mut rah-no-owner $H 's#^rtj_own restore-after-hang || {#true || {#'
+mut rah-no-verdict $H 's#^  if \[ "\$VERDICT" = 1 \]; then$#  if false; then#'
+mut rah-init-no-verdict $H 's#^  OK=1; exit 0\t\# the final verdict (fenced) follows$#  trap - EXIT; exit 0#'
+mut rah-ok-ignored $H 's#{ \[ "\$vr" = 0 \] && \[ "\$OK" = 1 \] && \[ -z "\$STOPSIG" \]; } && exit 0#[ "$vr" = 0 ] \&\& exit 0#'
+mut rah-no-handoff $H 's#^  HANDOFF="the normal reboot .*$#  HANDOFF=#'
 mut rah-not-pinned $H 's#^RTJ_S=PHONE_SERIAL$#RTJ_S=#'
 mut rah-no-wait-bound $H 's#^  \[ "\$up" = 1 \] || {#  true || {#'
 mut rah-accepts-any-id $H 's#grep -q "\^\$ACCEPT \[a-z-\]\* unfinished " <<< "\$RTJ_ITEMS" || {#true || {#'
@@ -148,11 +207,19 @@ mut rah-status-ignores-journal $H 's#^  if \[ "\$RTJ_STATE" = clear \] && rtj_ve
 mut rah-init-over-armed $H 's#^  \[ "\$RH" = "\$RESTORE" \] || { log "refused: RECOVERY is not the normal image#  true || { log "refused: RECOVERY is not the normal image#'
 mut rah-accepts-pending $H 's#^  reboot-pending) log "RECOVERY STILL ARMED: reboot \$RTJ_WID is requested on this boot: it cannot be accepted.*$#  reboot-pending) ;;#'
 # run the prepared mutants, JOBS at a time
-grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c 'd="$1/$2"; if RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; then echo "SURVIVED $2"; touch "$d/survived"; fi' _ "$W" {}
-total=$(wc -l < "$W/list"); killed=0
+grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
+	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
+	if [ "$rc" = 0 ]; then c=SURVIVED
+	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=KILLED-WATCHDOG
+	elif grep -q "^FAIL \[" "$d/test.log"; then c=KILLED-ASSERT
+	else c=HARNESS; fi
+	echo "$c" > "$d/class"; [ "$c" = KILLED-ASSERT ] || echo "$c $2 (rc $rc): $(tail -2 "$d/test.log" | tr "\n" " " | cut -c1-200)"' _ "$W" {}
+total=$(wc -l < "$W/list"); ka=0; kw=0; sv=0; hn=0; br=0
 while read -r n rest; do
-	[ "$rest" = broken ] && continue
-	[ -e "$W/$n/survived" ] || killed=$((killed + 1))
+	[ "$rest" = broken ] && { br=$((br + 1)); continue; }
+	case "$(cat "$W/$n/class" 2>/dev/null)" in
+	KILLED-ASSERT) ka=$((ka + 1)) ;; KILLED-WATCHDOG) kw=$((kw + 1)) ;; SURVIVED) sv=$((sv + 1)) ;; *) hn=$((hn + 1)) ;;
+	esac
 done < "$W/list"
-echo "run-trial-mutants: $killed/$total killed"
-[ "$killed" = "$total" ]
+echo "run-trial-mutants: $((ka + kw))/$total killed ($ka by an assertion, $kw by the watchdog); survived $sv, harness errors $hn, broken $br"
+[ "$((ka + kw))" = "$total" ]

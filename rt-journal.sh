@@ -1,4 +1,4 @@
-# rt-journal.sh (round 17, 17b): the PC side of the RECOVERY journal. Sourced (bash) by run-trial.sh,
+# rt-journal.sh (round 17, 17b, 18): the PC side of the RECOVERY journal. Sourced (bash) by run-trial.sh,
 # restore-after-hang.sh and modem-m1-run.sh; the caller sets A (adb, the device pinned by
 # ANDROID_SERIAL or RTJ_S) and defines log().
 #
@@ -20,49 +20,158 @@
 #   reboot-pending   a reboot requested on this boot: only a new boot ends it
 #   reboot-happened  a reboot requested on an earlier boot: confirmed by this side
 #   dispatched       a dispatch of this boot without a start: only a restore ends it (cancel)
+#   unresolved       (R18) nothing open, but a write ended without proof: RECOVERY's content is
+#                    unknown until a restore is done or a verification reads the original
 #   clear            nothing open
 RTJ_OP=/data/local/tmp/rt-op.sh
 RTJ_BRIGHT=/data/local/tmp/bright-recovery.img
 RTJ_RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 RTJ_OPWAIT=${RTJ_OPWAIT:-240}	# seconds to wait for an op's end (or a running write)
 RTJ_POLL=${RTJ_POLL:-2}
+# (R18 S89) an admin call is retried while the phone's lock is busy for longer than the reboot op
+# holds it (HOLD 120 s on the phone), and a refused worker is launched again RTJ_RELAUNCH times
+RTJ_ADMINWAIT=${RTJ_ADMINWAIT:-200}
+RTJ_RELAUNCH=${RTJ_RELAUNCH:-2}
 RTJ_BOOTID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+# (R18 S104) RTJ_DEADLINE (a value of $SECONDS, set by the caller): one absolute deadline over
+# every wait of this library (readiness, op waits, busy retries, restore attempts); unset: none.
+# _rtj_dl <secs>: _RTJ_DL = now + <secs>, capped to RTJ_DEADLINE
+_rtj_dl() { _RTJ_DL=$((SECONDS + $1)); [ -n "${RTJ_DEADLINE:-}" ] && [ "$_RTJ_DL" -gt "$RTJ_DEADLINE" ] && _RTJ_DL=$RTJ_DEADLINE; return 0; }
+_rtj_late() { [ -n "${RTJ_DEADLINE:-}" ] && [ "$SECONDS" -ge "$RTJ_DEADLINE" ]; }
 RTJ_SEQ=0
+# (R18 A) the PC-side owner of the phone: one lock per device serial (held by the outermost tool
+# until its final verdict is printed; its children inherit fd 8 and RT_OWNER_TOKEN)
+RTJ_OWNER_LOCK=${RTJ_OWNER_LOCK:-/c/Users/Patrick/tools/.rt-owner-PHONE_SERIAL.lock}
 
-# one adb call, at most $1 seconds, killed 5 s after its TERM; RTJ_S adds -s <serial>
-rtj_adb() { local t=$1; shift; [ "$t" -lt 1 ] && return 124; timeout -k 5 "$t" "$A" ${RTJ_S:+-s "$RTJ_S"} "$@"; }
+# (R18 D) rtj_wait <pid>: wait for a background child, interruptibly: a trapped signal runs its
+# handler at once (a deferred one returns here and the wait goes on); the child's own status
+rtj_wait() {
+	local p=$1 rc r2
+	while :; do
+		wait "$p"; rc=$?
+		[ "$rc" -le 128 ] && return "$rc"
+		kill -0 "$p" 2>/dev/null && continue	# interrupted by a handled signal: wait on
+		wait "$p" 2>/dev/null; r2=$?
+		[ "$r2" = 127 ] && return "$rc"
+		return "$r2"
+	done
+}
+# one adb call, at most $1 seconds, killed 5 s after its TERM; RTJ_S adds -s <serial>; (R18 D) run
+# in the background and waited for interruptibly
+rtj_adb() { local t=$1 p; shift; [ "$t" -lt 1 ] && return 124; timeout -k 5 "$t" "$A" ${RTJ_S:+-s "$RTJ_S"} "$@" & p=$!; rtj_wait "$p"; }
+# _rtj_tmp: RTJ_F = a private temp file of this shell (the long calls write there, not into $(...),
+# so that the calling shell stays interruptible)
+_rtj_tmp() { [ -n "${RTJ_TMPD:-}" ] && [ -d "$RTJ_TMPD" ] || RTJ_TMPD=$(mktemp -d "${TMPDIR:-/tmp}/rtj.XXXXXXXX"); RTJ_F=$RTJ_TMPD/out.${BASHPID:-$$}; }
+rtj_cleanup() { [ -n "${RTJ_TMPD:-}" ] && [ -d "$RTJ_TMPD" ] && rm -rf "$RTJ_TMPD"; RTJ_TMPD=; return 0; }
+# (R18 S104) rtj_q <secs> <adb args...>: one bounded adb call through a temp file (the caller stays
+# interruptible: no $(...) or pipeline around the adb call): RTJ_Q = its stdout, \r removed;
+# RTJ_QE = its stderr; the call's status
+rtj_q() {
+	local rc
+	RTJ_Q=; RTJ_QE=; _rtj_tmp
+	rtj_adb "$@" > "$RTJ_F.q" 2> "$RTJ_F.qe"; rc=$?
+	RTJ_Q=$(tr -d '\r' < "$RTJ_F.q" 2>/dev/null); RTJ_QE=$(tr -d '\r' < "$RTJ_F.qe" 2>/dev/null)
+	return "$rc"
+}
+# (R18 A) rtj_own <tool>: 0 when this process owns the phone on this PC. The lock is flock(2) on
+# RTJ_OWNER_LOCK, held by a KEEPER: a small perl process that takes the lock and holds it while any
+# registered owner process lives (the outermost tool, and every child that inherited the ownership,
+# listed in RTJ_OWNER_LOCK.pids), checking every 0.5 s; when they are all gone, however they ended,
+# it exits and the kernel releases the lock. (On Git Bash (Cygwin) a lock left on an inherited
+# descriptor was lost once another process locked that descriptor and exited (measured on the PC),
+# so the lock is held by a process of its own, which nothing else locks through.)
+# A child inherits the ownership only with the owner's token (RT_OWNER_TOKEN, exported; the same in
+# RTJ_OWNER_LOCK.owner), while the lock is held, and when its parent is a registered owner process;
+# it then registers itself. 1: another tool owns the phone (or the lock cannot be had; tried for
+# 3 s, so that a keeper whose owner has just ended has let go). The keeper
+# ignores INT/HUP/TERM/QUIT (a Ctrl-C reaches the whole terminal group): only its owners' end ends it.
+_rtj_lockprobe() { perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$RTJ_OWNER_LOCK"; }
+_RTJ_KEEPER='use Fcntl qw(:flock);
+$SIG{INT} = $SIG{HUP} = $SIG{TERM} = $SIG{QUIT} = "IGNORE";
+my ($lock, $held, $owner, $pidf) = @ARGV;
+open(my $f, ">>", $lock) or exit 2;
+flock($f, LOCK_EX | LOCK_NB) or exit 1;
+open(my $p, ">", $pidf) or exit 3; print $p "$owner\n"; close $p;
+open(my $h, ">", $held) or exit 3; print $h "held\n"; close $h;
+while (1) {
+	select(undef, undef, undef, 0.5);
+	my @pids = ($owner);
+	if (open(my $r, "<", $pidf)) { while (<$r>) { chomp; push @pids, $_ if /^[0-9]+$/; } close $r; }
+	my $alive = 0;
+	for my $q (@pids) { if (kill(0, $q)) { $alive = 1; last; } }
+	exit 0 unless $alive;
+}'
+rtj_own() {
+	local tok kp i
+	if [ -n "${RT_OWNER_TOKEN:-}" ]; then
+		[ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "$RT_OWNER_TOKEN" ] || return 1
+		_rtj_lockprobe 2>/dev/null && return 1	# nobody holds the lock: a stale token
+		grep -qx "$PPID" "$RTJ_OWNER_LOCK.pids" 2>/dev/null || return 1	# not started by an owner process
+		echo "$$" >> "$RTJ_OWNER_LOCK.pids" || return 1
+		return 0
+	fi
+	# a keeper of an owner that has just ended lets go within 0.5 s: try for up to 3 s
+	_rtj_tmp; local try
+	for try in $(seq 1 15); do
+		rm -f "$RTJ_TMPD/held"
+		perl -e "$_RTJ_KEEPER" "$RTJ_OWNER_LOCK" "$RTJ_TMPD/held" "$$" "$RTJ_OWNER_LOCK.pids" < /dev/null > /dev/null 2>&1 5>&- 8>&- 9>&- &
+		kp=$!
+		for i in $(seq 1 100); do
+			[ -s "$RTJ_TMPD/held" ] && break
+			kill -0 "$kp" 2>/dev/null || break
+			sleep 0.05
+		done
+		[ -s "$RTJ_TMPD/held" ] && break
+		kill -KILL "$kp" 2>/dev/null; wait "$kp" 2>/dev/null
+		sleep 0.2
+	done
+	[ -s "$RTJ_TMPD/held" ] || return 1
+	tok="$1-$$-$RANDOM$RANDOM"
+	printf '%s\n' "$tok" > "$RTJ_OWNER_LOCK.owner" || return 1
+	RT_OWNER_TOKEN=$tok; export RT_OWNER_TOKEN
+	RTJ_KEEPER=$kp
+	return 0
+}
 # a fresh nonce for every dispatch: <prefix>_<time>_<pid>_<seq>_<random>
 rtj_nonce() { RTJ_SEQ=$((RTJ_SEQ + 1)); echo "${1}_$(date +%Y%m%d%H%M%S)_$$_${RTJ_SEQ}_$RANDOM$RANDOM"; }
-rtj_boot() { local o; o=$(rtj_adb 20 shell cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 0; o=${o//$'\r'/}; [[ $o =~ $RTJ_BOOTID_RE ]] && echo "$o"; }
-# rtj_hash <path>: its sha256 on the phone, only from a successful call and an exact answer
-rtj_hash() {
+# rtj_bootv: RTJ_BOOT = the current boot id (empty: unreadable); rtj_boot prints it
+rtj_bootv() { RTJ_BOOT=; rtj_q 20 shell cat /proc/sys/kernel/random/boot_id || return 1; [[ $RTJ_Q =~ $RTJ_BOOTID_RE ]] && RTJ_BOOT=$RTJ_Q; [ -n "$RTJ_BOOT" ]; }
+rtj_boot() { rtj_bootv && echo "$RTJ_BOOT"; return 0; }
+# rtj_hashv <path>: RTJ_HV = its sha256 on the phone, only from a successful call and an exact
+# answer; rtj_hash <path> prints it
+rtj_hashv() {
 	local o
-	o=$(rtj_adb 60 shell "su -c 'sha256sum $1'" 2>/dev/null) || return 1
-	o=${o//$'\r'/}
+	RTJ_HV=; _rtj_tmp
+	rtj_adb 60 shell "su -c 'sha256sum $1'" > "$RTJ_F" 2>/dev/null || return 1
+	o=$(cat "$RTJ_F"); o=${o//$'\r'/}
 	[[ $o =~ ^([0-9a-f]{64})\ \ (.*)$ ]] && [ "${BASH_REMATCH[2]}" = "$1" ] || return 1
-	echo "${BASH_REMATCH[1]}"
+	RTJ_HV=${BASH_REMATCH[1]}
 }
-rtj_recovery_sha() { rtj_hash /dev/block/by-name/RECOVERY; }
+rtj_hash() { rtj_hashv "$1" && echo "$RTJ_HV"; }
+RTJ_SLOT=/dev/block/by-name/RECOVERY
+rtj_recovery_sha() { rtj_hash "$RTJ_SLOT"; }
 rtj_bright_sha() { rtj_hash "$RTJ_BRIGHT"; }
 # rtj_call <secs> <rt-op.sh args...>: RTJ_OUT = its output, RTJ_RC = rt-op.sh's exit status (a
 # refusal exits non-zero); 0 only for a complete answer: the @rtj-end marker, and no timeout or kill
 # of the call (status 124 and above)
 rtj_call() {
 	local t=$1 o; shift
-	RTJ_OUT=
-	o=$(rtj_adb "$t" shell "su -c 'sh $RTJ_OP $*'" 2>/dev/null); RTJ_RC=$?
+	RTJ_OUT=; _rtj_tmp
+	rtj_adb "$t" shell "su -c 'sh $RTJ_OP $*'" > "$RTJ_F" 2>/dev/null; RTJ_RC=$?
 	[ "$RTJ_RC" -lt 124 ] || return 1
-	o=${o//$'\r'/}
+	o=$(cat "$RTJ_F"); o=${o//$'\r'/}
 	[[ $o == *$'\n'"@rtj-end" || $o == "@rtj-end" ]] || return 1
 	RTJ_OUT=${o%@rtj-end}
 }
 # rtj_admin <rt-op.sh args...>: a journal change; retried while rt-op.sh reports its lock busy
 rtj_admin() {
-	local i
-	for i in 1 2 3 4 5 6 7 8 9 10; do
+	local dl
+	_rtj_dl "$RTJ_ADMINWAIT"; dl=$_RTJ_DL
+	while :; do
 		rtj_call 30 "$@" || return 1
 		[[ $RTJ_OUT == *$'\n'busy$'\n'* || $RTJ_OUT == busy$'\n'* ]] || break
-		sleep "$RTJ_POLL"
+		[ "$SECONDS" -ge "$dl" ] && break
+		sleep "$RTJ_POLL" & rtj_wait $!
 	done
 	[[ $RTJ_OUT == *ok$'\n' ]]
 }
@@ -70,27 +179,32 @@ rtj_admin() {
 rtj_ensure_op() {
 	local want
 	want=$(sha256sum < "$1" | cut -c1-64)
-	[ "$(rtj_hash "$RTJ_OP")" = "$want" ] && return 0
+	rtj_hashv "$RTJ_OP" && [ "$RTJ_HV" = "$want" ] && return 0
 	rtj_adb 60 push "$2" "$RTJ_OP" >/dev/null 2>&1
-	[ "$(rtj_hash "$RTJ_OP")" = "$want" ]
+	rtj_hashv "$RTJ_OP" && [ "$RTJ_HV" = "$want" ]
 }
 
-# (R17b) _rtj_vcall <boot> <sha256>: one rt-op.sh verify (retried while its lock is busy).
+# (R17b) _rtj_vcall <boot> <sha256> [<id>]: one rt-op.sh verify (retried while its lock is busy;
+# (R18) with an <id> it may resolve an unresolved slot that reads the original).
 # 0 verified (RTJ_VGEN: the journal's generation); 1 answered, not verified (RTJ_WHY; RTJ_STATE:
 # the journal's state; RTJ_VREC: RECOVERY as rt-op.sh read it); 2 no complete answer.
 _rtj_vcall() {
-	local i l st= gen= rec= res=
-	RTJ_VGEN=; RTJ_VREC=
-	for i in 1 2 3 4 5 6 7 8 9 10; do
-		rtj_call 90 verify "$1" "$2" || { RTJ_STATE=unreadable; RTJ_WHY="no complete answer from rt-op.sh verify"; return 2; }
+	local l st= gen= rec= res= dl
+	_rtj_dl "$RTJ_ADMINWAIT"; dl=$_RTJ_DL
+	RTJ_VGEN=; RTJ_VREC=; RTJ_UNRES=0
+	while :; do
+		rtj_call 90 verify "$1" "$2" ${3:+"$3"} || { RTJ_STATE=unreadable; RTJ_WHY="no complete answer from rt-op.sh verify"; return 2; }
 		[[ $RTJ_OUT == *$'\n'busy$'\n'* || $RTJ_OUT == busy$'\n'* ]] || break
-		sleep "$RTJ_POLL"
+		[ "$SECONDS" -ge "$dl" ] && break
+		sleep "$RTJ_POLL" & rtj_wait $!
 	done
 	while IFS= read -r l; do
 		case "$l" in
 		"state "*) st=${l#state } ;;
 		"gen "*) gen=${l#gen } ;;
 		"recovery "*) rec=${l#recovery } ;;
+		"slot unresolved "*) RTJ_UNRES=1 ;;
+		"resolved "*) RTJ_UNRES=0; log "journal: the unresolved slot was verified as the original (${l#resolved })" ;;
 		ok|mismatch|busy|"refused: "*) res=$l ;;
 		esac
 	done <<< "$RTJ_OUT"
@@ -104,20 +218,22 @@ _rtj_vcall() {
 	*) RTJ_WHY="no verdict from rt-op.sh verify"; return 2 ;;
 	esac
 }
-# (R17b) rtj_verify <boot> <sha256>: the fenced verification. 0 only when rt-op.sh verify (under
+# (R17b) rtj_verify <boot> <sha256> [<id prefix>]: the fenced verification. (R18) With an id
+# prefix, each check carries a fresh nonce, so an unresolved slot that reads the original is
+# resolved (journaled "verified") by it. 0 only when rt-op.sh verify (under
 # its lock: the journal clear, RECOVERY = <sha256>) passes, then this side's own read-back is
 # <sha256>, then rt-op.sh verify passes again with the SAME journal generation (so no op was
 # dispatched, started or ended around this side's read); RTJ_HASH = the verified hash.
 # 1: answered, not verified (RTJ_WHY, RTJ_STATE); 2: no complete or checked answer.
 # A journal that changed in between is checked again (3 times at most).
 rtj_verify() {
-	local cb=$1 want=$2 g1 rh i rc
+	local cb=$1 want=$2 pfx=${3:-} g1 rh i rc
 	RTJ_HASH=
 	for i in 1 2 3; do
-		_rtj_vcall "$cb" "$want"; rc=$?; [ "$rc" = 0 ] || return "$rc"
+		_rtj_vcall "$cb" "$want" ${pfx:+"$(rtj_nonce "$pfx")"}; rc=$?; [ "$rc" = 0 ] || return "$rc"
 		g1=$RTJ_VGEN
-		rh=$(rtj_recovery_sha)
-		_rtj_vcall "$cb" "$want"; rc=$?; [ "$rc" = 0 ] || return "$rc"
+		rtj_hashv "$RTJ_SLOT"; rh=$RTJ_HV
+		_rtj_vcall "$cb" "$want" ${pfx:+"$(rtj_nonce "$pfx")"}; rc=$?; [ "$rc" = 0 ] || return "$rc"
 		if [ "$g1" != "$RTJ_VGEN" ]; then RTJ_WHY="the phone journal changed during the verification"; continue; fi
 		[ -n "$rh" ] || { RTJ_WHY="this side's own RECOVERY read-back gave no checked answer"; return 2; }
 		[ "$rh" = "$want" ] || { RTJ_VREC=$rh; RTJ_WHY="RECOVERY reads back '$rh' (not $want)"; return 1; }
@@ -130,7 +246,7 @@ rtj_verify() {
 # RTJ_ERR, RTJ_ID (the id's line), RTJ_WID/RTJ_WOP/RTJ_WKIND (the first item). 1: no answer.
 rtj_state() {
 	local cb=$1 l b=
-	RTJ_STATE=unreadable; RTJ_ITEMS=; RTJ_ERR=; RTJ_ID=; RTJ_WID=; RTJ_WOP=; RTJ_WKIND=
+	RTJ_STATE=unreadable; RTJ_ITEMS=; RTJ_ERR=; RTJ_ID=; RTJ_WID=; RTJ_WOP=; RTJ_WKIND=; RTJ_UNRES=0; RTJ_LOCK=
 	rtj_call 60 state "$cb" ${2:+"$2"} || return 1
 	while IFS= read -r l; do
 		case "$l" in
@@ -139,22 +255,31 @@ rtj_state() {
 		"item "*) RTJ_ITEMS+="${l#item }"$'\n' ;;
 		"error "*) RTJ_ERR=${l#error } ;;
 		"id "*) RTJ_ID=${l#id } ;;
+		"slot unresolved "*) RTJ_UNRES=1 ;;
+		"lock "*) RTJ_LOCK=${l#lock } ;;
 		esac
 	done <<< "$RTJ_OUT"
 	if [ "$b" != "$cb" ]; then RTJ_ERR="the phone's boot is '${b:-unreadable}', not $cb"; RTJ_STATE=boot-changed; return 0; fi
-	case "$RTJ_STATE" in clear|dispatched|reboot-happened|reboot-pending|dead|running|unfinished|damaged|uninitialized) ;; *) RTJ_STATE=unreadable; return 1 ;; esac
+	case "$RTJ_STATE" in clear|unresolved|dispatched|reboot-happened|reboot-pending|dead|running|unfinished|damaged|uninitialized) ;; *) RTJ_STATE=unreadable; return 1 ;; esac
 	if [ -n "$RTJ_ITEMS" ]; then read -r RTJ_WID RTJ_WOP RTJ_WKIND _ <<< "$RTJ_ITEMS"; fi
 	return 0
 }
 # Make the journal ready on boot $1: wait (bounded) for a running op, close a dead one (abandon)
 # and confirm a reboot of an earlier boot. $2: write (default: an open dispatch fences), restore
 # (an open dispatch is left for the restore to cancel) or reboot-system (a reboot requested on
-# this boot is allowed). 0 ready; 2 fenced (RTJ_WHY, RTJ_FENCED=1).
+# this boot and open dispatches are allowed: (R18 S89) the device's own admission rule).
+# (R18) An unresolved slot is not an open op: it is ready, and the verification (or the device's
+# admission, which refuses a flash or reboot-recovery on it) decides. 0 ready; 2 fenced (RTJ_WHY,
+# RTJ_FENCED=1).
 rtj_ready() { RTJ_FENCED=0; _rtj_ready "$@" || { RTJ_FENCED=1; return 2; }; }
 _rtj_ready() {
-	local cb=$1 mode=${2:-write} dl=$((SECONDS + RTJ_OPWAIT)) id op kind b p
+	local cb=$1 mode=${2:-write} dl id op kind b p it=0
+	_rtj_dl "$RTJ_OPWAIT"; dl=$_RTJ_DL
 	RTJ_WHY=
 	while :; do
+		# (R18 S104) one absolute deadline for every state, not only while a write runs
+		[ "$it" -gt 0 ] && [ "$SECONDS" -ge "$dl" ] && { case $RTJ_STATE in running) RTJ_WHY="$RTJ_WID $RTJ_WOP is still running (at the deadline)" ;; *) RTJ_WHY="the phone journal is still '$RTJ_STATE' at the deadline (${RTJ_OPWAIT}s, or the caller's)" ;; esac; return 2; }
+		it=$((it + 1))
 		rtj_state "$cb" || { RTJ_WHY="the phone journal could not be read (no complete answer from rt-op.sh)"; return 2; }
 		case $RTJ_STATE in
 		damaged) RTJ_WHY="the phone journal is damaged ($RTJ_ERR): manual recovery (run sheet)"; return 2 ;;
@@ -163,7 +288,7 @@ _rtj_ready() {
 		unfinished) RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP started on an earlier boot without an end: possibly armed"; return 2 ;;
 		running)
 			[ "$SECONDS" -ge "$dl" ] && { RTJ_WHY="$RTJ_WID $RTJ_WOP is still running"; return 2; }
-			sleep "$RTJ_POLL" ;;
+			sleep "$RTJ_POLL" & rtj_wait $! ;;
 		dead)
 			while read -r id op kind b p; do
 				[ "$kind" = dead ] || continue
@@ -177,12 +302,38 @@ _rtj_ready() {
 			[ "$mode" = reboot-system ] && return 0
 			RTJ_WHY="the journal shows reboot $RTJ_WID requested on this boot: only a new boot ends it"; return 2 ;;
 		dispatched)
-			[ "$mode" = restore ] && return 0
+			[ "$mode" = restore ] || [ "$mode" = reboot-system ] && return 0
 			RTJ_WHY="the journal shows $RTJ_WID $RTJ_WOP dispatched on this boot without a start: it may still start (a restore cancels it)"; return 2 ;;
-		clear) return 0 ;;
+		clear|unresolved) return 0 ;;
 		*) RTJ_WHY="the phone journal state is '$RTJ_STATE'"; return 2 ;;
 		esac
 	done
+}
+# (R18 S104) _rtj_stopped <where>: a signal is pending (the caller's STOPSIG) and this op is not a
+# restore the caller must still run (RTJ_NOSTOP=1): nothing new is dispatched or launched
+_rtj_stopped() { [ -n "${STOPSIG:-}" ] && [ "${RTJ_NOSTOP:-0}" != 1 ] || return 1; RTJ_WHY="stopped by a signal $1"; return 0; }
+# _rtj_launch "<exec args>": one detached rt-op.sh exec on the phone
+_rtj_launch() { rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP exec $1 </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1; }
+# (R18 S89) _rtj_refused <op> <id> <boot> <src sha> <"rejected=<n> last=<reason>">: the dispatch of
+# <id> has not started and its worker was refused (the phone's non-authoritative diagnostics).
+# Launched again (RTJ_RELAUNCH times); after that the dispatch is withdrawn under the phone's lock,
+# so it can never run: 0 (RTJ_FAIL=rejected-<reason>). 1: go on waiting (relaunched, or the
+# withdrawal refused because it started meanwhile).
+_rtj_refused() {
+	local op=$1 id=$2 cb=$3 args=$4 rest=$5 n
+	n=${rest#rejected=}; n=${n%% *}
+	[[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt "${_RTJ_SEEN:-0}" ] || return 1
+	_RTJ_SEEN=$n
+	if [ "${_RTJ_RL:-0}" -lt "$RTJ_RELAUNCH" ]; then
+		_RTJ_RL=$((${_RTJ_RL:-0} + 1))
+		log "journal: the worker of $id $op was refused (${rest#* }): launching it again ($_RTJ_RL of $RTJ_RELAUNCH)"
+		_rtj_launch "$op $id $cb${args:+ $args}"
+		return 1
+	fi
+	rtj_admin withdraw "$id" "$cb" || return 1
+	RTJ_FAIL=rejected-${rest##*last=}
+	RTJ_WHY="$id $op: its worker was refused ($rest) $((RTJ_RELAUNCH + 1)) times; withdrawn on the phone (it can never run)"
+	return 0
 }
 # rtj_dispatch <op> <id> <boot> <mode> [<src> <sha256>]: one op, journaled ("dispatch") before
 # its launch, run by rt-op.sh exec. 0: done and verified (rtj_verify: fenced, with this side's
@@ -194,13 +345,15 @@ _rtj_ready() {
 # verification (RTJ_STARTED=1 if it started).
 rtj_dispatch() {
 	local op=$1 id=$2 cb=$3 mode=$4 src=${5:-} sha=${6:-} dl s vr
-	RTJ_SHA=; RTJ_FAIL=; RTJ_STARTED=0; RTJ_LAUNCHED=0; RTJ_WHY=
+	RTJ_SHA=; RTJ_FAIL=; RTJ_STARTED=0; RTJ_LAUNCHED=0; RTJ_WHY=; _RTJ_SEEN=0; _RTJ_RL=0
 	rtj_ready "$cb" "$mode" || return 2
+	_rtj_stopped "before the dispatch of $id $op" && return 2
 	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
+	_rtj_stopped "after the dispatch of $id $op, before its launch (the dispatch stays open: a restore cancels it)" && return 2
 	RTJ_LAUNCHED=1
-	rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP exec $op $id $cb $src $sha </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1
+	_rtj_launch "$op $id $cb $src $sha"
 	# the client's exit status is not used: only rt-op.sh's journal says what happened
-	dl=$((SECONDS + RTJ_OPWAIT))
+	_rtj_dl "$RTJ_OPWAIT"; dl=$_RTJ_DL
 	while :; do
 		if rtj_state "$cb" "$id" && [ -n "$RTJ_ID" ]; then
 			read -r _ s rest <<< "$RTJ_ID"
@@ -217,14 +370,13 @@ rtj_dispatch() {
 			abandoned) RTJ_STARTED=1; RTJ_WHY="$id $op was closed as abandoned"; return 3 ;;
 			requested) RTJ_STARTED=1; case "$op" in reboot-*) return 0 ;; esac ;;
 			started) RTJ_STARTED=1 ;;
-			dispatched)	# (R17b, A2) a worker refused (busy...) never runs; nothing else will run this id
-				case "$rest" in rejected=0*) ;; *) RTJ_FAIL=rejected-${rest##*last=}; RTJ_WHY="$id $op: its worker was refused ($rest) and nothing else will run it; its dispatch stays open until a restore cancels it"; return 1 ;; esac ;;
+			dispatched) _rtj_refused "$op" "$id" "$cb" "$src $sha" "$rest" && return 1 ;;
 			esac
 		elif [ "$RTJ_STATE" = boot-changed ]; then
 			RTJ_STARTED=1; RTJ_WHY="the phone's boot changed while $id $op ran"; return 3
 		fi
 		[ "$SECONDS" -ge "$dl" ] && break
-		sleep "$RTJ_POLL"
+		sleep "$RTJ_POLL" & rtj_wait $!
 	done
 	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but has no end within ${RTJ_OPWAIT}s: it may still act"
 	else RTJ_WHY="$id $op has not started within ${RTJ_OPWAIT}s: its dispatch stays open until a restore cancels it"; fi
@@ -239,12 +391,14 @@ rtj_dispatch() {
 # 2 not launched (RTJ_WHY); 3 no request within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
 rtj_reboot() {
 	local op=$1 id=$2 cb=$3 mode=$4 dl s rest
-	RTJ_FAIL=; RTJ_STARTED=0; RTJ_REQ=; RTJ_LAUNCHED=0
+	RTJ_FAIL=; RTJ_STARTED=0; RTJ_REQ=; RTJ_LAUNCHED=0; _RTJ_SEEN=0; _RTJ_RL=0
 	rtj_ready "$cb" "$mode" || return 2
+	_rtj_stopped "before the dispatch of $id $op" && return 2
 	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
+	_rtj_stopped "after the dispatch of $id $op, before its launch (the dispatch stays open: a restore cancels it)" && return 2
 	RTJ_LAUNCHED=1
-	rtj_adb 30 shell "su -c 'setsid sh $RTJ_OP exec $op $id $cb </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1
-	dl=$((SECONDS + RTJ_OPWAIT))
+	_rtj_launch "$op $id $cb"
+	_rtj_dl "$RTJ_OPWAIT"; dl=$_RTJ_DL
 	while :; do
 		if rtj_state "$cb" "$id"; then
 			[ "$RTJ_STATE" = boot-changed ] && { RTJ_REQ=boot-changed; return 0; }
@@ -254,14 +408,13 @@ rtj_reboot() {
 			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
 			cancelled) RTJ_FAIL=cancelled; return 1 ;;
 			started) RTJ_STARTED=1 ;;
-			dispatched)	# (R17b, A2) a worker refused (busy...) never runs; nothing else will run this id
-				case "$rest" in rejected=0*) ;; *) RTJ_FAIL=rejected-${rest##*last=}; RTJ_WHY="$id $op: its worker was refused ($rest) and nothing else will run it; its dispatch stays open until a restore cancels it"; return 1 ;; esac ;;
+			dispatched) _rtj_refused "$op" "$id" "$cb" "" "$rest" && return 1 ;;
 			esac
 		elif [ "$(rtj_adb 10 get-state 2>/dev/null | tr -d '\r')" != device ]; then
 			RTJ_REQ=no-answer; return 0	# the phone is going down (or gone): the transport watch decides
 		fi
 		[ "$SECONDS" -ge "$dl" ] && break
-		sleep "$RTJ_POLL"
+		sleep "$RTJ_POLL" & rtj_wait $!
 	done
 	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but journaled no request within ${RTJ_OPWAIT}s: it may still reboot"
 	else RTJ_WHY="$id $op has not started within ${RTJ_OPWAIT}s: its dispatch stays open until a restore cancels it"; fi
@@ -269,20 +422,21 @@ rtj_reboot() {
 }
 # rtj_final <boot>: 0 if RECOVERY is verified (fenced, rtj_verify) to be the normal image while
 # the journal shows nothing dispatched or open (RTJ_HASH = the verified hash)
-rtj_final() { rtj_verify "$1" "$RTJ_RESTORE"; }
+rtj_final() { rtj_verify "$1" "$RTJ_RESTORE" fin; }
 # The shared restore: RECOVERY back to the normal image, verified. The caller has checked that
 # the phone is on 4.9. $1 id prefix, $2 current boot. 0 only when the journal shows nothing open
 # and RECOVERY, read after that, is the normal image (RTJ_HASH); 3 otherwise (RTJ_WHY;
 # RTJ_UNCERTAIN=1 when a write may still act). An open dispatch is never "nothing to do": a
 # restore is written, which cancels it on the phone.
 rtj_restore() {
-	local pfx=$1 cb=$2 try rc
+	local pfx=$1 cb=$2 try rc RTJ_NOSTOP=1
 	RTJ_UNCERTAIN=0
 	for try in 1 2 3; do
+		_rtj_late && { RTJ_WHY="the deadline passed before restore attempt $try"; return 3; }
 		rtj_ready "$cb" restore || return 3
-		if [ "$RTJ_STATE" = clear ] && rtj_final "$cb"; then RTJ_WHY="RECOVERY is the normal image"; return 0; fi
+		if { [ "$RTJ_STATE" = clear ] || [ "$RTJ_STATE" = unresolved ]; } && rtj_final "$cb"; then RTJ_WHY="RECOVERY is the normal image"; return 0; fi
 		[ "$RTJ_STATE" = dispatched ] && log "journal: $(tr '\n' ' ' <<< "${RTJ_ITEMS%$'\n'}") open on this boot: a restore cancels it"
-		[ "$(rtj_bright_sha)" = "$RTJ_RESTORE" ] || { RTJ_WHY="$RTJ_BRIGHT is missing or not the normal image; not writing it (restore by hand: Odin bright-recovery.tar)"; return 3; }
+		rtj_hashv "$RTJ_BRIGHT" && [ "$RTJ_HV" = "$RTJ_RESTORE" ] || { RTJ_WHY="$RTJ_BRIGHT is missing or not the normal image; not writing it (restore by hand: Odin bright-recovery.tar)"; return 3; }
 		rtj_dispatch restore "$(rtj_nonce "${pfx}r$try")" "$cb" restore "$RTJ_BRIGHT" "$RTJ_RESTORE"; rc=$?
 		case $rc in
 		0) rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
@@ -296,5 +450,21 @@ rtj_restore() {
 	done
 	rtj_final "$cb" && { RTJ_WHY="RECOVERY restored"; return 0; }
 	RTJ_WHY="restore failed 3 times (journal $RTJ_STATE: $RTJ_WHY)"
+	return 3
+}
+# (R18 C) rtj_verdict [<what to do>]: the ONE final verdict of every entry point, printed last:
+# the fenced verification (rtj_final) on the current boot, after every cleanup. 0: "RECOVERY
+# restored (verified <sha256>)"; 3: "RECOVERY MAY BE ARMED: <why> ..." (RTJ_VERDICT_WHY), with
+# <what to do> (default: the run sheet's manual restore step).
+rtj_verdict() {
+	local cb= why= RTJ_NOSTOP=1
+	rtj_q 20 shell uname -r
+	case "$RTJ_Q" in
+	4.9.*) rtj_bootv; cb=$RTJ_BOOT; [ -n "$cb" ] || why="the 4.9 boot id is unreadable" ;;
+	*) why="the phone is not reachable on its normal 4.9 system" ;;
+	esac
+	if [ -z "$why" ] && rtj_final "$cb"; then log "RECOVERY restored (verified $RTJ_HASH)"; return 0; fi
+	RTJ_VERDICT_WHY=${why:-$RTJ_WHY}
+	log "RECOVERY MAY BE ARMED: $RTJ_VERDICT_WHY (not verified; ${1:-run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh once this tool has exited})"
 	return 3
 }
