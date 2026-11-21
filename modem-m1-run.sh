@@ -43,6 +43,11 @@
 #    overrides that rule. Refusals before the owner lock (M1_GO, pack, capture,
 #    arguments, run-trial.sh checks, the journal library, another owner) touch
 #    nothing and print "RESULT: rc=1; refused before touching the phone ...".
+#    (R18b P9) 3 only when the final verdict does not verify RECOVERY: a run-trial.sh that ended
+#    unverified (its 3) whose RECOVERY this script then restored and verified is 1. (R18b P8)
+#    run-trial.sh, run by this script, prints no verdict of its own (only "check before handing
+#    back: ..."): the wrapper's is the one verdict of the invocation. (R18b P2) The preflight
+#    refuses while Lineage's recovery updater is enabled; the verdict holds "as of the fence".
 # 6. (R11) Every adb command of this script and of run-trial.sh goes to the
 #    4.9 phone by its USB serial (ANDROID_SERIAL=PHONE_SERIAL, exported
 #    unconditionally): the trial's NCM adb that modem-m1-dumps.sh connects
@@ -72,6 +77,8 @@
 #    ONE absolute deadline (CHILDWAIT from the first signal) that also bounds
 #    this script's own restore step; then the final verdict. A SECOND signal
 #    is forwarded to run-trial.sh (which stops at once with its handoff) and
+#    (R18b P4: every forwarded signal is a TERM, since run-trial.sh runs in the
+#    background, where INT is ignored; the adb call in flight is ended too)
 #    ends this script at once: no restore, no verification, rc 3 and the
 #    "RECOVERY MAY BE ARMED" line. A signal between starting run-trial.sh and
 #    recording its pid is deferred to right after it. Every wait (adb calls,
@@ -162,9 +169,10 @@ on_sig() {
 	if [ -n "$STOPSIG" ]; then
 		# (R18 S103) the second signal: forwarded, and this script stops at once
 		ESC=1
+		rtj_kill_adb	# (R18b P5) no adb client acts after this exit
 		log "interrupted again ($1): forwarded to run-trial.sh; stopping now (no restore, no verification)"
 		if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
-			kill -"$1" "$CHILD" 2>/dev/null
+			kill -TERM "$CHILD" 2>/dev/null	# (R18b P4) TERM: a background job ignores INT
 			# run-trial.sh stops at once on its second signal and prints its handoff (bounded)
 			local dl=$((SECONDS + 10)); while kill -0 "$CHILD" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 0.2; done
 		fi
@@ -185,6 +193,7 @@ on_exit() {
 	local rc=$? vr vf
 	[ "$ESC" = 1 ] && exit 3
 	ONEXIT=1
+	rtj_kill_adb
 	[ -n "$EXDL" ] || EXDL=$((SECONDS + CHILDWAIT))
 	if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
 		# (R17 S80, R18) bounded: run-trial.sh first finishes what it has in flight
@@ -217,7 +226,8 @@ on_exit() {
 		rc=3
 		log "RESULT: rc=3; RECOVERY MAY BE ARMED (see the final verdict below)"
 	else
-		[ -n "$STOPSIG" ] && rc=$(sigrc)
+		if [ -n "$STOPSIG" ]; then rc=$(sigrc)
+		elif [ "$rc" = 3 ]; then log "exit status 1: the run ended unverified, but the final verdict verified RECOVERY"; rc=1; fi	# (R18b P9)
 		log "RESULT: rc=$rc; RECOVERY not armed (verified by the final verdict below)"
 	fi
 	cat "$vf" >&5	# the last line: the final verdict
@@ -255,6 +265,7 @@ VERDICT=1	# from here every exit ends with the final verdict
 
 # ---- preflight on the phone -----------------------------------------------------
 on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
+rtj_no_updater || { log "refused: $RTJ_WHY"; exit 1; }	# (R18b P2) nothing else rewrites RECOVERY
 rtj_bootv; PCB=$RTJ_BOOT
 [ -n "$PCB" ] || { log "the 4.9 boot id is unreadable: refusing"; exit 1; }
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "rt-op.sh could not be placed on the phone: refusing"; exit 1; }

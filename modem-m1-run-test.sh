@@ -7,6 +7,8 @@
 # in flight at this script's own RECOVERY read (race_read = the read's number). (R18, Sol R12-P) The
 # owner lock (inherited by run-trial.sh), the final verdict as the last line (S101, S108, S109), a
 # second TERM forwarded (S103), the outer deadline on run-trial.sh (S104), --make-record moved out.
+# (R18b, Sol R13-P) two INTs forwarded as TERMs (P4), exactly one final verdict per run (P8), the
+# recovery-update preflight (P2), the exit status from the final verdict alone (P9).
 # usage: modem-m1-run-test.sh <romram-src> <empty workdir>
 # Prints "modem-m1-run-test: PASS <n> checks".
 set -u
@@ -35,6 +37,7 @@ shell)
 	c="${*:2}"
 	case "$c" in
 	"cat /proc/sys/kernel/random/boot_id") cat "$P/boot" ;;
+	"getprop persist.vendor.recovery_update") cat "$P/recovery_update" 2>/dev/null || : ;;	# (R18b P2)
 	*"sha256sum /data/local/tmp/rt-op.sh"*) [ -e "$P/opsha" ] && echo "$(cat "$P/opsha")  /data/local/tmp/rt-op.sh" ;;
 	# (R17) rt-op.sh runs for real: its subcommands, and its detached launches
 	*"setsid sh /data/local/tmp/rt-op.sh exec "*)
@@ -73,7 +76,7 @@ esac
 EOF
 # the phone's tools for the mapped rt-op.sh (no reboot anywhere on its PATH)
 mkdir -p "$W/fbin" "$W/toolbin"
-for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head tr od cmp wc; do MSYS=winsymlinks:sys ln -s "$(command -v $t)" "$W/toolbin/$t"; done
+for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head tr od cmp wc stat; do MSYS=winsymlinks:sys ln -s "$(command -v $t)" "$W/toolbin/$t"; done
 # (R18) the phone's kernel lock: the host's flock or, on Git Bash, a stand-in calling flock(2)
 if command -v flock > /dev/null; then ln -s "$(command -v flock)" "$W/toolbin/flock"
 else cat > "$W/fbin/flock" <<'EOF'
@@ -91,6 +94,8 @@ fi
 printf '#!/bin/bash\nfor f; do [ -f "$f" ] || exit 1; read -r h < "$f"; echo "$h  $f"; done\n' > "$W/fbin/sha256sum"
 printf '#!/bin/bash\nfor a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_slow" ] && sleep "$(cat "$PHONE/dd_slow")"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
+printf '#!/bin/bash\nexit 0\n' > "$W/fbin/fsync"	# (R18b) toybox fsync <file>
+printf '#!/bin/bash\nexit 0\n' > "$W/fbin/blockdev"	# (R18b) toybox blockdev --flushbufs <dev>
 chmod 755 "$W/fbin/"*
 export W_FBIN=$W/fbin W_TOOLBIN=$W/toolbin BASH_BIN=$(command -v bash) MSYS=winsymlinks:sys
 # fake run-trial.sh: the lines the wrapper requires of the real one, then the mode
@@ -136,7 +141,7 @@ diesdispatched)	# (R15 B1) killed after journaling a flash dispatch whose launch
 	exit 143 ;;
 pending)	# a reboot requested on this boot
 	b=$(cat "$P/boot"); printf '%s\n' "x dispatched reboot-recovery $b" "x start reboot-recovery 999999 $b - -" "x requested reboot-recovery $b" >> "$P/journal"; exit 3 ;;
-indeterminate) cp "$P/bright" "$P/recovery"; echo "RECOVERY MAY BE ARMED: the 4.9 boot id after the return is unreadable"; exit 3 ;;	# (R18 S109) no rc 6 any more
+indeterminate) cp "$P/bright" "$P/recovery"; echo "check before handing back: RECOVERY not verified: the 4.9 boot id after the return is unreadable"; exit 3 ;;	# (R18 S109) no rc 6 any more
 nostart) cp "$P/bright" "$P/recovery"; exit 0 ;;	# restored, but no START in the capture
 noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did not change"; exit 4 ;;	# restored, did not run
 capfail) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: capture script exited 1"; exit 5 ;;	# restored, not captured
@@ -147,9 +152,9 @@ ignoreterm-clean) cp "$P/bright" "$P/recovery"; trap '' TERM; touch "$P/rt_runni
 restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
 back_on_trial_kernel) echo 6.12.0-crownlte > "$P/kernel"; echo "RECOVERY STILL ARMED: not on 4.9"; exit 3 ;;
 noreturn) rm -f "$P/online"; echo "RECOVERY STILL ARMED: phone not reachable over adb"; exit 3 ;;
-hang) [ -e "$P/in_recovery" ] && echo 6.12.0-crownlte > "$P/kernel"; touch "$P/rt_running"; sleep 60 & wait $! ;;
+hang) [ -e "$P/in_recovery" ] && echo 6.12.0-crownlte > "$P/kernel"; touch "$P/rt_running"; sleep 60 & wait $!; touch "$P/rt_natural_end" ;;	# (R18b) killed by the stop: no natural end
 twostage)	# (S103) the first TERM is deferred (restored later), the second stops it at once with a handoff
-	trap 'if [ -e "$P/got1" ]; then echo "RECOVERY MAY BE ARMED: stopped by a second signal; restore-after-hang.sh --reboot-first rtX"; exit 3; fi; touch "$P/got1"' TERM
+	trap 'if [ -e "$P/got1" ]; then echo "handoff (stopped by a second signal): restore-after-hang.sh --reboot-first rtX"; exit 3; fi; touch "$P/got1"' TERM
 	touch "$P/rt_running"; for i in $(seq 1 60); do sleep 1 & wait $!; done; exit 0 ;;
 esac
 EOF
@@ -184,7 +189,7 @@ mkphone() { # rt mode
 	echo "1048576 $NVSHA" > "$P/nv"
 	echo "$1" > "$P/rt_mode"
 	echo 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 > "$P/boot"
-	echo "i0 init 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0" > "$P/journal"; : > "$P/journal.init"
+	echo "i0 init 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0" > "$P/journal"; : > "$P/rt-lock"; echo "lock $(stat -c %d:%i "$P/rt-lock")" > "$P/journal.init"	# (R18b D4)
 	sed -e "s#^D=/data/local/tmp\$#D=$P#" -e "s#^J=/data/local/tmp/rt-journal2\$#J=$P/journal#" \
 	    -e "s#^M=/data/local/tmp/rt-journal2.init\$#M=$P/journal.init#" -e "s#^T=/dev/block/by-name/RECOVERY\$#T=$P/recovery#" \
 	    -e "s#^BF=/proc/sys/kernel/random/boot_id\$#BF=$P/boot#" -e "s#^PRIV=/data/local/tmp/rt-priv\$#PRIV=$P/rt-priv#" \
@@ -202,11 +207,12 @@ runw() { # $1: extra env (M1_GO=1 or empty)
 }
 runw_kill() { # $1 env, $2 signal, $3 file that shows the moment has come
 	runs0=$(nruns)
-	set -m	# job control: a background job keeps SIGINT (non-interactive shells ignore it)
-	env $(wenv) $1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 &
+	set -m	# job control: a background job keeps SIGINT; (R18b) and env resets an INT this test inherited as ignored
+	env --default-signal=INT,TERM,HUP $(wenv) $1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 &
 	local p=$! i
 	set +m
-	for i in $(seq 1 100); do [ -e "$3" ] && break; sleep 0.1; done
+	for i in $(seq 1 1800); do [ -e "$3" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done	# (R18b) up to 180 s: a slow host must not signal early
+	KMARK=$3; check '[ -e "$KMARK" ]' "the moment to signal ($KMARK) never came"
 	sleep 0.3
 	local t0=$SECONDS
 	kill -"$2" $p
@@ -219,8 +225,9 @@ patched_left() { ls "$PACK"/run-*/recovery.img >/dev/null 2>&1; }
 last() { tail -1 "$W/out"; }
 # (R18 C) res: the RESULT line (the one before the final verdict); vok / varmed: the final verdict last
 res() { grep "RESULT:" "$W/out" | tail -1; }
-vok() { last | grep -q "RECOVERY restored (verified $RESTORE)"; }
-varmed() { last | grep -q "RECOVERY MAY BE ARMED: "; }
+nverdict() { grep -c "RECOVERY restored (verified\|RECOVERY MAY BE ARMED: " "$W/out"; }
+vok() { last | grep -q "RECOVERY restored (verified $RESTORE)" && [ "$(nverdict)" = 1 ]; }
+varmed() { last | grep -q "RECOVERY MAY BE ARMED: " && [ "$(nverdict)" = 1 ]; }
 UNVERIFIED='refused before touching the phone; RECOVERY not checked by this run'
 VERIFIED_OK='RECOVERY not armed (verified by the final verdict below)'
 ARMEDR='RECOVERY MAY BE ARMED (see the final verdict below)'
@@ -250,8 +257,8 @@ check '[ "$(ndd)" = 3 ]' "dd attempts $(ndd)"
 check '! patched_left' "patched copy left"
 
 T=restore-fails-wrapper-restores; mkphone restore_fail; touch "$P/dd_works"; runw M1_GO=1
-check '[ $RC = 3 ]' "run-trial status not propagated: rc $RC"
-check '{ res | grep -qF "RESULT: rc=3; $VERIFIED_OK" && vok; }' "result line: $(last)"
+check '[ $RC = 1 ]' "(R18b P9) rc $RC: run-trial.sh ended unverified, the final verdict verified RECOVERY: 1"
+check '{ res | grep -qF "RESULT: rc=1; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
 
 T=never-returns; mkphone noreturn; runw M1_GO=1
@@ -282,7 +289,7 @@ check 'has "is missing or not the normal image; not writing it"' "not reported"
 T=terminated-during-trial; mkphone hang; touch "$P/dd_works"
 runw_kill M1_GO=1 TERM "$P/rt_running"
 check 'has "terminated (TERM)"' "TERM not reported"
-check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 s)"
+check '[ ! -e "$P/rt_natural_end" ]' "the child ran to its own end: not stopped at once (reacted after $KILLSECS s)"	# (R18b) load-independent
 check '[ $RC = 143 ]' "rc $RC"
 check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
 check '! patched_left' "patched copy left"
@@ -292,7 +299,7 @@ check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
 T=interrupted-during-trial; mkphone hang; touch "$P/dd_works"
 runw_kill M1_GO=1 INT "$P/rt_running"
 check 'has "interrupted (INT)"' "INT not reported"
-check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 s)"
+check '[ ! -e "$P/rt_natural_end" ]' "the child ran to its own end: not stopped at once (reacted after $KILLSECS s)"	# (R18b) load-independent
 check '[ $RC = 130 ]' "rc $RC"
 check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
 check '! patched_left' "patched copy left"
@@ -300,7 +307,7 @@ check '{ res | grep -qF "RESULT: rc=130; $VERIFIED_OK" && vok; }' "result line: 
 
 T=terminated-phone-on-trial-kernel; mkphone hang; touch "$P/in_recovery" "$P/dd_works"
 runw_kill M1_GO=1 TERM "$P/rt_running"
-check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 s)"
+check '[ ! -e "$P/rt_natural_end" ]' "the child ran to its own end: not stopped at once (reacted after $KILLSECS s)"	# (R18b) load-independent
 # (R17 S78) the exit status follows the final verification: not verified, so 3 (not 143)
 check '[ $RC = 3 ] && has "exit status 3: RECOVERY is not verified (this run had ended with 143)"' "rc $RC"
 check '[ "$(ndd)" = 0 ]' "restored while on the trial kernel"
@@ -438,7 +445,7 @@ check '[ $RC = 1 ] && [ $DUR -lt 60 ] && { res | grep -qF "RESULT: rc=1; $VERIFI
 T=no-library; mkphone ok; mkdir -p "$W/nolib"; runw "M1_GO=1 CROWNLTE_M1_TOOLS=$W/nolib"
 check '[ $RC = 1 ] && has "rt-journal.sh or rt-op.sh missing" && ! started' "missing journal library not refused (rc $RC)"
 T=indeterminate; mkphone indeterminate; runw M1_GO=1
-check '[ $RC = 3 ] && has "M1 run FAILED: run-trial.sh rc=3" && { res | grep -qF "RESULT: rc=3; $VERIFIED_OK" && vok; }' "(S109) run-trial.sh's rc 3 for an unreadable boot id (rc $RC): $(last)"
+check '[ $RC = 1 ] && has "M1 run FAILED: run-trial.sh rc=3" && { res | grep -qF "RESULT: rc=1; $VERIFIED_OK" && vok; }' "(S109, R18b P9) run-trial.sh's rc 3 for an unreadable boot id, then verified (rc $RC): $(last)"
 T=no-start; mkphone nostart; runw M1_GO=1
 check '[ $RC = 5 ] && has "M1 FAILED: the capture shows no" && { res | grep -qF "RESULT: rc=5; $VERIFIED_OK" && vok; }' "no START after rc 0 (rc $RC): $(last)"
 
@@ -496,10 +503,24 @@ T=s101-nv-race; mkphone ok; echo "1048576 22222222222222222222222222222222222222
 check '[ $RC = 3 ] && has "nv_data.bin changed" && varmed && ! has "RECOVERY not armed"' "S101: the preflight verification reused after the NV sampling (rc $RC): $(last)"
 # S103: a second TERM is forwarded to run-trial.sh, which stops at once; the wrapper too (no restore)
 T=s103-second-term; mkphone twostage; touch "$P/dd_works"
-env $(wenv) M1_GO=1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
-for i in $(seq 1 100); do [ -e "$P/rt_running" ] && break; sleep 0.1; done; sleep 0.3
-t0=$SECONDS; kill -TERM $WP; for i in $(seq 1 100); do [ -e "$P/got1" ] && break; sleep 0.1; done; sleep 0.3; kill -TERM $WP; wait $WP; RC=$?; D2=$((SECONDS - t0))
-check '[ $RC = 3 ] && has "interrupted again (TERM): forwarded to run-trial.sh" && has "restore-after-hang.sh --reboot-first rtX" && varmed && [ "$(ndd)" = 0 ] && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && [ $D2 -le 15 ]' "S103: the second TERM not forwarded, or the wrapper went on (rc $RC, $D2 s): $(tail -3 "$W/out" | tr "\n" " ")"
+env --default-signal=INT,TERM,HUP $(wenv) M1_GO=1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
+for i in $(seq 1 1800); do [ -e "$P/rt_running" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done; sleep 0.3	# (R18b) load-independent
+t0=$SECONDS; kill -TERM $WP; for i in $(seq 1 600); do [ -e "$P/got1" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done; sleep 0.3; kill -TERM $WP; wait $WP; RC=$?; D2=$((SECONDS - t0))
+check '[ $RC = 3 ] && has "interrupted again (TERM): forwarded to run-trial.sh" && has "restore-after-hang.sh --reboot-first rtX" && varmed && [ "$(ndd)" = 0 ] && ! has "restore step" && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null' "S103: the second TERM not forwarded, or the wrapper went on (rc $RC, $D2 s): $(tail -3 "$W/out" | tr "\n" " ")"
+# (R18b P4) two INTs: the child runs in the background (INT ignored there), so the wrapper forwards
+# each signal as a TERM; the child stops at once on its second; one verdict
+T=p4-double-int; mkphone twostage; touch "$P/dd_works"
+set -m	# job control: the wrapper keeps SIGINT (a background job of a non-interactive shell ignores it)
+env --default-signal=INT,TERM,HUP $(wenv) M1_GO=1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
+set +m
+for i in $(seq 1 1800); do [ -e "$P/rt_running" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done; sleep 0.3	# (R18b) load-independent
+t0=$SECONDS; kill -INT $WP; for i in $(seq 1 600); do [ -e "$P/got1" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done; sleep 0.3; kill -INT $WP
+wait $WP; RC=$?; D2=$((SECONDS - t0)); CHILDDEAD=$(kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && echo no || echo yes)
+check '[ $RC = 3 ] && [ "$CHILDDEAD" = yes ] && [ -e "$P/got1" ] && has "restore-after-hang.sh --reboot-first rtX" && varmed && [ "$(ndd)" = 0 ] && ! has "restore step"' "P4: two INTs through the wrapper (rc $RC, child stopped by the time the wrapper exited: $CHILDDEAD, $D2 s): $(tail -3 "$W/out" | tr "\n" " ")"
+pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
+# (R18b P2) Lineage's recovery updater enabled: refused before the trial
+T=p2-updater; mkphone ok; echo true > "$P/recovery_update"; runw M1_GO=1
+check '[ $RC = 1 ] && has "recovery update" && ! started && vok' "P2: the wrapper ran with the recovery updater enabled (rc $RC)"
 # S104: run-trial.sh as a whole is bounded (CROWNLTE_M1_TRIAL_MAX)
 T=s104-trial-max; mkphone hang; touch "$P/dd_works"; t0=$SECONDS; runw "M1_GO=1 CROWNLTE_M1_TRIAL_MAX=3"; DUR=$((SECONDS - t0))
 check '[ $DUR -lt 90 ] && has "run-trial.sh still running after 3s: stopping it" && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && vok' "S104: no outer deadline on run-trial.sh (rc $RC, $DUR s)"
