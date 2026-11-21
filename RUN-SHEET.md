@@ -1927,13 +1927,20 @@ While the phone sleeps:
        - **One final verdict, the LAST line of `run-trial.sh`'s output**: `RECOVERY restored
          (verified 8763860c…)` or `RECOVERY MAY BE ARMED: <why> (...)`. rc 2 and rc 6 are gone:
          every unverified end is rc 3 with the `RECOVERY MAY BE ARMED` line.
-     - Exit status (the last line of `run.log`, `run-trial exit <n>`; round 18):
+     - (Round 18b, 2026-11-21) Still on hold until the rehearsal has run again.
+       - `run-trial.sh` refuses while Lineage's recovery updater is enabled
+         (`persist.vendor.recovery_update`; it rewrites RECOVERY outside every lock); the verdict
+         holds "as of the fence".
+       - Exit status 3 only when the final verdict cannot verify RECOVERY: a run that ended
+         unverified but whose final verdict verified RECOVERY is 1.
+       - A second signal always stops `run-trial.sh` at once (exit 3, `RECOVERY MAY BE ARMED`).
+     - Exit status (the last line of `run.log`, `run-trial exit <n>`; round 18b):
 
        | rc | Meaning | RECOVERY |
        |---|---|---|
        | 0 | the trial ran | verified by the final verdict |
-       | 1 | refused or failed before the reboot (round 15: also a flash that did not start within the wait; the restore cancels it) | verified by the final verdict (refusals of the arguments, digests or owner touch nothing and print no verdict) |
-       | 3 | the final verdict could not verify RECOVERY (`RECOVERY MAY BE ARMED`), whatever happened before: the phone did not return, an unreadable or unchanged boot id after the return (**TRIAL INDETERMINATE**), a reboot op that may have started, a journal that cannot be read or is damaged, a second signal | possibly armed |
+       | 1 | refused or failed (before the reboot; round 18b: also a run that ended unverified, e.g. a restore that failed once, when the final verdict then verified RECOVERY) | verified by the final verdict (refusals of the arguments, digests or owner touch nothing and print no verdict) |
+       | 3 | only when the final verdict could not verify RECOVERY (`RECOVERY MAY BE ARMED`), whatever happened before: the phone did not return, an unreadable or unchanged boot id after the return (**TRIAL INDETERMINATE**), a reboot op that may have started, a journal that cannot be read or is damaged, a second signal | possibly armed |
        | 4 | the reboot request was refused definitely before the reboot command started (refused by `rt-op.sh`, or not started within the wait and withdrawn under the phone's lock) | verified by the final verdict |
        | 5 | the capture failed, timed out, lost its job object, or shows no launch evidence | verified by the final verdict |
        | 129/130/143 | interrupted (a write or the reboot request in flight is finished first; after the reboot request, the phone's return and the restore too) | verified by the final verdict |
