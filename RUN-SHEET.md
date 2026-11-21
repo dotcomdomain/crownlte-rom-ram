@@ -1759,11 +1759,18 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
        (`[fe80::1%<n>]:5555` or `169.254.42.1:5555`) is removed with `$A disconnect <that
        endpoint>` (that one only);
      - `ps -ef | grep -E "run-trial|modem-m1-run|restore-after-hang" | grep -v grep` shows
-       nothing;
+       nothing. (R18) This is a courtesy check only: the tools themselves take the PC-side
+       **owner lock** of the phone (`C:\Users\Patrick\tools\.rt-owner-<SERIAL>.lock`)
+       and refuse with `refused: another tool owns the phone on this PC` while another one holds
+       it; `run-trial.sh` inherits it from the wrapper. The lock is held by a small `perl` keeper
+       process that ends within 0.5 s of the last owner process (listed in `<lock>.pids`); a tool
+       tries for 3 s before it refuses. If a tool
+       refuses although no tool runs, check `ps -ef | grep perl` and `cat <lock>.pids` and report
+       it; do not delete the lock file;
      - in `/c/Users/Patrick/tools/trial-romram-20261104/modem-m1-r8`, `sha256sum -c SHA256SUMS`
        is OK. `modem-m1-run.sh` and `modem-m1-dumps.sh` have the sha256 that modem-1.md section 8
        lists, as do `/c/Users/Patrick/tools/run-trial.sh`, `restore-after-hang.sh`,
-       `rt-journal.sh` and `rt-op.sh`;
+       `rt-journal.sh`, `rt-op.sh` and (R18) `capture-launcher.ps1`;
      - (R14, R15) **the phone journal has nothing open:**
        `bash /c/Users/Patrick/tools/restore-after-hang.sh --status` ends with
        `status: nothing open, RECOVERY the normal image` (exit 0). It only reads.
@@ -1776,8 +1783,9 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
        - `run-trial.sh` refuses before arming otherwise. A reboot requested on an earlier boot is
          confirmed automatically. An open entry is resolved only through "M1: restore RECOVERY by
          hand".
-     - (R17) **before the first round-17 trial:**
-       - the rehearsal in `REHEARSAL-r17.md` has passed (owner approval);
+     - (R17, R18) **before the first round-17 (and round-18) trial:**
+       - the rehearsal in `REHEARSAL-r17.md`, with its round-18 changes, has passed (owner
+         approval);
        - right after a normal reboot, with RECOVERY verified normal,
          `bash /c/Users/Patrick/tools/restore-after-hang.sh --init-journal` has created the
          journal (once).
@@ -1797,44 +1805,56 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      `modem-m1-r8/run-<time>-<pid>/`, and prints `running run-trial.sh on <that dir>`.
    `run-trial.sh` (R13, R14: tested with mocks, `run-trial-test.sh`) then works through the phone
    journal (R14). **Every RECOVERY write is one phone-side operation** (`rt-op.sh`, started
-   detached), which journals `start` and then `done <hash>` or `failed <reason>` in
-   `/data/local/tmp/trial-journal`. The PC waits for that line and never trusts its adb client's
-   exit status. (R15) Before each launch the PC journals `dispatched` and reads it back;
-   `rt-op.sh` writes only under its phone-side lock while that dispatch is open, and a restore
-   cancels earlier open dispatches. In order, `run-trial.sh`:
+   detached), which journals `start` and then `done <hash>` (or, after the start, `unresolved
+   <reason>`) in `/data/local/tmp/rt-journal2`. The PC waits for that line and never trusts its
+   adb client's exit status. (R15) Before each launch the PC journals `dispatched`;
+   (R18) `rt-op.sh` writes only under its phone-side kernel lock (`flock` on
+   `/data/local/tmp/rt-lock`) while that dispatch is open, and a restore cancels earlier open
+   dispatches. In order, `run-trial.sh`:
    - does a preflight before arming: 4.9, RECOVERY `8763860c…`, bright source `8763860c…`, a
      readable 4.9 boot id, a writable journal with nothing open, and `rt-op.sh` on the phone (by
      hash);
    - stages the image, flashes it through the journal, and reads it back. (R15) A flash that has
      not started within the wait is cancelled by the restore that follows (rc 1);
    - prints `capture 720s + reboot recovery`;
-   - journals `reboot pending <boot>`, then requests the reboot. A refusal that adb gives before
-     sending anything (`error: device offline` / `no devices` / `unauthorized` / `not found`) is
-     definite: it stops the capture, restores and verifies RECOVERY, and exits 4;
-   - otherwise watches for the 4.9 transport to be gone: `none` three polls in a row. Transient
-     `offline`/`unauthorized` states do not count. If the same 4.9 boot is still there after
-     60 s, the request may still be pending: **TRIAL INDETERMINATE**, nothing is restored, the
-     journal says `reboot indeterminate`, and it exits 3. (R15) Only a new boot ends that entry
-     (`restore-after-hang.sh --reboot-first <id>`, after window 1 has exited);
    - (R17) asks the phone's `rt-op.sh` for the reboot (op `reboot-recovery`, bound to this
-     boot); the phone journals `requested` and issues the reboot itself;
-   - (R16, R17) supervises the capture from its launch: at capture-seconds + 15 s it records `capture timed out
-     after <n>s`, requests termination of the capture's process tree, waits at most 5 s more and
-     goes on (a timed-out capture is rc 5; the RECOVERY steps below are unchanged);
+     boot); the phone journals `requested` and issues the reboot itself. (R18 S102) rc 4 only
+     for a **definite** refusal before the reboot command started: `rt-op.sh` refused the op, or
+     the op had not started within the wait and was **withdrawn** under the phone's lock (then
+     it can never run). It stops the capture, restores RECOVERY and exits 4 after the final
+     verdict. An op that may have started is never "refused": TRIAL INDETERMINATE, exit 3;
+   - watches for the 4.9 transport to be gone: `none` three polls in a row. Transient
+     `offline`/`unauthorized` states do not count. If the same 4.9 boot is still there after
+     60 s, the request may still be pending: **TRIAL INDETERMINATE**, nothing is restored, and it
+     exits 3. (R15) Only a new boot ends that entry (`restore-after-hang.sh --reboot-first <id>`,
+     after window 1 has exited);
+   - (R16-R18) supervises the capture from its launch. (R18) The capture runs inside a Windows
+     **job object**: the pinned `capture-launcher.ps1` (its own sha256, checked; a private copy
+     runs) puts itself into a kill-on-close job and runs the capture in its own process, so every
+     process the capture starts dies with it. At capture-seconds + 15 s it records `capture timed
+     out after <n>s` and creates the launcher's stop file (the launcher kills itself, and its job
+     every child); if the launcher is still there 5 s later, `taskkill /PID <the Windows pid it
+     reported> /F`. A timed-out capture, a launcher without its job, or one that survives the
+     stop is rc 5 (the survivor is named; its output is judged from the snapshot at the stop);
+     the RECOVERY steps below are unchanged;
    - after the capture, requires launch evidence: `done bytes=` above 0, `probeSent=True`, and
      the device's own `ROMRAM container outer_pid=… started` record in this attempt's serial;
    - waits for 4.9 again and keeps the pstore tail. It requires a confirmed NEW 4.9 boot (a valid
-     boot id that differs from the one before) and journals `reboot confirmed`. An unreadable
-     boot id gives rc 6, and an unchanged one rc 3 (TRIAL INDETERMINATE). In both cases nothing
-     is restored;
-   - restores RECOVERY through the journal and verifies it.
+     boot id that differs from the one before); the phone's `confirmed` follows. (R18 S109) A
+     phone that does not return in time, an unreadable boot id and an unchanged one are all exit
+     3 (`RECOVERY MAY BE ARMED`); nothing is restored;
+   - restores RECOVERY through the journal;
+   - (R18) **ends with ONE final verdict, printed last**, after every cleanup (the capture
+     stopped, the journal tail kept, the staged copy removed): the fenced verification of
+     RECOVERY on the current boot, `RECOVERY restored (verified 8763860c…)` or `RECOVERY MAY BE
+     ARMED: <why> (...)`. Exit 0 only with a verified RECOVERY and a trial that ran.
    HUP/INT/TERM are deferred while a write or the reboot request is in flight. Every step that
    writes or reboots goes to `run-<...>/trial-progress.log`, and the journal's tail goes to
    `journal-tail.txt` at the end. The wrapper then:
-   - verifies RECOVERY itself, through the journal: while the journal shows something open it
-     waits (bounded) or reports RECOVERY possibly armed;
    - checks the capture for `PROBE + ROMRAM-START sent`;
-   - prints its `RESULT:` line.
+   - restores RECOVERY through the journal if it may be armed (bounded);
+   - prints its `RESULT:` line and, last, its own final verdict (the same fenced verification,
+     taken fresh; a preflight check is never reused).
    Every adb command of the wrapper and of `run-trial.sh` names the 4.9 phone
    (`ANDROID_SERIAL=<SERIAL>`) and is time-bounded (`timeout -k`). The capture is fixed:
    `romram-capture.ps1`, sha256 `ca9eeb86`.
@@ -1869,8 +1889,8 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      before Download mode, and before Odin's Start.
    - (R14 S66) **Give any of these go-aheads only after window 1 has EXITED** (`window 1 exit`
      in its log). If the phone hangs while window 1 still waits for it (up to `RETURN_SECS`,
-     420 s, after the capture), either wait for it to end with rc 2, or stop it with
-     `kill -TERM <wrapper pid>`. It finishes any write or reboot request in flight first, and the
+     420 s, after the capture), either wait for it to end (exit 3, `RECOVERY MAY BE ARMED`), or
+     stop it with `kill -TERM <wrapper pid>`. It finishes any write or reboot request in flight first, and the
      phone journal keeps the state.
    - Before Odin, read the journal tail if the phone answers adb. The state it shows carries over
      into "M1: restore RECOVERY by hand".
@@ -1884,36 +1904,45 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      - (R17b) Once the trial reboot was requested, it also stops the capture, follows the phone
        through the trial and its return, and restores RECOVERY before it stops. That can take
        the whole return wait.
-     - Send a second TERM only if it must stop at once. It then leaves RECOVERY possibly armed
-       (exit 3) and names the step: "Interrupted after the reboot request" below.
+     - Send a second TERM only if it must stop at once. (R18 S103) The wrapper forwards it to
+       `run-trial.sh`, which stops at once: the capture is told to stop (not waited for),
+       nothing more is restored or waited for, and it prints `RECOVERY MAY BE ARMED: stopped by a
+       second signal ...` with the step to take ("Interrupted after the reboot request" below,
+       with the reboot's journal id). The wrapper then stops too: exit 3, no restore, no
+       verification.
    - (R14, R15) The phone journal, not the PC, decides. If it shows a `dispatched` without a start
      or an end, a write `start` without its end, or a `reboot pending`/`indeterminate` on the
      current boot, RECOVERY counts as possibly armed. `restore-after-hang.sh` waits (bounded) for
      a write that is still running, cancels an open dispatch with its own journaled restore, and
      refuses on the rest until the state is resolved: see "M1: restore RECOVERY by hand".
-6. **Window 1's last lines decide whether RECOVERY is safe.**
-   - `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`: the trial ran, and RECOVERY
-     is the normal image again. Only this lets the verdict below start.
-   - `RESULT: rc=<n>; RECOVERY not armed (verified normal in this run)` with n ≠ 0: RECOVERY is
-     safe, but M1 failed or did not run:
-     - `M1 DID NOT RUN: run-trial.sh rc=4`: the reboot request was refused before it was sent
-       (R14: a reboot that did nothing, or an unchanged boot id, is now rc 3, TRIAL INDETERMINATE,
-       with nothing restored);
-     - `M1 FAILED: run-trial.sh rc=5`: the capture failed or shows no launch evidence, or the
-       wrapper found no `PROBE + ROMRAM-START sent`;
-     - `M1 INDETERMINATE: run-trial.sh rc=6`: the 4.9 boot id after the return was unreadable;
-       `run-trial.sh` did not restore (R14), and the wrapper verifies through the journal;
-     - rc 2: the phone did not return in time;
+6. **Window 1's LAST line decides whether RECOVERY is safe** (R18 C: the wrapper's final verdict,
+   a fresh fenced verification taken after every cleanup; the line before it is the RESULT line).
+   - Last line `RECOVERY restored (verified 8763860c…)` with `RESULT: rc=0; RECOVERY not armed
+     (verified by the final verdict below)` before it: the trial ran, and RECOVERY is the normal
+     image again. Only this lets the verdict below start.
+   - Last line `RECOVERY restored (verified 8763860c…)` with `RESULT: rc=<n>` and n ≠ 0: RECOVERY
+     is safe, but M1 failed or did not run (the reason is printed above, separately; it never
+     changes the RECOVERY verdict):
+     - rc 4, `M1 DID NOT RUN: run-trial.sh rc=4`: the reboot request was refused definitely
+       before the reboot command started (R18 S102: refused by `rt-op.sh`, or withdrawn under the
+       phone's lock before it could start);
+     - rc 5, `M1 FAILED`: the capture failed, timed out, lost its job object or shows no launch
+       evidence, or the wrapper found no `PROBE + ROMRAM-START sent`;
+     - rc 3, `M1 run FAILED: run-trial.sh rc=3`: `run-trial.sh` ended unverified (for example the
+       phone came back late), and the wrapper's own restore and verdict then verified RECOVERY;
      - rc 130/143: interrupted;
-     - rc 1: refused, for example an unstable NV.
-   - `RESULT: rc=<n>; RECOVERY MAY STILL BE ARMED ...` (including `... the phone journal shows a
-     write in flight or unfinished, or a reboot pending`), any `RECOVERY STILL ARMED` or `TRIAL
-     INDETERMINATE` line, or **no `RESULT:` line at all**: RECOVERY is possibly armed. Do not boot into recovery and do not start another
-     trial. Restore it first, after window 1 has exited ("M1: restore RECOVERY by hand").
-   - The wrapper's exit status is `run-trial.sh`'s when that failed; 3 when RECOVERY could not be
-     verified; 130/143 on INT/TERM; otherwise 0. (R17 S78) After a trial, a RESULT line that says
-     RECOVERY may still be armed always comes with exit status 3, whatever `run-trial.sh`
-     returned (logged as `run-trial.sh rc=<n>`).
+     - rc 1: refused or failed before the trial, for example an unstable NV.
+   - Last line `RECOVERY MAY BE ARMED: <why> (...)` (always with exit status 3), a last line that is
+     neither of these, or **no final verdict at all**: RECOVERY is possibly armed. Do not boot into
+     recovery and do not start another trial. Restore it first, after window 1 has exited ("M1:
+     restore RECOVERY by hand"). `TRIAL INDETERMINATE` and `RECOVERY STILL ARMED` lines above it
+     say why.
+   - A refusal before the wrapper touched the phone (M1_GO, the pack, the capture, the arguments,
+     `run-trial.sh`, the journal library, another owner) ends with `RESULT: rc=1; refused before
+     touching the phone; RECOVERY not checked by this run` and no verdict: RECOVERY is in the
+     state the previous tool's verdict reported.
+   - (R18) Exit status: 3 whenever the final verdict does not verify RECOVERY; otherwise the
+     run's own (0, 1, 3, 4, 5, 130/143). rc 2 and rc 6 no longer exist (S109).
 7. **Keep the run folder whole:**
    - `serial-ready.bin`;
    - `first-return-pmsg.bin`, the pstore tail; the CP stop lines may be only there;
@@ -1964,7 +1993,8 @@ below only when the agent says "go" for it.** The agent says go only after its t
 `dd` any more; the only other way is Odin.
 
 1. **Run** `bash /c/Users/Patrick/tools/restore-after-hang.sh`. It:
-   - refuses while a `run-trial.sh` or `modem-m1-run.sh` runs on the PC;
+   - (R18) takes the PC-side owner lock of the phone first, and refuses (exit 3, nothing touched)
+     while a `run-trial.sh`, `modem-m1-run.sh` or another `restore-after-hang.sh` holds it;
    - addresses `<SERIAL>` only, with `-s` on every call;
    - waits at most 15 min (elapsed time) for adb, then says `RECOVERY STILL ARMED ... use the
      Odin fallback` and exits 3, and waits at most 10 min for boot_completed. Every adb call is
@@ -1979,8 +2009,14 @@ below only when the agent says "go" for it.** The agent says go only after its t
    - refuses (exit 3) on a write started on another boot without an end, a reboot pending on
      this boot, or a journal it cannot read or write;
    - otherwise checks the partition hash first and the source hash before its single journaled
-     write, then verifies RECOVERY. It reports success (`RECOVERY restored` / `RECOVERY already
-     the normal image`, exit 0) only when the journal then shows nothing open.
+     write, then verifies RECOVERY. It reports `RECOVERY restored` / `RECOVERY already the normal
+     image` when the journal then shows nothing open;
+   - (R18 C) **ends with its final verdict, printed last**: `RECOVERY restored (verified
+     8763860c…)` (exit 0, also after `--init-journal`) or `RECOVERY MAY BE ARMED: <why> (...)`
+     (exit 3). Only that last line counts;
+   - (R18 S104) HUP/INT/TERM: deferred while its restore write or its normal reboot is in flight,
+     otherwise it stops and the final verdict follows; a second signal stops it at once (exit 3)
+     with `RECOVERY MAY BE ARMED: stopped by a second signal; <what to run next>`.
 2. **If it refuses on an open journal entry**, the agent reviews it before anything else:
    - read `bash /c/Users/Patrick/tools/restore-after-hang.sh --status`, the journal
      (`$A -s <SERIAL> shell "su -c 'cat /data/local/tmp/rt-journal2'"`),
@@ -1999,6 +2035,12 @@ below only when the agent says "go" for it.** The agent says go only after its t
         - run `restore-after-hang.sh --init-journal`;
      5. otherwise, the Odin fallback, then the same three steps.
      Report it with the damaged journal attached.
+     - (R18) **A lone marker or a lone journal is damaged too:** the marker without the journal
+       (`the journal is missing although it was initialized`), or the journal without its marker
+       (`the journal has no init marker`). `--init-journal` refuses while either exists. The same
+       repair applies: steps 1-3; then, with RECOVERY `8763860c…`, move a lone journal aside
+       (`mv ... rt-journal2.damaged-<date>`), remove a lone marker, and run `--init-journal` (it
+       creates both under the phone's lock and ends with its final verdict).
    - (R15) a `reboot pending`/`indeterminate` on the current boot: the request may still be
      carried out, and nothing may write RECOVERY under it. There is no override for it any more;
      only a new boot ends it:
@@ -2019,10 +2061,14 @@ below only when the agent says "go" for it.** The agent says go only after its t
      hash RECOVERY has now, and then restores normally. (R15) It no longer accepts a pending
      reboot;
    - each `--accept-unfinished` / `--reboot-first` is reported with the journal lines it closed.
-3. (R15, R17) **If every attempt ends `rejected ... busy`** while `--status` shows no write
-   running, a lock was left on this boot (a stale `rt-lk.<boot>.brk`, which fails closed by
-   design); the lock is per boot. Reboot the
-   phone normally (`$A -s <SERIAL> reboot`: it boots BOOT, not RECOVERY) and run
+3. (R15, R17, R18) **If every attempt ends `rejected ... busy`** (the phone's diagnostics,
+   `/data/local/tmp/rt-diag.log`) while `--status` shows no write running: (R18) the lock is a
+   kernel `flock` on `/data/local/tmp/rt-lock`, held only while a process keeps that file open
+   (an `rt-op.sh`, or a `dd`, `sync` or `reboot` it started). Look for it:
+   `$A -s <SERIAL> shell "su -c 'ps -A -o PID,ARGS | grep -E \"rt-op|dd \"'"`. Never
+   delete the lock file to "break" it (it is not the lock; a live holder keeps the lock on the
+   old file). If no holder ends within a few minutes, reboot the phone normally
+   (`$A -s <SERIAL> reboot`: it boots BOOT, not RECOVERY) and run
    `restore-after-hang.sh` again once the phone is back. **If it says the restore source is not
    the normal image, or it still fails:** use the Odin fallback (owner steps 4-6).
 4. **Check by reading only** (no writes):
@@ -2032,9 +2078,11 @@ below only when the agent says "go" for it.** The agent says go only after its t
    anything still open (`--status` shows it without writing).
 5. On the PC, delete `modem-m1-r8/run-*/recovery.img` if one was left. `restore-after-hang.sh`
    removes the staged phone copy.
-   - (R17b) **Interrupted after the reboot request** (the line `RECOVERY MAY BE ARMED: this run
-     was interrupted after the trial reboot <id> was launched on boot <boot> ...`, exit 3). The
-     trial image may still be in RECOVERY, and the reboot into it may still come.
+   - (R17b, R18) **Interrupted after the reboot request** (a `RECOVERY MAY BE ARMED: ...` line
+     that says `the trial reboot <id> was launched on boot <boot>: run sheet, 'Interrupted after
+     the reboot request' ...`, exit 3). The trial image may still be in RECOVERY, and the reboot
+     into it may still come. (`restore-after-hang.sh --reboot-first` interrupted in the same way
+     names its own normal reboot and what to run next.)
      1. Wait until window 1 has exited.
      2. Read `bash /c/Users/Patrick/tools/restore-after-hang.sh --status`.
      3. Then act on the phone's state:
@@ -2050,7 +2098,8 @@ below only when the agent says "go" for it.** The agent says go only after its t
 
 ### M1: verdict (R11, corrected in R12: the authoritative checklist)
 This checklist is **the only M1 PASS list**. modem-1.md section 9 "M1" points here and keeps no
-copy. The agent judges the run with it after window 1 has printed `RESULT: rc=0`. The result is one
+copy. The agent judges the run with it after window 1 has printed `RESULT: rc=0; RECOVERY not armed
+(verified by the final verdict below)` and, last, `RECOVERY restored (verified 8763860c…)`. The result is one
 of **FAIL**, **INCONCLUSIVE**, **PASS** or **PASS with findings**. Telephony behaviour (the
 framework and rild's radio traffic) never decides it: it is recorded under "M1: recorded
 observations" below.
@@ -2119,7 +2168,7 @@ observations" below.
 | C20 | **NV scan** (R12 S46): zero NV fallback strings (section 10.1 list, the `NV_FALLBACK` list of `modem-check.sh`), counted and never printed. Scan every source: Ks, L, every Kd of every `m1-adb*` series, and Pt. **Any hit is a FAIL.** Coverage is proven separately for the two parts. **C20-K** (cbd's strings, kernel records): Ks/Kd/Pt rules over T_launch → T_reap. **C20-L** (rild's strings, logcat) PASSes when (i) there is no fallback hit anywhere, (ii) logcat coverage is complete per the capture-loss rules from T_launch to the last forwarded `L;` frame, and (iii) that last frame is **within 2.0 s of T_td** (converted with the heartbeat offset); the measured tail is recorded. A tail over 2.0 s is INCONCLUSIVE. See the note below the table | Ks, Kd, L, Pt | **T_launch** (independent: before cbd or rild can run) → **T_td** (L) / **T_reap** (kernel) | DESIGN 3.1 |
 | C21 | **the scheduled teardown succeeded**, for the same `outer_pid=<p>`, in this order: T_launch, then T_td `... SIGKILL errno=0 ...`, then T_reap `... signaled=1 signal=9 ... namespace gone`. **T_td = T_pid1 + 575 s ± 1 s** (M0 r8: launch 36.024 s, teardown 577.190 s, T_pid1 2.19 s) | Ks/Kd/Pt | T_pid1 → the first `alive` heartbeat after T_reap | - |
 | C22 | **the CP stop at the return, ordered, in the same boot**: `mif: ss310ap_shutdown: +++`, then `CP stopped: reset asserted and confirmed`, then `--- CP stopped` (all `mif_err`, so on the console and in Pt), after T_td and before T_end. Ks, or Pt verified for the same boot. In M0 r8 the shutdown records reached only Pt. **A missing marker is INCONCLUSIVE unless the interval is independently bracketed**: a same-boot record at or before T_td and `reboot: Restarting system` (T_end) after it, both in the same source (Pt, or Ks). With those brackets present and the lines absent, it is an observed unmet requirement (FAIL) | Ks/Pt | T_td → T_end | 4.9 `modem_shutdown` |
-| C23 | window 1's **last** `RESULT:` line is `RESULT: rc=0; RECOVERY not armed (verified normal in this run)`. A missing RESULT line means RECOVERY is possibly armed: restore it first | W | end of window 1 | - |
+| C23 | (R18) window 1's **last** line is the final verdict `RECOVERY restored (verified 8763860c…)`, and the line before it `RESULT: rc=0; RECOVERY not armed (verified by the final verdict below)`. Any other last line means RECOVERY is possibly armed: restore it first | W | end of window 1 | - |
 
 **C20 and the logcat tail (R12 S46), stated plainly.** PID1 forwards logcat continuously, but
 whatever logd held after the last forwarded frame is lost at the SIGKILL. In M0 r8 the last `L;`
@@ -2143,8 +2192,8 @@ section 10, item 13, for the next ramdisk rebuild.
 
 **FAIL list** (confirmed failures; each found in any source, with Kd/Pt verified for the same
 boot):
-- a non-zero wrapper status, or `RECOVERY MAY STILL BE ARMED` / `RECOVERY STILL ARMED`, or no
-  RESULT line (restore first);
+- a non-zero wrapper status, or a last line other than `RECOVERY restored (verified 8763860c…)`
+  (`RECOVERY MAY BE ARMED`, no final verdict: restore first);
 - `M1 DID NOT RUN` (rc 4) or `M1 FAILED` (rc 5): M1 did not run or was not captured (`M1
   INDETERMINATE`, rc 6, is not a PASS either: whether the trial ran is unknown; R14: nor is rc 3
   with `TRIAL INDETERMINATE`, where RECOVERY is not restored);

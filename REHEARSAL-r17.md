@@ -1,4 +1,38 @@
-# Round 17 harness: real-device and Windows rehearsal (plan; round 17b update)
+# Round 17 harness: real-device and Windows rehearsal (plan; round 17b and round 18 updates)
+
+**(Round 18, 2026-11-20) What changes in this plan.** Parts A and B ran with 17b on 2026-11-20 and
+passed (B2 could not run). Round 18 (Sol R12d, R12-P) replaced the lock and the capture
+supervision, so these steps change before the rehearsal is repeated with the round-18 scripts:
+- A0: the rehearsal copy also maps `LF` (the lock file) and `DIAG` (the diagnostics log) into
+  `rt-rh/`; the `/dev/block` / `^RB=reboot` grep must still print nothing.
+- A1: the `ln -s` checks are gone (no symlink lock any more). Instead, with toybox `flock`. These
+  were measured on this phone on 2026-11-20 in `rt-rh/` (logs
+  `rehearsal-20261120-r18-flock/`, 11 of 12 plus P1, which settles N8's timing): toybox 0.8.12
+  `flock`; `exec 9>>` descriptors are closed on exec in mksh, the group and function forms are
+  inherited; exactly one winner in 20 of 20 rounds; `-n` while held fails, after the holder
+  exits succeeds; a SIGKILLed holder's child keeps the lock and the lock is free once the child
+  exits; a directory as the lock file is refused. The repeat checks the same with the
+  round-18 `rt-op.sh` copy: one winner per round, "busy" while held, the child's hold after a
+  `kill -9` of its parent, free after the last holder.
+- A2: refused workers write nothing into the journal: they appear only in `rt-rh/rt-diag.log`
+  (`<id> rejected <op> <pid> busy|not-dispatched`); the journal check counts `start` lines only.
+- A3: the killed shell's `dd` holds the lock through its inherited fd 9: a second exec is
+  `rejected busy` (diagnostics) until the `dd` ends; after it, `dead`, `abandon` works, and the
+  slot is `unresolved` until a restore or a `verify <boot> 8763860c... <id>` resolves it.
+- A4: replaced. There is no lock file to break: a lock file that is a directory or a symlink is
+  refused (`refused: the lock file ... is not a regular file`), and a held lock is released only by
+  its holders' exit.
+- A5: a journal write that fails after `start` leaves the op open (`dead`, then `unresolved`).
+- A6: also a NUL-only tail, a zeroed line, a journal without its marker and a marker without its
+  journal: each says `damaged`; only "neither" is `uninitialized`.
+- B1: replaced by the real-Windows job test, `capture-launcher-test.sh <tools dir> <scratch dir>`
+  (no phone): a capture's child `ping -t` and grandchild `cmd /c ping -t` die when the launcher
+  is stopped by its stop file, when it is killed by its own Windows pid (`taskkill /F`, no `/T`),
+  and when the capture exits by itself. It passed 4/4 on this PC on 2026-11-20. The
+  `Get-CimInstance` timing is no longer needed (no CIM queries).
+- B2 (COM reopen) and B3 (private copies; now two: the capture and the launcher) stay.
+- C: the last line of every run is the final verdict; C3's two independent reads stay. C5's
+  second-signal path stays mock-only.
 
 (Round 17b) Parts A0-A2 ran on 2026-11-20 (`rehearsal-20261120/`). A0 and A1 passed; A2 stopped
 on a liveness defect, fixed in 17b (an op that finds the lock busy tries again for 10 s, and the PC reacts to a refused worker at once). The
