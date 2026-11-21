@@ -1894,10 +1894,11 @@ While the phone sleeps:
      - (Round 16, 17) The capture is supervised from its launch: past 470 + 15 s,
        `run-trial.sh` logs `capture timed out after <n>s`, requests termination of the capture's
        process tree, waits at most 5 s, and goes on with the RECOVERY steps; that is rc 5.
-       - If it logs `capture still running ... (Windows pid <w>; survivors: ...)`, end that tree
-         with `taskkill /PID <w> /T /F` (the Windows pid from that line, never a bash pid) before
-         the next attempt: it holds the serial port. The evidence of that attempt is the
-         snapshot `serial-ready.at-stop.bin` / `capture.at-stop.log`.
+       - If it logs `capture still running ... (Windows pid <w>; survivors: ...)`, end it with
+         `taskkill /PID <w> /F` (round 18: the launcher's own Windows pid from that line; its job
+         object ends its children; never a bash pid) before the next attempt: it holds the serial
+         port. The evidence of that attempt is the snapshot `serial-ready.at-stop.bin` /
+         `capture.at-stop.log`.
        - An optional 4th argument (or `EXPECT_IMG_SHA256`) names the expected `recovery.img`
          sha256; `EXPECT_CAP_SHA256` the capture script's. The script runs from a private,
          read-only copy.
@@ -1912,44 +1913,59 @@ While the phone sleeps:
        - rc 4 is now only a definite refusal before the reboot was issued; an unchanged boot id
          is rc 3; a signal is consumed after the restore (129/130/143 once RECOVERY is
          verified).
-     - Exit status (the last line of `run.log`, `run-trial exit <n>`):
+     - (Round 18, 2026-11-20) **Still on hold until the rehearsal, with its round-18 changes, has
+       passed** (modem `REHEARSAL-r17.md`).
+       - The phone's lock is a kernel `flock`; refused workers go to `/data/local/tmp/rt-diag.log`,
+         not the journal; a write that ends without proof leaves RECOVERY `unresolved` until a
+         restore or a verification of the normal image.
+       - **One owner on the PC:** `run-trial.sh` and `restore-after-hang.sh` take the PC-side owner
+         lock of the phone and refuse (`refused: another tool owns the phone on this PC`) while
+         another one holds it.
+       - **The capture runs inside a Windows job object** (`capture-launcher.ps1`, pinned by its
+         sha256, must be in `C:\Users\Patrick\tools` next to `run-trial.sh`): when the capture
+         ends or is stopped, every process it started ends with it.
+       - **One final verdict, the LAST line of `run-trial.sh`'s output**: `RECOVERY restored
+         (verified 8763860c…)` or `RECOVERY MAY BE ARMED: <why> (...)`. rc 2 and rc 6 are gone:
+         every unverified end is rc 3 with the `RECOVERY MAY BE ARMED` line.
+     - Exit status (the last line of `run.log`, `run-trial exit <n>`; round 18):
 
        | rc | Meaning | RECOVERY |
        |---|---|---|
-       | 0 | the trial ran | restored and verified |
-       | 1 | refused or failed before the reboot (round 15: also a flash that did not start within the wait; the restore cancels it) | normal, or restored |
-       | 2 | the phone did not return | STILL ARMED |
-       | 3 | RECOVERY not verified, including **TRIAL INDETERMINATE** (the reboot request may have been accepted but the old 4.9 boot was still there) and (round 15) a journal that cannot be read or written | nothing restored under it |
-       | 4 | the reboot request was refused before the reboot command started (round 17b: a command that started and then failed or was killed is rc 3) | restored and verified |
-       | 5 | the capture failed or shows no launch evidence | restored and verified |
-       | 6 | the 4.9 boot id after the return was unreadable | not restored |
-       | 129/130/143 | interrupted (a write or the reboot request in flight is finished first; round 17b: after the reboot request, the phone's return and the restore too) | restored and verified |
+       | 0 | the trial ran | verified by the final verdict |
+       | 1 | refused or failed before the reboot (round 15: also a flash that did not start within the wait; the restore cancels it) | verified by the final verdict (refusals of the arguments, digests or owner touch nothing and print no verdict) |
+       | 3 | the final verdict could not verify RECOVERY (`RECOVERY MAY BE ARMED`), whatever happened before: the phone did not return, an unreadable or unchanged boot id after the return (**TRIAL INDETERMINATE**), a reboot op that may have started, a journal that cannot be read or is damaged, a second signal | possibly armed |
+       | 4 | the reboot request was refused definitely before the reboot command started (refused by `rt-op.sh`, or not started within the wait and withdrawn under the phone's lock) | verified by the final verdict |
+       | 5 | the capture failed, timed out, lost its job object, or shows no launch evidence | verified by the final verdict |
+       | 129/130/143 | interrupted (a write or the reboot request in flight is finished first; after the reboot request, the phone's return and the restore too) | verified by the final verdict |
    - **Before interpreting any evidence, and before any retry**, keep from the pack dir:
-     - `run.log`, with its final `RECOVERY restored` / `RECOVERY STILL ARMED` / `TRIAL ...`
-       lines and the `run-trial exit <n>` line;
+     - `run.log`, with its final verdict (`RECOVERY restored (verified ...)` / `RECOVERY MAY BE
+       ARMED: ...`, the last line before `run-trial exit <n>`) and any `TRIAL ...` lines;
      - `trial-progress.log`, the PC's record of every write and reboot step;
      - `journal-tail.txt`, the phone journal (since round 15 all of it), written when
        `run-trial.sh` ends.
      Judge the evidence only after rc 0, and also after rc 5 (the trial ran, the capture is
      incomplete).
-   - **rc 2, 3 or 6, a `RECOVERY STILL ARMED` line, or no `run-trial exit` line:** do not retry.
-     First restore RECOVERY with `bash /c/Users/Patrick/tools/restore-after-hang.sh`, after
-     `run-trial.sh` has exited (it refuses while one runs). It refuses on an open journal entry
-     until that entry is reviewed: see the modem RUN-SHEET, "M1: restore RECOVERY by hand".
+   - **rc 3, a final verdict `RECOVERY MAY BE ARMED`, no final verdict, or no `run-trial exit`
+     line:** do not retry. First restore RECOVERY with
+     `bash /c/Users/Patrick/tools/restore-after-hang.sh`, after `run-trial.sh` has exited (round
+     18: it refuses while another tool owns the phone). It refuses on an open journal entry until
+     that entry is reviewed: see the modem RUN-SHEET, "M1: restore RECOVERY by hand". Its own last
+     line is its final verdict.
      - `bash /c/Users/Patrick/tools/restore-after-hang.sh --status` shows the journal state and
        RECOVERY's hash, and writes nothing.
-     - (Round 17b) A capture whose Windows child processes outlived it is rc 5 (`native child
-       processes ... still running`): end each survivor by its Windows pid before the next try.
-     - (Round 17b) A `RECOVERY MAY BE ARMED: this run was interrupted after the trial reboot <id>
-       ...` line (exit 3; a second signal stopped `run-trial.sh` during the trial): follow
-       "Interrupted after the reboot request" in the modem RUN-SHEET ("M1: restore RECOVERY by
-       hand", step 5).
+     - (Round 18) The capture's child processes end with its job object. A launcher that survived
+       its stop is rc 5 (`capture still running ... (Windows pid <w>; survivors: the launcher
+       <w>)`): end it with `taskkill /PID <w> /F` before the next try (it holds the serial port).
+     - (Round 17b, 18) A `RECOVERY MAY BE ARMED: ... the trial reboot <id> was launched on boot
+       <boot> ...` line (exit 3; a second signal stopped `run-trial.sh` after the reboot request):
+       follow "Interrupted after the reboot request" in the modem RUN-SHEET ("M1: restore RECOVERY
+       by hand", step 5).
      - (Round 15) After `TRIAL INDETERMINATE` the reboot request stays pending on the current
        boot, and there is no override for it any more: only a new boot ends it.
        `bash /c/Users/Patrick/tools/restore-after-hang.sh --reboot-first <id>` (the id is in the
        `RECOVERY STILL ARMED: ... --reboot-first <id>` line) requests a normal reboot to the
-       system (`adb reboot`, which boots BOOT, not the trial RECOVERY), waits for a NEW 4.9 boot
-       id, and then restores.
+       system (round 17: the phone's own `reboot-system` op, which boots BOOT, not the trial
+       RECOVERY), waits for a NEW 4.9 boot id, and then restores.
 3. As soon as it logs `capture 470s + reboot recovery`, start in a second window (PowerShell):
    `powershell -ExecutionPolicy Bypass -File C:\Users\Patrick\tools\trial-romram-20261104\romram-sleepu.ps1`
    It:
@@ -1963,8 +1979,8 @@ While the phone sleeps:
    It must end with `PASS screen off (mWakefulness=Asleep)` (or `=Dozing`). Its log is
    `trial-romram-20261104\sleepu-<date>.log`.
 4. Do not touch the phone or the cable until `run-trial.sh` has exited (the `run-trial exit <n>`
-   line in `run.log`), about 8-10 min after step 2. `RECOVERY restored` before it means
-   RECOVERY is normal again.
+   line in `run.log`), about 8-10 min after step 2. (Round 18) The final verdict `RECOVERY restored
+   (verified 8763860c…)` as the last line before it means RECOVERY is normal again.
 5. Keep from the trial dir:
    - `serial-ready.bin` (capture);
    - `first-return-pmsg.bin` (the trial's last ~16 KB of console, read back on Lineage);
