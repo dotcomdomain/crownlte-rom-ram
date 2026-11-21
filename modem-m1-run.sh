@@ -5,7 +5,7 @@
 #
 # usage (PC, Git Bash; the phone runs 4.9 Lineage with root adb):
 #   M1_GO=1 modem-m1-run.sh <modem-m1 pack dir> [capture-seconds (720)]
-#   modem-m1-run.sh --make-record <nv-sha256> <nv-size> <out-file>   (tests)
+#   (R18 S108) the record writer for tests is modem-m1-make-record.sh, not an option of this tool
 #
 # 1. Refuses unless M1_GO=1 (owner D1: M0 passed with the NV guard, Sol
 #    approved the M1 code), the pack matches its SHA256SUMS and run-trial.sh
@@ -17,23 +17,32 @@
 #    of a private copy of recovery.img (zero padding in every pack; checked)
 #    in a new run directory and runs run-trial.sh on it: flash, readback,
 #    capture, return to 4.9, restore RECOVERY in full (erasing the record).
-# 4. RECOVERY counts as ARMED (it may hold the M1 image with a reference a
-#    later recovery boot could reuse) from the moment run-trial.sh starts
-#    until this script itself has read RECOVERY's sha256 on the 4.9 phone
-#    and found the normal image (RESTORE). If it is not, and the phone is
-#    on 4.9, the script restores it (dd of the phone's bright-recovery.img,
-#    after checking that file's sha256) and verifies again, up to 3 times.
-# 5. Every exit path, including Ctrl-C and SIGTERM (forwarded to
-#    run-trial.sh, whose own EXIT trap restores too), deletes the patched
-#    copy and runs step 4 if RECOVERY may be armed. The exit status is
-#    run-trial.sh's when it failed (any non-zero status: the M1 run failed),
-#    3 when RECOVERY could not be verified, 130/143 on INT/TERM, else 0.
-#    The last line is always "RESULT: ..." with the RECOVERY state:
-#    "RECOVERY not armed" only if this invocation read RECOVERY's sha256
-#    and found the normal image, after its own trial if it started one
-#    (R4 S11); otherwise "RECOVERY MAY STILL BE ARMED", including every
-#    refusal before that check (an earlier, interrupted M1 may have left its
-#    image). A preflight refusal never writes anything.
+# 4. (R18 A) ONE OWNER. Before anything touches the phone, this script takes
+#    the PC-side owner lock of the phone (rt-journal.sh rtj_own) and holds it
+#    until its final verdict is printed; run-trial.sh inherits the ownership
+#    (RT_OWNER_TOKEN and the open lock); any other tool (another wrapper,
+#    run-trial.sh, restore-after-hang.sh) refuses meanwhile.
+# 5. (R18 C) ONE FINAL VERDICT. Every exit after the owner lock ends, after
+#    every cleanup (run-trial.sh ended, the patched copy deleted, the restore
+#    step through the phone journal if RECOVERY may be armed, the staged copy
+#    removed), with ONE fenced verification of RECOVERY on the current boot
+#    (rt-journal.sh rtj_verdict: under the phone's lock, nothing dispatched or
+#    open, this script's own read-back between two checks). A preflight
+#    verification is never reused (S101). The last two lines are:
+#      RESULT: rc=<n>; RECOVERY not armed (verified by the final verdict below)
+#      ... RECOVERY restored (verified 8763860c...)
+#    or
+#      RESULT: rc=3; RECOVERY MAY BE ARMED (see the final verdict below)
+#      ... RECOVERY MAY BE ARMED: <why> (not verified; run sheet ...)
+#    The exit status is 3 whenever the verdict does not verify RECOVERY; with a
+#    verified RECOVERY it is the run's own: 0 the trial ran, 1 refused or failed
+#    before the trial, 4 the trial did not run (run-trial.sh refused the reboot
+#    definitely), 5 the capture failed or shows no launch evidence, 130/143
+#    INT/TERM, 3 run-trial.sh itself ended unverified. The run's own reason
+#    is printed separately (M1 FAILED / M1 DID NOT RUN ...) and never
+#    overrides that rule. Refusals before the owner lock (M1_GO, pack, capture,
+#    arguments, run-trial.sh checks, the journal library, another owner) touch
+#    nothing and print "RESULT: rc=1; refused before touching the phone ...".
 # 6. (R11) Every adb command of this script and of run-trial.sh goes to the
 #    4.9 phone by its USB serial (ANDROID_SERIAL=PHONE_SERIAL, exported
 #    unconditionally): the trial's NCM adb that modem-m1-dumps.sh connects
@@ -48,39 +57,31 @@
 #    cuts the teardown and CP stop evidence). romram-capture.ps1 writes and
 #    reads done.flag next to its -Out file, i.e. in this run's new
 #    run-<time>-<pid> directory; the script refuses if one is there.
-# 8. (R12) run-trial.sh exit 4 (no reboot into the trial: the reboot request
-#    failed or the 4.9 boot id did not change) and 5 (the capture script
-#    failed) mean the trial did not run or was not captured, although
-#    run-trial.sh restored and verified RECOVERY: reported as such, and the
-#    RESULT line carries that status (never rc=0); RECOVERY is verified here
-#    as on every exit.
-# 9. (R13, Sol R8 S53, S55) run-trial.sh defers INT/TERM while its flash
-#    write, the reboot request or a restore write is in flight and appends
-#    each step to <run dir>/trial-progress.log. If that log ends with a step
-#    still in flight ("-start") or one whose completion is unknown
-#    ("-uncertain"), a write may still land: this script then does not read
-#    RECOVERY (a read now could show the old image) and reports RECOVERY
-#    MAY STILL BE ARMED; verify it once the phone is back. rc 6 (the 4.9
-#    boot id after the return unreadable) is reported as M1 INDETERMINATE.
-#    After rc 0 the capture must show "PROBE + ROMRAM-START sent" (else
-#    rc 5: the container was not started).
-# 10. (R14, the owner's design) RECOVERY is verified and, if needed, restored
-#    only through the phone journal (C:\Users\Patrick\tools\rt-journal.sh
-#    and rt-op.sh, shared with run-trial.sh and restore-after-hang.sh): the
-#    write is one journaled phone-side operation, never trusted from an adb
-#    exit status; nothing is read as final or written while the journal shows
-#    a write in flight (it waits, bounded), an unfinished write from another
-#    boot, or a reboot pending on the current boot (then RECOVERY MAY STILL
-#    BE ARMED). The journal, not trial-progress.log, decides. Every adb call
-#    is bounded (timeout -k, S69). Missing library files refuse.
-# 11. (R17b) Every RECOVERY verification here is the fenced one (rt-journal.sh
-#    rtj_verify, rtj_final): rt-op.sh verify under the phone's lock, refused
-#    while anything is dispatched or open, with this script's own read-back
-#    between two such checks of the same journal generation.
+# 8. (R12, R18) run-trial.sh exit 4 (the reboot request was refused
+#    definitely: the trial did not run) and 5 (the capture failed or shows no
+#    launch evidence) are reported as M1 DID NOT RUN / M1 FAILED; after rc 0
+#    the capture must show "PROBE + ROMRAM-START sent" (else rc 5). (R18 S109)
+#    run-trial.sh no longer exits 2 or 6: a return timeout and an unreadable
+#    boot id are its rc 3 with "RECOVERY MAY BE ARMED".
+# 9. (R13, R14) The phone journal (rt-journal.sh, rt-op.sh), not
+#    trial-progress.log, decides whether a write is in flight: the restore
+#    step waits (bounded) for a running write, never writes beside an
+#    unfinished one or under a pending reboot, and the verdict is fenced.
+# 10. (R18 D) Signals. INT/TERM: run-trial.sh gets the TERM and is waited
+#    for (it finishes what it has in flight, restores and verifies), within
+#    ONE absolute deadline (CHILDWAIT from the first signal) that also bounds
+#    this script's own restore step; then the final verdict. A SECOND signal
+#    is forwarded to run-trial.sh (which stops at once with its handoff) and
+#    ends this script at once: no restore, no verification, rc 3 and the
+#    "RECOVERY MAY BE ARMED" line. A signal between starting run-trial.sh and
+#    recording its pid is deferred to right after it. Every wait (adb calls,
+#    run-trial.sh, the NV sampling pause) is interruptible. run-trial.sh as a
+#    whole is bounded too (CROWNLTE_M1_TRIAL_MAX, 2 h): then it is stopped as
+#    on a TERM.
 # CROWNLTE_M1_ADB, CROWNLTE_M1_RUN_TRIAL, CROWNLTE_M1_SAMPLE_SECS,
 # CROWNLTE_M1_CAPTURE, CROWNLTE_M1_CAPTURE_SHA256, CROWNLTE_M1_TOOLS,
-# CROWNLTE_M1_CYGPATH, CROWNLTE_M1_CHILD_WAIT, RTJ_OPWAIT and RTJ_POLL exist for the host test
-# (modem-m1-run-test.sh, mocked phone); leave them unset.
+# CROWNLTE_M1_CYGPATH, CROWNLTE_M1_CHILD_WAIT, CROWNLTE_M1_TRIAL_MAX, RTJ_OWNER_LOCK, RTJ_OPWAIT
+# and RTJ_POLL exist for the host test (modem-m1-run-test.sh, mocked phone); leave them unset.
 set -u
 export MSYS_NO_PATHCONV=1
 export ANDROID_SERIAL=PHONE_SERIAL	# the 4.9 phone, never a trial's NCM adb (R11)
@@ -89,12 +90,16 @@ RT=${CROWNLTE_M1_RUN_TRIAL:-/c/Users/Patrick/tools/run-trial.sh}
 SAMPLE=${CROWNLTE_M1_SAMPLE_SECS:-10}
 RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 BRIGHT=/data/local/tmp/bright-recovery.img
-log() { echo "[$(date +%H:%M:%S)] modem-m1-run: $*"; }
-ba() { local t=$1; shift; timeout -k 5 "$t" "$A" "$@"; }	# one bounded adb call (R14 S69)
+# (R18) log() writes to fd 5, this script's own stdout saved at its start: a message from a signal
+# handler that runs while a function's output is redirected (an adb answer into a temp file) still
+# reaches the terminal (LOGF: a file instead, for the verdict printed last), and never lands in the answer being parsed
+exec 5>&1
+log() { if [ -n "${LOGF:-}" ]; then echo "[$(date +%H:%M:%S)] modem-m1-run: $*" >> "$LOGF"; else echo "[$(date +%H:%M:%S)] modem-m1-run: $*" >&5; fi; }
 TOOLS=${CROWNLTE_M1_TOOLS:-/c/Users/Patrick/tools}
-# (R17 S80) after a signal, wait at most this long for run-trial.sh to finish what it has in
-# flight (a write, the reboot request, its own restore); then RECOVERY is not verified here
+# (R17 S80, R18 S104) after a signal: one absolute deadline (this long from the first signal) for
+# run-trial.sh to finish what it has in flight and for this script's own restore step
 CHILDWAIT=${CROWNLTE_M1_CHILD_WAIT:-900}
+TRIALMAX=${CROWNLTE_M1_TRIAL_MAX:-7200}
 CYG=${CROWNLTE_M1_CYGPATH:-cygpath}
 RTLIB=0
 if [ -f "$TOOLS/rt-journal.sh" ] && [ -f "$TOOLS/rt-op.sh" ]; then . "$TOOLS/rt-journal.sh"; RTLIB=1; fi
@@ -113,103 +118,120 @@ make_record() { # sha size out
 	[ "$(stat -c %s "$3")" = 4096 ]
 }
 
-if [ "${1:-}" = --make-record ]; then
-	make_record "$2" "$3" "$4"
-	exit $?
-fi
-
-# ---- RECOVERY state -------------------------------------------------------
-ARMED=0		# 1: this invocation started a trial and has not verified RECOVERY since
-VERIFIED=0	# 1: this invocation read RECOVERY = RESTORE (and flashed nothing since)
+# ---- state ------------------------------------------------------------------
+ARMED=0		# 1: this invocation started a trial (RECOVERY may hold its image)
 PATCHED=	# the patched image copy on the PC (holds the reference)
 CHILD=		# run-trial.sh while it runs
 CHILDLEFT=0	# 1: run-trial.sh was still running when this invocation stopped waiting for it
-TRIAL=0		# 1: this invocation started run-trial.sh
 RUN=		# this invocation's run directory
+VERDICT=0	# 1: this invocation owns the phone: every exit ends with the final verdict
+STOPSIG=	# the first INT/TERM
+ESC=0		# 1: a second signal: stop at once
+LAUNCHING=0; PENDSIG=	# a signal while run-trial.sh is started and its pid not yet recorded
+EXDL=		# the absolute deadline of the exit's waits
 # a RECOVERY write or the reboot may still be in flight (R13 S53): run-trial.sh's last step
 in_flight() { [ -n "$RUN" ] && [ -s "$RUN/trial-progress.log" ] && tail -1 "$RUN/trial-progress.log" | grep -Eq -- '-(start|uncertain)$'; }
-on_49() { # the phone answers adb and runs the 4.9 kernel
-	ba 20 get-state 2>/dev/null | grep -q device || return 1
-	case "$(ba 20 shell uname -r 2>/dev/null | tr -d '\r')" in 4.9.*) return 0 ;; *) return 1 ;; esac
+on_49() { # the phone answers adb and runs the 4.9 kernel (interruptible calls)
+	rtj_q 20 get-state && [ "$RTJ_Q" = device ] || return 1
+	rtj_q 20 shell uname -r || return 1
+	case "$RTJ_Q" in 4.9.*) return 0 ;; *) return 1 ;; esac
 }
-# (R17 S75) a hash only from a successful call and an exact answer (rt-journal.sh)
-recovery_sha() { [ "$RTLIB" = 1 ] && rtj_recovery_sha; }
-# 0: RECOVERY verified to be the normal image (restoring it if needed), through the phone journal
-# (R14). 3 otherwise; VFENCE=1 when the journal fences it (a write in flight or unfinished, a reboot
-# pending, or a write whose end is unknown): then nothing was read as final and nothing written.
-verify_recovery() {
-	local cb rh rc
-	VFENCE=0
-	if ! on_49; then
-		log "RECOVERY STILL ARMED: the phone is not reachable on 4.9 Lineage, cannot verify (restore by hand: RUN-SHEET)"
-		return 3
-	fi
-	[ "$RTLIB" = 1 ] || { log "RECOVERY STILL ARMED: rt-journal.sh / rt-op.sh missing in $TOOLS: cannot verify through the journal"; return 3; }
-	cb=$(rtj_boot)
-	[[ $cb =~ $RTJ_BOOTID_RE ]] || { VFENCE=1; log "RECOVERY STILL ARMED: the boot id is unreadable (a pending reboot cannot be ruled out)"; return 3; }
-	rh=$(recovery_sha)
-	[ "$rh" = "$RESTORE" ] || log "RECOVERY is not the normal image: restoring (through the phone journal)"
+nap() { sleep "$1" & rtj_wait $!; }	# an interruptible sleep
+# The restore step (R14): RECOVERY back to the normal image through the phone journal, if it is
+# not already; bounded by RTJ_DEADLINE. It claims nothing: the final verdict decides.
+restore_step() {
+	local cb
+	on_49 || { log "restore step: the phone is not reachable on 4.9 Lineage; nothing restored from here"; return 3; }
+	rtj_bootv; cb=$RTJ_BOOT
+	[ -n "$cb" ] || { log "restore step: the boot id is unreadable (a pending reboot cannot be ruled out); nothing written"; return 3; }
 	rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || log "rt-op.sh could not be placed on the phone (a needed write would fail)"
-	rtj_restore m1w "$cb"; rc=$?
-	# (R17b) rtj_restore's 0 is the fenced verification (rtj_final), with this script's own read
-	if [ "$rc" = 0 ] && [ "$RTJ_HASH" = "$RESTORE" ]; then
-		ba 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'" >/dev/null 2>&1
-		ARMED=0
-		VERIFIED=1
-		log "RECOVERY verified: the normal image (${RESTORE:0:8}); not armed"
-		return 0
-	fi
-	{ [ "${RTJ_FENCED:-0}" = 1 ] || [ "${RTJ_UNCERTAIN:-0}" = 1 ]; } && VFENCE=1
-	log "RECOVERY STILL ARMED: ${RTJ_WHY:-not verified} (restore by hand: RUN-SHEET)"
-	return 3
+	rtj_restore m1w "$cb" || { log "restore step: ${RTJ_WHY:-not restored}"; return 3; }
+	[ "$RTJ_WHY" = "RECOVERY is the normal image" ] || log "restore step: RECOVERY restored through the phone journal"
+	rtj_q 30 shell "su -c 'rm -f /data/local/tmp/trial-recovery.img'"
+	return 0
 }
+# wait_child <deadline>: wait (interruptibly) for run-trial.sh until the deadline; 0 when it ended
+wait_child() {
+	while [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null && [ "$SECONDS" -lt "$1" ]; do nap 1; done
+	[ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null && return 1
+	return 0
+}
+on_sig() {
+	local LOGF=	# its messages go to the terminal, also during the verdict
+	if [ "$LAUNCHING" = 1 ]; then PENDSIG=${PENDSIG:-$1}; return; fi	# handled right after $!
+	if [ -n "$STOPSIG" ]; then
+		# (R18 S103) the second signal: forwarded, and this script stops at once
+		ESC=1
+		log "interrupted again ($1): forwarded to run-trial.sh; stopping now (no restore, no verification)"
+		if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+			kill -"$1" "$CHILD" 2>/dev/null
+			# run-trial.sh stops at once on its second signal and prints its handoff (bounded)
+			local dl=$((SECONDS + 10)); while kill -0 "$CHILD" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 0.2; done
+		fi
+		log "RESULT: rc=3; RECOVERY MAY BE ARMED (stopped by a second signal: not verified)"
+		log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified; run sheet \"M1: restore RECOVERY by hand\": follow run-trial.sh's handoff above if it printed one, else restore-after-hang.sh once this tool has exited)"
+		[ -n "$PATCHED" ] && rm -f "$PATCHED"; rtj_cleanup
+		exit 3
+	fi
+	STOPSIG=$1
+	[ -n "$EXDL" ] || EXDL=$((SECONDS + CHILDWAIT))	# one absolute deadline, from the first signal
+	case $1 in INT) log "interrupted (INT)" ;; *) log "terminated ($1)" ;; esac
+	[ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null && { kill -TERM "$CHILD" 2>/dev/null; log "run-trial.sh (pid $CHILD) told to stop: it finishes what it has in flight and restores (a second signal stops at once)"; }
+	[ "${ONEXIT:-0}" = 1 ] && return	# the exit's own work goes on, within the deadline
+	exit "$(sigrc)"
+}
+sigrc() { case $STOPSIG in INT) echo 130 ;; HUP) echo 129 ;; *) echo 143 ;; esac; }
 on_exit() {
-	local rc=$?
-	trap - EXIT INT TERM
+	local rc=$? vr vf
+	[ "$ESC" = 1 ] && exit 3
+	ONEXIT=1
+	[ -n "$EXDL" ] || EXDL=$((SECONDS + CHILDWAIT))
 	if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
-		kill -TERM "$CHILD" 2>/dev/null
-		# (R17 S80) bounded: run-trial.sh first finishes what it has in flight
-		local dl=$((SECONDS + CHILDWAIT))
-		while kill -0 "$CHILD" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do sleep 1; done
-		if kill -0 "$CHILD" 2>/dev/null; then
-			log "run-trial.sh (pid $CHILD) still running ${CHILDWAIT}s after TERM: left alone; RECOVERY is not verified while it may still act"
-			CHILDLEFT=1
+		# (R17 S80, R18) bounded: run-trial.sh first finishes what it has in flight
+		if wait_child "$EXDL"; then wait "$CHILD" 2>/dev/null
 		else
-			wait "$CHILD" 2>/dev/null
+			log "run-trial.sh (pid $CHILD) still running ${CHILDWAIT}s after the stop request: left alone; RECOVERY is not verified while it may still act"
+			CHILDLEFT=1
 		fi
 	fi
 	[ -n "$PATCHED" ] && rm -f "$PATCHED"
-	INFLIGHT=0; VFENCE=0
+	if [ "$VERDICT" != 1 ]; then
+		log "RESULT: rc=$rc; refused before touching the phone; RECOVERY not checked by this run"
+		[ "$RTLIB" = 1 ] && rtj_cleanup
+		exit "$rc"
+	fi
+	if [ "$CHILDLEFT" = 1 ]; then	# never verified beside a run-trial.sh that may still write
+		log "RESULT: rc=3; RECOVERY MAY BE ARMED (see the final verdict below)"
+		log "RECOVERY MAY BE ARMED: run-trial.sh (pid $CHILD) is still running (not verified; run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh once it has exited)"
+		rtj_cleanup; exit 3
+	fi
+	# the cleanup and the restore step BEFORE the final verdict (R18 A), within the deadline
 	if [ "$ARMED" = 1 ]; then
 		in_flight && log "run-trial.sh stopped with '$(tail -1 "$RUN/trial-progress.log" | cut -d' ' -f2-)' last: the phone journal decides"
-		if [ "$CHILDLEFT" = 1 ]; then VFENCE=1	# never verify beside a run-trial.sh that may still write
-		else verify_recovery || { [ "$rc" = 0 ] && rc=3; }; fi
-		[ "$ARMED" = 1 ] && [ "$VFENCE" = 1 ] && INFLIGHT=1
+		RTJ_DEADLINE=$EXDL restore_step
 	fi
-	# (R17 S78) after a trial, the exit status follows the final verification: anything but
-	# "verified normal in this run" is 3 (run-trial.sh's own status is logged separately)
-	if [ "$TRIAL" = 1 ] && ! { [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; } && [ "$rc" != 3 ]; then
-		log "exit status 3: RECOVERY is not verified (this run had ended with $rc)"
+	_rtj_tmp; vf=$RTJ_TMPD/verdict
+	LOGF=$vf rtj_verdict; vr=$?
+	if [ "$vr" != 0 ]; then
+		[ "$rc" = 3 ] || log "exit status 3: RECOVERY is not verified (this run had ended with $rc)"
 		rc=3
-	fi
-	# "not armed" only on a hash verification in this invocation (R4 S11)
-	if [ "$INFLIGHT" = 1 ]; then
-		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (the phone journal shows a write in flight or unfinished, or a reboot pending); verify it once the phone is back (RUN-SHEET)"
-	elif [ "$VERIFIED" = 1 ] && [ "$ARMED" = 0 ]; then
-		log "RESULT: rc=$rc; RECOVERY not armed (verified normal in this run)"
-	elif [ "$ARMED" = 1 ]; then
-		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (M1 image + NV reference); restore it by hand (RUN-SHEET)"
+		log "RESULT: rc=3; RECOVERY MAY BE ARMED (see the final verdict below)"
 	else
-		log "RESULT: rc=$rc; RECOVERY MAY STILL BE ARMED (not verified in this run: an earlier M1 may have left its image); check it (RUN-SHEET)"
+		[ -n "$STOPSIG" ] && rc=$(sigrc)
+		log "RESULT: rc=$rc; RECOVERY not armed (verified by the final verdict below)"
 	fi
+	cat "$vf" >&5	# the last line: the final verdict
+	rtj_cleanup
 	exit "$rc"
 }
 trap on_exit EXIT
-trap 'log "interrupted (INT)"; exit 130' INT
-trap 'log "terminated (TERM)"; exit 143' TERM
+trap 'on_sig INT' INT
+trap 'on_sig TERM' TERM
+trap 'on_sig HUP' HUP
 
-# ---- preconditions --------------------------------------------------------
+# ---- preconditions (nothing touches the phone) ------------------------------
 D=${1:?usage: M1_GO=1 modem-m1-run.sh <modem-m1 dir> [capture-seconds]}
+[ "$D" != --make-record ] || { log "refused: --make-record is not an option of this tool (R18): modem-m1-make-record.sh"; exit 1; }
 SECS=${2:-720}
 [ $# -le 2 ] || { log "refused: the capture is fixed (romram-capture.ps1); no third argument"; exit 1; }
 CAP=${CROWNLTE_M1_CAPTURE:-/c/Users/Patrick/tools/trial-romram-20261104/romram-capture.ps1}
@@ -226,30 +248,32 @@ SZ=$(stat -c %s "$D/recovery.img")
 [[ $SECS =~ ^[0-9]+$ ]] && [ "$SECS" -ge 700 ] && [ "$SECS" -le 900 ] ||
 	{ log "capture-seconds '$SECS': use 700-900 (720; M0 r8 reached its return at 635 s)"; exit 1; }
 grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8}: refusing"; exit 1; }
-grep -q "RECOVERY STILL ARMED" "$RT" || { log "$RT has no verified restore (EXIT trap): refusing"; exit 1; }
+grep -q "RECOVERY MAY BE ARMED" "$RT" || { log "$RT has no final verdict (R18): refusing"; exit 1; }
+# (R18 A) the owner of the phone on this PC, until the final verdict
+rtj_own modem-m1-run || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; its final verdict is the RECOVERY state"; exit 1; }
+VERDICT=1	# from here every exit ends with the final verdict
 
+# ---- preflight on the phone -----------------------------------------------------
 on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
-PCB=$(rtj_boot)
-[[ $PCB =~ $RTJ_BOOTID_RE ]] || { log "the 4.9 boot id is unreadable: refusing"; exit 1; }
+rtj_bootv; PCB=$RTJ_BOOT
+[ -n "$PCB" ] || { log "the 4.9 boot id is unreadable: refusing"; exit 1; }
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "rt-op.sh could not be placed on the phone: refusing"; exit 1; }
 # (R17b) fenced: the journal made ready (a dead op closed, an earlier boot's reboot confirmed),
-# then RECOVERY verified under the phone's lock with nothing dispatched or open
-if rtj_ready "$PCB" && rtj_final "$PCB"; then
-	VERIFIED=1
-else	# refused without any RECOVERY write; possibly an earlier M1's image (RUN-SHEET: restore by hand)
-	log "RECOVERY is not the normal image before the trial: refusing (not verified: ${RTJ_WHY:-?}; nothing written; restore it by hand)"
-	exit 1
-fi
-nvref() { # prints "<size> <sha256>" of the 4.9 nv_data.bin, or nothing
-	ba 60 shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'" | tr -d '\r'
+# then RECOVERY verified under the phone's lock with nothing dispatched or open. (R18 S101) A
+# precondition only: never reused as the final verdict.
+rtj_ready "$PCB" && rtj_final "$PCB" ||
+	{ log "RECOVERY is not the normal image before the trial: refusing (not verified: ${RTJ_WHY:-?}; nothing written; restore it by hand)"; exit 1; }
+nvref() { # NVR = "<size> <sha256>" of the 4.9 nv_data.bin, or empty (interruptible; never printed)
+	rtj_q 60 shell "su -c 'for f in /mnt/vendor/efs/nv_data.bin /efs/nv_data.bin; do if [ -f \$f ]; then echo \$(stat -c %s \$f) \$(sha256sum \$f | cut -c1-64); break; fi; done'"
+	NVR=$RTJ_Q
 }
-R1=$(nvref)
-sleep "$SAMPLE" &	# waited for, so INT/TERM act at once
-wait $!
-R2=$(nvref)
+nvref; R1=$NVR
+nap "$SAMPLE"
+nvref; R2=$NVR
 [[ $R1 =~ ^[1-9][0-9]{0,11}\ [0-9a-f]{64}$ ]] || { log "could not read the 4.9 NV reference"; exit 1; }
 [ "$R1" = "$R2" ] || { log "nv_data.bin changed within ${SAMPLE} s on 4.9: retry (airplane mode first)"; exit 1; }
 NVSIZE=${R1%% *}; NVSHA=${R1##* }
+R1=; R2=; NVR=
 log "4.9 NV reference taken (size $NVSIZE bytes; sha256 kept out of logs)"
 
 # ---- the armed image -------------------------------------------------------
@@ -265,15 +289,21 @@ rm -f "$RUN/nvref.rec"
 
 # romram-capture.ps1 ends the capture early on <dir of its -Out>/done.flag = $RUN/done.flag
 [ ! -e "$RUN/done.flag" ] || { log "$RUN/done.flag exists: refusing (it would end the capture early)"; exit 1; }
+[ -z "$STOPSIG" ] || exit "$(sigrc)"
 log "running run-trial.sh on $RUN (image = pack + NV reference record); RECOVERY armed until verified"
-VERIFIED=0	# from here RECOVERY may change: only a new verification counts
-ARMED=1; TRIAL=1
+ARMED=1
 # (R17 S79) run-trial.sh gets the completed image's digest and the pinned capture's digest: it
 # refuses anything else, flashes the bytes it verified, and executes its own copy of the capture
 IMGSHA=$(sha256sum < "$PATCHED" | cut -c1-64)
 log "image digest $IMGSHA; capture digest ${CAPSHA:0:8} (both passed to run-trial.sh)"
+# (R18 S104) a signal between the start and recording the pid is handled right after it
+LAUNCHING=1
 EXPECT_CAP_SHA256=$CAPSHA "$RT" "$RUN" "$SECS" "$CAP" "$IMGSHA" &
 CHILD=$!
+LAUNCHING=0
+[ -n "$PENDSIG" ] && on_sig "$PENDSIG"
+TDL=$((SECONDS + TRIALMAX))
+wait_child "$TDL" || { log "run-trial.sh still running after ${TRIALMAX}s: stopping it"; on_sig TERM; }
 wait "$CHILD"
 rc=$?
 log "run-trial.sh rc=$rc"
@@ -286,9 +316,8 @@ if [ "$rc" = 0 ] && ! grep -q "PROBE + ROMRAM-START sent" "$RUN/capture.log" 2>/
 fi
 case $rc in
 0) ;;
-4) log "M1 DID NOT RUN: run-trial.sh rc=4 (no reboot into the trial: the reboot request failed or the 4.9 boot id did not change); verifying RECOVERY" ;;
-5) log "M1 FAILED: run-trial.sh rc=5 (the capture failed or shows no launch evidence); verifying RECOVERY" ;;
-6) log "M1 INDETERMINATE: run-trial.sh rc=6 (the 4.9 boot id after the return was unreadable: whether the trial ran is unknown; RECOVERY was not restored); verifying RECOVERY through the journal" ;;
+4) log "M1 DID NOT RUN: run-trial.sh rc=4 (the reboot request was refused definitely: no reboot into the trial)" ;;
+5) log "M1 FAILED: run-trial.sh rc=5 (the capture failed or shows no launch evidence)" ;;
 *) log "M1 run FAILED: run-trial.sh rc=$rc; RECOVERY may still be armed until verified" ;;
 esac
-exit "$rc"	# on_exit verifies RECOVERY (ARMED=1) and prints the RESULT line
+exit "$rc"	# on_exit: the restore step if needed, then the final verdict

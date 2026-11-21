@@ -4,7 +4,9 @@
 # with selectable behaviours. No phone, no adb, no real image. (R17) The fake
 # phone runs the REAL rt-op.sh (its journal, its validator, its restore) with
 # the phone's paths mapped to the state files. (R17b, Sol R11) A competing flash dispatched and
-# in flight at this script's own RECOVERY read (race_read = the read's number).
+# in flight at this script's own RECOVERY read (race_read = the read's number). (R18, Sol R12-P) The
+# owner lock (inherited by run-trial.sh), the final verdict as the last line (S101, S108, S109), a
+# second TERM forwarded (S103), the outer deadline on run-trial.sh (S104), --make-record moved out.
 # usage: modem-m1-run-test.sh <romram-src> <empty workdir>
 # Prints "modem-m1-run-test: PASS <n> checks".
 set -u
@@ -71,7 +73,21 @@ esac
 EOF
 # the phone's tools for the mapped rt-op.sh (no reboot anywhere on its PATH)
 mkdir -p "$W/fbin" "$W/toolbin"
-for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head; do MSYS=winsymlinks:sys ln -s "$(command -v $t)" "$W/toolbin/$t"; done
+for t in cat tail grep ln readlink rm mkdir chmod cp cut sleep mv head tr od cmp wc; do MSYS=winsymlinks:sys ln -s "$(command -v $t)" "$W/toolbin/$t"; done
+# (R18) the phone's kernel lock: the host's flock or, on Git Bash, a stand-in calling flock(2)
+if command -v flock > /dev/null; then ln -s "$(command -v flock)" "$W/toolbin/flock"
+else cat > "$W/fbin/flock" <<'EOF'
+#!/usr/bin/perl
+use strict; use Fcntl qw(:flock);
+my ($mode, $nb) = (LOCK_EX, 0); my $fd;
+for (@ARGV) { if (/^-([sxun]+)$/) { for my $c (split //, $1) { $mode = LOCK_SH if $c eq 's'; $mode = LOCK_EX if $c eq 'x'; $mode = LOCK_UN if $c eq 'u'; $nb = 1 if $c eq 'n'; } } elsif (/^\d+$/) { $fd = $_; } else { exit 2; } }
+defined $fd or exit 2;
+my $fh;
+open($fh, ">>&=", $fd) or exit 1;
+flock($fh, $mode | ($nb ? LOCK_NB : 0)) or exit 1;
+exit 0;
+EOF
+fi
 printf '#!/bin/bash\nfor f; do [ -f "$f" ] || exit 1; read -r h < "$f"; echo "$h  $f"; done\n' > "$W/fbin/sha256sum"
 printf '#!/bin/bash\nfor a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_slow" ] && sleep "$(cat "$PHONE/dd_slow")"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
@@ -81,12 +97,14 @@ export W_FBIN=$W/fbin W_TOOLBIN=$W/toolbin BASH_BIN=$(command -v bash) MSYS=wins
 {
 	echo '#!/bin/bash'
 	echo "RESTORE=$RESTORE"
-	echo '# (the real script logs "RECOVERY STILL ARMED" when its verified restore fails)'
+	echo '# (the real script ends with its final verdict, "RECOVERY MAY BE ARMED" when it cannot verify)'
 	cat <<'EOF'
 P=$PHONE; D=$1
 echo "run-trial $*" >> "$P/calls.log"
 echo "expect_cap=${EXPECT_CAP_SHA256:-}" >> "$P/calls.log"
 echo $$ > "$P/rt.pid"
+# (R18 A) the ownership is inherited from the wrapper (its token and its open lock)
+if ( A=/bin/false; log() { :; }; . "$CROWNLTE_M1_TOOLS/rt-journal.sh"; rtj_own fake-run-trial ); then echo "owner inherited" >> "$P/calls.log"; else echo "owner NOT inherited" >> "$P/calls.log"; fi
 # a capture that started the container (R13: the wrapper checks it after rc 0)
 [ "$(cat "$P/rt_mode")" = nostart ] || echo "PROBE + ROMRAM-START sent at 65.8s" > "$D/capture.log"
 # the flashed image must carry the reference record of the phone's NV
@@ -96,15 +114,20 @@ sha256sum "$D/recovery.img" | cut -c1-64 > "$P/recovery"	# flashed: RECOVERY is 
 case $(cat "$P/rt_mode") in
 ok) cp "$P/bright" "$P/recovery"; exit 0 ;;
 diesmidflash)	# killed hard mid-write: the phone-side flash goes on for 3 s and finishes
+	# (R18) the phone-side writer holds the phone's kernel lock while it runs, as rt-op.sh does
+	FL=$(command -v flock || echo "$W_FBIN/flock"); h=$(cat "$P/recovery")
 	echo "12:00:00 flash-start" >> "$D/trial-progress.log"
 	echo "xf dispatched flash $(cat "$P/boot")" >> "$P/journal"
-	( sleep 3; echo "xf done flash $(cat "$P/recovery")" >> "$P/journal" ) > /dev/null 2>&1 < /dev/null &
-	echo "xf start flash $! $(cat "$P/boot")" >> "$P/journal"
+	( { "$FL" -x 9; : > "$P/held"; sleep 3; echo "xf done flash $h" >> "$P/journal"; } 9>>"$P/rt-lock" ) > /dev/null 2>&1 < /dev/null &
+	for i in $(seq 1 50); do [ -e "$P/held" ] && break; sleep 0.1; done
+	echo "xf start flash $! $(cat "$P/boot") $h -" >> "$P/journal"
 	exit 143 ;;
 uncertain)	# a flash whose writer never ends (within the test)
+	FL=$(command -v flock || echo "$W_FBIN/flock")
 	printf '%s\n' "12:00:00 flash-start" "12:00:02 flash-uncertain" >> "$D/trial-progress.log"
-	sleep 60 > /dev/null 2>&1 < /dev/null &
-	printf '%s\n' "xf dispatched flash $(cat "$P/boot")" "xf start flash $! $(cat "$P/boot")" >> "$P/journal"
+	( { "$FL" -x 9; : > "$P/held"; exec sleep 60; } 9>>"$P/rt-lock" ) > /dev/null 2>&1 < /dev/null &
+	for i in $(seq 1 50); do [ -e "$P/held" ] && break; sleep 0.1; done
+	printf '%s\n' "xf dispatched flash $(cat "$P/boot")" "xf start flash $! $(cat "$P/boot") $(cat "$P/recovery") -" >> "$P/journal"
 	exit 3 ;;
 diesdispatched)	# (R15 B1) killed after journaling a flash dispatch whose launch may still arrive
 	echo "12:00:00 flash-start" >> "$D/trial-progress.log"
@@ -112,22 +135,26 @@ diesdispatched)	# (R15 B1) killed after journaling a flash dispatch whose launch
 	echo "xf dispatched flash $(cat "$P/boot")" >> "$P/journal"
 	exit 143 ;;
 pending)	# a reboot requested on this boot
-	b=$(cat "$P/boot"); printf '%s\n' "x dispatched reboot-recovery $b" "x start reboot-recovery 999999 $b" "x requested reboot-recovery $b" >> "$P/journal"; exit 3 ;;
-indeterminate) cp "$P/bright" "$P/recovery"; exit 6 ;;	# restored; boot id unreadable
+	b=$(cat "$P/boot"); printf '%s\n' "x dispatched reboot-recovery $b" "x start reboot-recovery 999999 $b - -" "x requested reboot-recovery $b" >> "$P/journal"; exit 3 ;;
+indeterminate) cp "$P/bright" "$P/recovery"; echo "RECOVERY MAY BE ARMED: the 4.9 boot id after the return is unreadable"; exit 3 ;;	# (R18 S109) no rc 6 any more
 nostart) cp "$P/bright" "$P/recovery"; exit 0 ;;	# restored, but no START in the capture
 noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did not change"; exit 4 ;;	# restored, did not run
 capfail) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: capture script exited 1"; exit 5 ;;	# restored, not captured
 lie) exit 0 ;;
 rc4armed) echo "TRIAL FAILED: reboot request refused"; exit 4 ;;	# (S78) left armed, rc 4
 ignoreterm) trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (S80)
+ignoreterm-clean) cp "$P/bright" "$P/recovery"; trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (R18) RECOVERY normal meanwhile
 restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
 back_on_trial_kernel) echo 6.12.0-crownlte > "$P/kernel"; echo "RECOVERY STILL ARMED: not on 4.9"; exit 3 ;;
 noreturn) rm -f "$P/online"; echo "RECOVERY STILL ARMED: phone not reachable over adb"; exit 3 ;;
 hang) [ -e "$P/in_recovery" ] && echo 6.12.0-crownlte > "$P/kernel"; touch "$P/rt_running"; sleep 60 & wait $! ;;
+twostage)	# (S103) the first TERM is deferred (restored later), the second stops it at once with a handoff
+	trap 'if [ -e "$P/got1" ]; then echo "RECOVERY MAY BE ARMED: stopped by a second signal; restore-after-hang.sh --reboot-first rtX"; exit 3; fi; touch "$P/got1"' TERM
+	touch "$P/rt_running"; for i in $(seq 1 60); do sleep 1 & wait $!; done; exit 0 ;;
 esac
 EOF
 } > "$W/run-trial.sh"
-grep -v "RECOVERY STILL ARMED" "$W/run-trial.sh" > "$W/rt-no-verified-restore.sh"
+grep -v "RECOVERY MAY BE ARMED" "$W/run-trial.sh" > "$W/rt-no-verified-restore.sh"
 sed "s/^RESTORE=.*/RESTORE=$NVSHA/" "$W/run-trial.sh" > "$W/rt-other-image.sh"
 chmod 755 "$W/adb" "$W/run-trial.sh" "$W/rt-no-verified-restore.sh" "$W/rt-other-image.sh"
 
@@ -161,12 +188,13 @@ mkphone() { # rt mode
 	sed -e "s#^D=/data/local/tmp\$#D=$P#" -e "s#^J=/data/local/tmp/rt-journal2\$#J=$P/journal#" \
 	    -e "s#^M=/data/local/tmp/rt-journal2.init\$#M=$P/journal.init#" -e "s#^T=/dev/block/by-name/RECOVERY\$#T=$P/recovery#" \
 	    -e "s#^BF=/proc/sys/kernel/random/boot_id\$#BF=$P/boot#" -e "s#^PRIV=/data/local/tmp/rt-priv\$#PRIV=$P/rt-priv#" \
+	    -e "s#^LF=/data/local/tmp/rt-lock\$#LF=$P/rt-lock#" -e "s#^DIAG=/data/local/tmp/rt-diag.log\$#DIAG=$P/rt-diag.log#" \
 	    -e "s#^HOLD=120\$#HOLD=4#" "$SRC/rt-op.sh" > "$P/rt-op.sh"
 	grep -qx 'RB=reboot' "$P/rt-op.sh" && ! grep -v '^[[:space:]]*#' "$P/rt-op.sh" | grep -q '/data/local/tmp\|/dev/block\|/proc/sys' ||
 		{ echo "ABORT: the mapped rt-op.sh is not safe to run here"; exit 2; }
 }
 PACK=$W/pack; RTF=$W/run-trial.sh; SAMPLE=0
-wenv() { echo CROWNLTE_M1_TOOLS="$SRC" CROWNLTE_M1_CYGPATH="$W/cygpath" RTJ_OPWAIT=${TOPW:-10} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 PHONE="$P" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE" CROWNLTE_M1_CAPTURE="${CAPF:-$W/cap.ps1}" CROWNLTE_M1_CAPTURE_SHA256="$CAPSHA"; }
+wenv() { echo CROWNLTE_M1_TOOLS="$SRC" CROWNLTE_M1_CYGPATH="$W/cygpath" RTJ_OPWAIT=${TOPW:-10} RTJ_POLL=0.5 ANDROID_SERIAL=emulator-5554 PHONE="$P" RTJ_OWNER_LOCK="$P/pc-owner.lock" CROWNLTE_M1_ADB="$W/adb" CROWNLTE_M1_RUN_TRIAL="$RTF" CROWNLTE_M1_SAMPLE_SECS="$SAMPLE" CROWNLTE_M1_CAPTURE="${CAPF:-$W/cap.ps1}" CROWNLTE_M1_CAPTURE_SHA256="$CAPSHA"; }
 runw() { # $1: extra env (M1_GO=1 or empty)
 	runs0=$(nruns)
 	env $(wenv) $1 timeout 120 bash "$WR" "$PACK" "$CSECS" $XARG > "$W/out" 2>&1
@@ -189,14 +217,21 @@ runw_kill() { # $1 env, $2 signal, $3 file that shows the moment has come
 nruns() { ls -d "$PACK"/run-* 2>/dev/null | wc -l; }
 patched_left() { ls "$PACK"/run-*/recovery.img >/dev/null 2>&1; }
 last() { tail -1 "$W/out"; }
+# (R18 C) res: the RESULT line (the one before the final verdict); vok / varmed: the final verdict last
+res() { grep "RESULT:" "$W/out" | tail -1; }
+vok() { last | grep -q "RECOVERY restored (verified $RESTORE)"; }
+varmed() { last | grep -q "RECOVERY MAY BE ARMED: "; }
+UNVERIFIED='refused before touching the phone; RECOVERY not checked by this run'
+VERIFIED_OK='RECOVERY not armed (verified by the final verdict below)'
+ARMEDR='RECOVERY MAY BE ARMED (see the final verdict below)'
 has() { grep -q -- "$1" "$W/out"; }
 ndd() { if [ -e "$P/dd.log" ]; then wc -l < "$P/dd.log"; else echo 0; fi; }
 started() { grep -q "^run-trial" "$P/calls.log"; }
 
 T=success; mkphone ok; runw M1_GO=1
 check '[ $RC = 0 ]' "rc $RC"
-check 'last | grep -q "RESULT: rc=0; RECOVERY not armed"' "result line: $(last)"
-check 'has "RECOVERY verified: the normal image"' "not verified"
+check '{ res | grep -qF "RESULT: rc=0; $VERIFIED_OK" && vok; }' "result line: $(last)"
+check 'vok && grep -q "^owner inherited$" "$P/calls.log"' "(R18) not verified last, or run-trial.sh did not inherit the ownership: $(last); $(grep owner "$P/calls.log")"
 check '! patched_left' "patched copy left"
 check '[ $(nruns) = $((runs0 + 1)) ]' "run dir"
 check '[ -e "$P/trial_removed" ]' "staged trial image not removed on the phone"
@@ -210,34 +245,34 @@ T=restore-fails; mkphone restore_fail; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
 check 'has "M1 run FAILED: run-trial.sh rc=3"' "failure not reported"
 check 'has "RECOVERY STILL ARMED: restore failed 3 times"' "armed not reported"
-check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '[ "$(ndd)" = 3 ]' "dd attempts $(ndd)"
 check '! patched_left' "patched copy left"
 
 T=restore-fails-wrapper-restores; mkphone restore_fail; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 3 ]' "run-trial status not propagated: rc $RC"
-check 'last | grep -q "RESULT: rc=3; RECOVERY not armed"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
 
 T=never-returns; mkphone noreturn; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
-check 'has "RECOVERY STILL ARMED: the phone is not reachable on 4.9"' "unreachable not reported"
-check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check 'has "restore step: the phone is not reachable on 4.9" && has "RECOVERY MAY BE ARMED: the phone is not reachable on its normal 4.9 system"' "unreachable not reported"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '! patched_left' "patched copy left"
 
 T=back-on-trial-kernel; mkphone back_on_trial_kernel; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
 check '[ "$(ndd)" = 0 ]' "restored while not on 4.9"
-check 'last | grep -q "RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 
 T=run-trial-lies-restored; mkphone lie; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 0 ]' "rc $RC"
-check 'has "RECOVERY is not the normal image: restoring"' "no independent check"
-check 'last | grep -q "RESULT: rc=0; RECOVERY not armed"' "result line: $(last)"
+check 'has "restore step: RECOVERY restored through the phone journal"' "no independent check"
+check '{ res | grep -qF "RESULT: rc=0; $VERIFIED_OK" && vok; }' "result line: $(last)"
 
 T=run-trial-lies-unrestorable; mkphone lie; runw M1_GO=1
 check '[ $RC = 3 ]' "rc 0 with RECOVERY armed: rc $RC"
-check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 
 T=bright-image-wrong; mkphone restore_fail; echo 0000 > "$P/bright"; touch "$P/dd_works"; runw M1_GO=1
 check '[ $RC = 3 ]' "rc $RC"
@@ -251,7 +286,7 @@ check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 
 check '[ $RC = 143 ]' "rc $RC"
 check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
 check '! patched_left' "patched copy left"
-check 'last | grep -q "RESULT: rc=143; RECOVERY not armed"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=143; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '[ "$(cat $P/recovery)" = $RESTORE ]' "RECOVERY not restored"
 
 T=interrupted-during-trial; mkphone hang; touch "$P/dd_works"
@@ -261,7 +296,7 @@ check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 
 check '[ $RC = 130 ]' "rc $RC"
 check '! kill -0 $(cat $P/rt.pid) 2>/dev/null' "run-trial.sh left running"
 check '! patched_left' "patched copy left"
-check 'last | grep -q "RESULT: rc=130; RECOVERY not armed"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=130; $VERIFIED_OK" && vok; }' "result line: $(last)"
 
 T=terminated-phone-on-trial-kernel; mkphone hang; touch "$P/in_recovery" "$P/dd_works"
 runw_kill M1_GO=1 TERM "$P/rt_running"
@@ -269,21 +304,19 @@ check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 
 # (R17 S78) the exit status follows the final verification: not verified, so 3 (not 143)
 check '[ $RC = 3 ] && has "exit status 3: RECOVERY is not verified (this run had ended with 143)"' "rc $RC"
 check '[ "$(ndd)" = 0 ]' "restored while on the trial kernel"
-check 'last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '! patched_left' "patched copy left"
 
 # ---- before arming (R4 S11): the RESULT line says "not armed" only after this
 # invocation read RECOVERY = 8763860c; a refusal never writes to the phone
-UNVERIFIED='RECOVERY MAY STILL BE ARMED (not verified in this run'
-VERIFIED_OK='RECOVERY not armed (verified normal in this run)'
 nowrite() { ! grep -qE "dd if=|rm -f" "$P/calls.log"; }
 
 T=terminated-before-arming-after-verify; mkphone ok; SAMPLE=30
 runw_kill M1_GO=1 TERM "$P/nvreads"
 SAMPLE=0
-check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 s)"
+check '[ $KILLSECS -le 15 ]' "reacted after $KILLSECS s (the NV sampling pause is 30 s: not interruptible?)"
 check '[ $RC = 143 ]' "rc $RC"
-check 'last | grep -qF "RESULT: rc=143; $VERIFIED_OK"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=143; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '! started' "run-trial.sh started"
 check '[ $(nruns) = $runs0 ]' "run dir created"
 check 'nowrite' "wrote to the phone"
@@ -291,15 +324,16 @@ check 'nowrite' "wrote to the phone"
 T=terminated-before-verify; mkphone ok; touch "$P/slow_recovery_read"
 runw_kill M1_GO=1 TERM "$P/reading_recovery"
 check '[ $KILLSECS -le 30 ]' "reacted after $KILLSECS s (the child would run 60 s)"
-check '[ $RC = 143 ]' "rc $RC"
-check 'last | grep -qF "RESULT: rc=143; $UNVERIFIED"' "result line: $(last)"
+# (R18) RECOVERY cannot be read: the final verdict does not verify it: 3, not 143
+check '[ $RC = 3 ]' "rc $RC"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '! started' "run-trial.sh started"
 check 'nowrite' "wrote to the phone"
 
 T=interrupted-before-verify; mkphone ok; touch "$P/slow_recovery_read"
 runw_kill M1_GO=1 INT "$P/reading_recovery"
-check '[ $RC = 130 ]' "rc $RC"
-check 'last | grep -qF "RESULT: rc=130; $UNVERIFIED"' "result line: $(last)"
+check '[ $RC = 3 ]' "rc $RC"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check 'nowrite' "wrote to the phone"
 
 T=no-go; mkphone ok; runw ""
@@ -312,30 +346,30 @@ T=nv-unstable; mkphone ok; echo "1048576 222222222222222222222222222222222222222
 check '[ $RC = 1 ]' "rc $RC"
 check '! started' "run-trial.sh started"
 check '[ $(nruns) = $runs0 ]' "run dir created"
-check 'last | grep -qF "RESULT: rc=1; $VERIFIED_OK"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=1; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check 'nowrite' "wrote to the phone"
 
 T=recovery-not-normal-before; mkphone ok; echo abcd > "$P/recovery"; touch "$P/dd_works"; runw M1_GO=1
-check '[ $RC = 1 ]' "rc $RC"
+check '[ $RC = 3 ]' "rc $RC"
 check '! started' "run-trial.sh started"
 check 'has "RECOVERY is not the normal image before the trial: refusing"' "not refused"
-check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '[ "$(ndd)" = 0 ] && nowrite' "preflight refusal wrote to the phone"
 check '[ "$(cat $P/recovery)" = abcd ]' "RECOVERY changed"
 
 T=phone-unreachable-before; mkphone ok; rm -f "$P/online"; runw M1_GO=1
-check '[ $RC = 1 ]' "rc $RC"
-check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check '[ $RC = 3 ]' "rc $RC"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check 'nowrite' "wrote to the phone"
 
 T=phone-not-on-4.9-before; mkphone ok; echo 6.12.0-crownlte > "$P/kernel"; runw M1_GO=1
-check '[ $RC = 1 ]' "rc $RC"
-check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
+check '[ $RC = 3 ]' "rc $RC"
+check '{ res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "result line: $(last)"
 check '! grep -q "by-name/RECOVERY" "$P/calls.log" && nowrite' "touched RECOVERY off 4.9"
 
 T=run-trial-without-verified-restore; mkphone ok; RTF=$W/rt-no-verified-restore.sh; runw M1_GO=1; RTF=$W/run-trial.sh
 check '[ $RC = 1 ]' "rc $RC"
-check 'has "has no verified restore"' "not refused"
+check 'has "has no final verdict (R18)"' "not refused"
 check '! started' "run-trial.sh started"
 check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 
@@ -375,70 +409,105 @@ check 'last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "result line: $(last)"
 # R12: run-trial.sh exit 4 (did not run) and 5 (capture failed): reported, RECOVERY verified, never rc=0
 T=trial-did-not-run; mkphone noreboot; runw M1_GO=1
 check '[ $RC = 4 ] && has "M1 DID NOT RUN: run-trial.sh rc=4"' "rc 4 not reported (rc $RC)"
-check 'last | grep -qF "RESULT: rc=4; $VERIFIED_OK"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=4; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '! grep -q "RESULT: rc=0" "$W/out" && ! patched_left' "rc 4: rc=0 printed or patched copy left"
 T=capture-failed; mkphone capfail; runw M1_GO=1
 check '[ $RC = 5 ] && has "M1 FAILED: run-trial.sh rc=5"' "rc 5 not reported (rc $RC)"
-check 'last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=5; $VERIFIED_OK" && vok; }' "result line: $(last)"
 check '! grep -q "RESULT: rc=0" "$W/out"' "rc 5: rc=0 printed"
 
 # R13 S53: a write in flight when run-trial.sh stopped: RECOVERY is not read, possibly armed
 # (R14) the phone journal decides: a flash still running when run-trial.sh died is waited for
 # (bounded), then RECOVERY is restored through a journaled write after it
 T=dies-mid-flash; mkphone diesmidflash; touch "$P/dd_works"; runw M1_GO=1
-check '[ $RC = 143 ] && last | grep -qF "RESULT: rc=143; $VERIFIED_OK"' "in-flight flash not awaited / not restored (rc $RC): $(last)"
+check '[ $RC = 143 ] && { res | grep -qF "RESULT: rc=143; $VERIFIED_OK" && vok; }' "in-flight flash not awaited / not restored (rc $RC): $(last)"
 jl() { grep -n -- "$1" "$P/journal" | head -1 | cut -d: -f1; }
 check '[ "$(ndd)" = 1 ] && [ -n "$(jl " start restore ")" ] && [ "$(jl "^xf done flash")" -lt "$(jl " start restore ")" ]' "the restore did not follow the flash's end: $(tr "\n" "|" < "$P/journal")"
 # (R15 B1) an open dispatch with RECOVERY still normal is not "verified": a journaled restore
 # (which cancels the dispatch on the phone) is written first
 T=dies-dispatched; mkphone diesdispatched; touch "$P/dd_works"; runw M1_GO=1
-check '[ $RC = 143 ] && last | grep -qF "RESULT: rc=143; $VERIFIED_OK" && [ "$(ndd)" = 1 ] && has "xf flash dispatched .* open on this boot: a restore cancels it" && grep -q "^xf cancelled flash " "$P/journal"' "an open dispatch taken as verified (rc $RC, $(ndd) writes): $(last)"
+check '[ $RC = 143 ] && { res | grep -qF "RESULT: rc=143; $VERIFIED_OK" && vok; } && [ "$(ndd)" = 1 ] && has "xf flash dispatched .* open on this boot: a restore cancels it" && grep -q " start restore [0-9]* [^ ]* [0-9a-f]* xf$" "$P/journal"' "an open dispatch taken as verified (rc $RC, $(ndd) writes): $(last)"
 T=write-uncertain; mkphone uncertain; TOPW=3 runw M1_GO=1
-check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (the phone journal shows a write in flight or unfinished, or a reboot pending)"' "uncertain write (rc $RC): $(last)"
+check '[ $RC = 3 ] && { res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; }' "uncertain write (rc $RC): $(last)"
 check '[ "$(ndd)" = 0 ] && has "is still running"' "written while a write ran"
 T=reboot-pending; mkphone pending; runw M1_GO=1
-check '[ $RC = 3 ] && last | grep -qF "RECOVERY MAY STILL BE ARMED (the phone journal shows" && [ "$(ndd)" = 0 ] && has "reboot x requested on this boot"' "pending reboot (rc $RC): $(last)"
+check '[ $RC = 3 ] && varmed && [ "$(ndd)" = 0 ] && has "reboot x requested on this boot"' "pending reboot (rc $RC): $(last)"
 # (R14 S69) a hanging adb call is bounded (timeout -k): the wrapper ends, with its RESULT line
 T=adb-hangs; mkphone ok; touch "$P/hang_getstate"; t0=$SECONDS; runw M1_GO=1; DUR=$((SECONDS - t0))
-check '[ $RC = 1 ] && [ $DUR -lt 60 ] && last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "hanging adb not bounded (rc $RC, $DUR s): $(last)"
+check '[ $RC = 1 ] && [ $DUR -lt 60 ] && { res | grep -qF "RESULT: rc=1; $VERIFIED_OK" && vok; }' "hanging adb not bounded (rc $RC, $DUR s): $(last)"
 T=no-library; mkphone ok; mkdir -p "$W/nolib"; runw "M1_GO=1 CROWNLTE_M1_TOOLS=$W/nolib"
 check '[ $RC = 1 ] && has "rt-journal.sh or rt-op.sh missing" && ! started' "missing journal library not refused (rc $RC)"
 T=indeterminate; mkphone indeterminate; runw M1_GO=1
-check '[ $RC = 6 ] && has "M1 INDETERMINATE: run-trial.sh rc=6" && last | grep -qF "RESULT: rc=6; $VERIFIED_OK"' "rc 6 (rc $RC): $(last)"
+check '[ $RC = 3 ] && has "M1 run FAILED: run-trial.sh rc=3" && { res | grep -qF "RESULT: rc=3; $VERIFIED_OK" && vok; }' "(S109) run-trial.sh's rc 3 for an unreadable boot id (rc $RC): $(last)"
 T=no-start; mkphone nostart; runw M1_GO=1
-check '[ $RC = 5 ] && has "M1 FAILED: the capture shows no" && last | grep -qF "RESULT: rc=5; $VERIFIED_OK"' "no START after rc 0 (rc $RC): $(last)"
+check '[ $RC = 5 ] && has "M1 FAILED: the capture shows no" && { res | grep -qF "RESULT: rc=5; $VERIFIED_OK" && vok; }' "no START after rc 0 (rc $RC): $(last)"
 
 T=capture-secs-700; mkphone ok; CSECS=700; runw M1_GO=1; CSECS=720
 check '[ $RC = 0 ] && started' "capture-seconds 700 refused (rc $RC)"
 
 # after a trial the RESULT line keeps its meaning
 T=success-result-text; mkphone ok; runw M1_GO=1
-check 'last | grep -qF "RESULT: rc=0; $VERIFIED_OK"' "result line: $(last)"
+check '{ res | grep -qF "RESULT: rc=0; $VERIFIED_OK" && vok; }' "result line: $(last)"
 
 # ==== Sol R10c reproductions for the wrapper (S78, S79, S80) ====
 # S78: the exit status follows the final verification (never 4/5 with RECOVERY possibly armed)
 T=s78-rc4-armed; mkphone rc4armed; runw M1_GO=1
-check '[ $RC = 3 ] && last | grep -q "RESULT: rc=3; RECOVERY MAY STILL BE ARMED" && has "run-trial.sh rc=4"' "S78: rc $RC with $(last)"
+check '[ $RC = 3 ] && { res | grep -qF "RESULT: rc=3; $ARMEDR" && varmed; } && has "run-trial.sh rc=4"' "S78: rc $RC with $(last)"
 # S79: the wrapper passes the completed image digest and the pinned capture digest
 T=s79-digests; mkphone ok; runw M1_GO=1
 check 'grep -q "^run-trial .*cap.ps1 [0-9a-f]\{64\}$" "$P/calls.log" && grep -q "^expect_cap=$CAPSHA$" "$P/calls.log"' "S79: digests not passed: $(grep -E "^run-trial|^expect_cap" "$P/calls.log" | tr "\n" " ")"
 # S80: the cleanup wait for run-trial.sh is bounded
 T=s80-child-ignores-term; mkphone ignoreterm; touch "$P/dd_works"
 runw_kill "M1_GO=1 CROWNLTE_M1_CHILD_WAIT=5" TERM "$P/rt_running"
-check '[ $KILLSECS -le 20 ] && [ $RC = 3 ] && has "still running 5s after TERM"' "S80: the wrapper waited $KILLSECS s for a child that ignores TERM (rc $RC)"
+check '[ $KILLSECS -le 20 ] && [ $RC = 3 ] && has "still running 5s after the stop request" && varmed && ! has "RECOVERY restored (verified"' "S80: the wrapper waited $KILLSECS s for a child that ignores TERM, or verified beside it (rc $RC)"
+pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
+# (R18) ... even while RECOVERY reads normal: never verified beside a run-trial.sh that may still act
+T=s80-child-clean; mkphone ignoreterm-clean
+runw_kill "M1_GO=1 CROWNLTE_M1_CHILD_WAIT=5" TERM "$P/rt_running"
+check '[ $RC = 3 ] && has "still running 5s after the stop request" && varmed && last | grep -q "run-trial.sh (pid [0-9]*) is still running" && ! has "RECOVERY restored (verified"' "R18: verified beside a run-trial.sh that is still running (rc $RC): $(last)"
 pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
 
 # ==== Sol R11 #1 for the wrapper (R17b): verification beside a competing flash ====
 R4=4444444444444444444444444444444444444444444444444444444444444444
 jw() { local i; for i in $(seq 1 300); do grep -q -- "$1" "$P/journal" && return 0; sleep 0.1; done; return 1; }
 # in flight at the final verification's own read: not "verified", restored after it, then verified
-T=r11-final-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 3 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
+T=r11-final-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 2 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
 jw "^cf done flash"; sleep 0.5
-check '[ $RC = 0 ] && last | grep -qF "RESULT: rc=0; $VERIFIED_OK" && grep -q "^cf done flash $R4" "$P/journal" && [ "$(cat "$P/recovery")" = $RESTORE ] && [ "$(grep -n "^cf done flash" "$P/journal" | cut -d: -f1)" -lt "$(grep -n " start restore " "$P/journal" | head -1 | cut -d: -f1)" ]' "R11 #1: the wrapper verified beside a flash in flight (rc $RC, RECOVERY $(cut -c1-8 "$P/recovery")): $(tr "\n" "|" < "$P/journal")"
+check '[ $RC = 0 ] && { res | grep -qF "RESULT: rc=0; $VERIFIED_OK" && vok; } && grep -q "^cf done flash $R4" "$P/journal" && [ "$(cat "$P/recovery")" = $RESTORE ] && [ "$(grep -n "^cf done flash" "$P/journal" | cut -d: -f1)" -lt "$(grep -n " start restore " "$P/journal" | head -1 | cut -d: -f1)" ]' "R11 #1: the wrapper verified beside a flash in flight (rc $RC, RECOVERY $(cut -c1-8 "$P/recovery")): $(tr "\n" "|" < "$P/journal")"
 # in flight at the preflight's own read: refused, run-trial.sh not started
 T=r11-preflight-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 1 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
 jw "^cf done flash"
-check '[ $RC = 1 ] && ! started && has "RECOVERY is not the normal image before the trial: refusing (not verified"' "R11 #1: the preflight verified beside a flash in flight (rc $RC): $(grep -i recovery "$W/out" | tail -2 | tr "\n" " ")"
+check '[ $RC = 3 ] && ! started && has "RECOVERY is not the normal image before the trial: refusing (not verified" && varmed' "R11 #1: the preflight verified beside a flash in flight (rc $RC): $(grep -i recovery "$W/out" | tail -2 | tr "\n" " ")"
+# (R18 C) in flight at the final verdict's own read: never verified, nothing written after it
+T=r11-verdict-race; mkphone ok; touch "$P/dd_works"; echo $R4 > "$P/racesrc"; echo 3 > "$P/race_read"; echo 3 > "$P/dd_slow"; runw M1_GO=1
+jw "^cf done flash"; sleep 0.5
+check '[ $RC = 3 ] && varmed && ! has "RECOVERY restored (verified" && [ "$(cat "$P/recovery")" = $R4 ]' "R18: verified beside a flash in flight at the verdict (rc $RC): $(last)"
+
+# ==== Sol R12-P (R18) ====
+# S101: one owner per phone: a wrapper beside another owner touches nothing
+T=s101-owner; mkphone ok; rm -f "$P/oheld"
+perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; open(my $o, ">", $ARGV[1]); close $o; sleep 30; exit 0' "$P/pc-owner.lock" "$P/oheld" > /dev/null 2>&1 < /dev/null & OH=$!
+for i in $(seq 1 50); do [ -e "$P/oheld" ] && break; sleep 0.1; done
+runw M1_GO=1; kill $OH 2>/dev/null; wait $OH 2>/dev/null
+check '[ $RC = 1 ] && has "refused: another tool owns the phone on this PC" && [ ! -s "$P/calls.log" ] && ! started && last | grep -qF "RESULT: rc=1; $UNVERIFIED"' "S101: a second controller touched the phone (rc $RC): $(head -2 "$P/calls.log" | tr "\n" " ")"
+# S101: RECOVERY changed during the NV sampling (after the preflight check): never reported verified
+T=s101-nv-race; mkphone ok; echo "1048576 2222222222222222222222222222222222222222222222222222222222222222" > "$P/nv2"; SAMPLE=3
+( for i in $(seq 1 100); do [ -e "$P/nvreads" ] && break; sleep 0.1; done; echo abcd > "$P/recovery" ) & runw M1_GO=1; wait; SAMPLE=0
+check '[ $RC = 3 ] && has "nv_data.bin changed" && varmed && ! has "RECOVERY not armed"' "S101: the preflight verification reused after the NV sampling (rc $RC): $(last)"
+# S103: a second TERM is forwarded to run-trial.sh, which stops at once; the wrapper too (no restore)
+T=s103-second-term; mkphone twostage; touch "$P/dd_works"
+env $(wenv) M1_GO=1 bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
+for i in $(seq 1 100); do [ -e "$P/rt_running" ] && break; sleep 0.1; done; sleep 0.3
+t0=$SECONDS; kill -TERM $WP; for i in $(seq 1 100); do [ -e "$P/got1" ] && break; sleep 0.1; done; sleep 0.3; kill -TERM $WP; wait $WP; RC=$?; D2=$((SECONDS - t0))
+check '[ $RC = 3 ] && has "interrupted again (TERM): forwarded to run-trial.sh" && has "restore-after-hang.sh --reboot-first rtX" && varmed && [ "$(ndd)" = 0 ] && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && [ $D2 -le 15 ]' "S103: the second TERM not forwarded, or the wrapper went on (rc $RC, $D2 s): $(tail -3 "$W/out" | tr "\n" " ")"
+# S104: run-trial.sh as a whole is bounded (CROWNLTE_M1_TRIAL_MAX)
+T=s104-trial-max; mkphone hang; touch "$P/dd_works"; t0=$SECONDS; runw "M1_GO=1 CROWNLTE_M1_TRIAL_MAX=3"; DUR=$((SECONDS - t0))
+check '[ $DUR -lt 90 ] && has "run-trial.sh still running after 3s: stopping it" && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && vok' "S104: no outer deadline on run-trial.sh (rc $RC, $DUR s)"
+# S108: --make-record is not an option of the operational tool; the separate writer works
+T=s108-make-record; mkphone ok; env $(wenv) M1_GO=1 bash "$WR" --make-record $NVSHA 1048576 "$W/rec.bin" > "$W/out" 2>&1; RC=$?
+check '[ $RC = 1 ] && has "not an option of this tool" && [ ! -e "$W/rec.bin" ] && [ ! -s "$P/calls.log" ]' "S108: --make-record accepted (rc $RC)"
+rm -f "$W/rec2.bin"; bash "$SRC/modem-m1-make-record.sh" $NVSHA 1048576 "$W/rec2.bin"; RC=$?
+check '[ $RC = 0 ] && [ "$(stat -c %s "$W/rec2.bin")" = 4096 ] && [ "$(head -c 17 "$W/rec2.bin")" = CROWNLTE-NVREF-1 ] && grep -aq "^nv_sha256=$NVSHA$" "$W/rec2.bin"' "S108: modem-m1-make-record.sh (rc $RC)"
 
 if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
 echo "modem-m1-run-test: PASS $checks checks"
