@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# rt-op.sh (round 18): the ONE device-side authority over RECOVERY writes and reboot requests on
+# rt-op.sh (round 18b): the ONE device-side authority over RECOVERY writes and reboot requests on
 # the 4.9 phone (as root). The PC (rt-journal.sh) never writes the journal or RECOVERY and never
 # sends a reboot itself; it calls this script, which is pushed to /data/local/tmp/rt-op.sh and
 # checked by hash. POSIX sh (mksh R59), toybox 0.8.12.
@@ -84,7 +84,23 @@ LF=/data/local/tmp/rt-lock
 DIAG=/data/local/tmp/rt-diag.log
 ORIG=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 SNAP=$D/rt-snap.$$
-trap 'rm -f "$SNAP"' EXIT
+JREC=$D/rt-rec.$$
+trap 'rm -f "$SNAP" "$SNAP.z" "$SNAP.l" "$SNAP.n" "$JREC" "$JREC.b"' EXIT
+# (R18b D8) a pipeline fails when any of its commands fails (mksh, bash); every status that a
+# decision needs is also taken from single commands, not from pipelines
+set -o pipefail 2>/dev/null
+# (R18b) DURABILITY. /data is f2fs with fsync_mode=nobarrier and the UFS write cache is write-back.
+# Each journal append is flushed per file (toybox fsync: f2fs writes the file and reports an error)
+# and then globally (sync: the f2fs checkpoint goes with a cache flush, REQ_PREFLUSH|REQ_FUA), and
+# is read back as the journal's exact last bytes, newline included: "dispatched" and "start" are
+# durable before the slot is written. The slot is written with dd conv=fsync (blkdev_fsync: the
+# device cache is flushed), its page cache is then dropped (blockdev --flushbufs) and only then is it
+# read back, from the device. A write dispatch of an earlier boot without an end, once a newer boot
+# is known, leaves the slot unresolved (a lost "start" after a power cut cannot hide a write).
+# (R18b D4) THE LOCK FILE'S IDENTITY: init records the lock file's device:inode in the marker
+# ("lock <dev>:<ino>"), and every lock taken is checked against it (fd 9, the path and the record
+# must agree). A lock file renamed, replaced or removed is refused by everyone ("lock-replaced"):
+# two holders on two inodes cannot happen silently. The lock file is never removed.
 is_boot() { case "$1" in ????????-????-????-????-????????????) case "$1" in *[!0-9a-f-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
 is_id() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac; [ "${#1}" -le 64 ]; }
 is_sha() { [ "${#1}" = 64 ] || return 1; case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
@@ -99,10 +115,37 @@ hashof() { HO=; ho=$(sha256sum "$1" 2>/dev/null) || return 1; HO=${ho%% *}; is_s
 diag() { printf '%s\n' "$*" >> "$DIAG" 2>/dev/null; return 0; }
 # the lock file must be a regular file (or not exist yet): never a directory or a symlink
 lockfile_ok() { [ ! -L "$LF" ] && { [ ! -e "$LF" ] || [ -f "$LF" ]; }; }
-# lock [<seconds>]: the exclusive kernel lock on fd 9 (opened by the caller's redirection)
-lock() { lk_=0; while ! flock -x -n 9 2>/dev/null; do lk_=$((lk_ + 1)); [ "$lk_" -gt "${1:-$TAKEWAIT}" ] && return 1; sleep 1; done; }
-# jput <line>: append, sync, and read it back as the journal's exact last line (under the lock)
-jput() { printf '%s\n' "$1" >> "$J" || return 1; sync || return 1; jl=$(tail -n 1 "$J") || return 1; [ "$jl" = "$1" ]; }
+# lockid_ok: fd 9 is the lock file at LF (a regular file), and, once the journal exists, the very
+# file its marker records (R18b D4)
+lockid_ok() {
+	fdid=$(stat -L -c '%d:%i' /proc/self/fd/9 2>/dev/null) && [ -n "$fdid" ] || return 1
+	lockfile_ok || return 1
+	paid=$(stat -c '%d:%i' "$LF" 2>/dev/null) && [ "$fdid" = "$paid" ] || return 1
+	if [ -e "$M" ] || [ -L "$M" ]; then
+		[ -f "$M" ] && [ ! -L "$M" ] || return 1
+		mk=; mid=; read -r mk mid < "$M" 2>/dev/null
+		[ "$mk" = lock ] && [ "$mid" = "$fdid" ] || return 1
+	fi
+	return 0
+}
+# lock [<seconds>]: the exclusive kernel lock on fd 9 (opened by the caller's redirection), tried
+# once a second; then its identity (lockid_ok). LKWHY: busy | lock-replaced
+lock() {
+	lk_=0; LKWHY=busy
+	while ! flock -x -n 9 2>/dev/null; do lk_=$((lk_ + 1)); [ "$lk_" -gt "${1:-$TAKEWAIT}" ] && return 1; sleep 1; done
+	lockid_ok || { LKWHY=lock-replaced; return 1; }
+}
+# jput <line>: append, flush (fsync of the journal, then sync), and read the record back as the
+# journal's exact last bytes, newline included (R18b D1, D2); under the lock
+jput() {
+	printf '%s\n' "$1" > "$JREC" || return 1
+	cat "$JREC" >> "$J" || return 1
+	fsync "$J" || return 1
+	sync || return 1
+	jn=$(wc -c < "$JREC") || return 1
+	tail -c "$((jn))" "$J" > "$JREC.b" || return 1
+	cmp -s "$JREC" "$JREC.b"
+}
 
 # ---- the validator --------------------------------------------------------------------------
 # snapshot: SNAP = a checked, byte-exact copy of the journal; NL its line count
@@ -110,14 +153,24 @@ snapshot() {
 	rm -f "$SNAP"
 	cat "$J" > "$SNAP" 2>/dev/null || { JERR="the journal could not be read"; return 1; }
 	[ -s "$SNAP" ] || { JERR="the journal is empty"; return 1; }
-	tr -d '\000' < "$SNAP" | cmp -s - "$SNAP" || { JERR="the journal holds a NUL byte"; return 1; }
-	lc=$(tail -c 1 "$SNAP" | od -An -c | tr -d ' ')
-	[ "$lc" = '\n' ] || { JERR="the journal's last byte is not a newline"; return 1; }
+	tr -d '\000' < "$SNAP" > "$SNAP.z" || { JERR="the journal could not be checked"; return 1; }
+	cmp -s "$SNAP.z" "$SNAP" || { JERR="the journal holds a NUL byte"; return 1; }
+	tail -c 1 "$SNAP" > "$SNAP.l" && printf '\n' > "$SNAP.n" || { JERR="the journal could not be checked"; return 1; }
+	cmp -s "$SNAP.l" "$SNAP.n" || { JERR="the journal's last byte is not a newline"; return 1; }
 	NL=$(wc -l < "$SNAP") || { JERR="the journal could not be counted"; return 1; }
 	NL=$((NL + 0))
 }
 # fwd <boot>: boots only move forward (the latest one, or a new one)
-fwd() { [ "$1" = "$LB" ] && return 0; case "$BOOTS" in *" $1 "*) return 1 ;; esac; BOOTS="$BOOTS$1 "; LB=$1; }
+fwd() { [ "$1" = "$LB" ] && return 0; case "$BOOTS" in *" $1 "*) return 1 ;; esac; BOOTS="$BOOTS$1 "; LB=$1; bootmoved "$1"; }
+# bootmoved <boot>: (R18b D1) every write dispatch of another boot that never ended is closed as
+# unresolved ("boot-changed"): after a power cut its "start" may be lost while the slot changed
+bootmoved() {
+	for x in $IDS; do
+		eval "xs=\$S_$x; xo=\$O_$x; xb=\$B_$x"
+		[ "$xs" = D ] && [ "$xb" != "$1" ] || continue
+		case "$xo" in flash|restore) eval "S_$x=U; V_$x=unresolved; X_$x=boot-changed"; UNRES=1; UNRESBY=$x ;; esac
+	done
+}
 # admit <id> <op> <boot>: AREASON = why <id> may not start on <boot> now ("" = admitted);
 # ACANCEL = the older open dispatches of <boot> (a restore cancels them)
 admit() {
@@ -151,6 +204,9 @@ jscan() {
 		return 1
 	fi
 	[ -e "$M" ] || { JERR="the journal has no init marker"; return 1; }
+	[ -f "$M" ] && [ ! -L "$M" ] || { JERR="the init marker is not a regular file"; return 1; }
+	mk=; mid=; read -r mk mid < "$M" 2>/dev/null
+	[ "$mk" = lock ] && [ -n "$mid" ] || { JERR="the init marker does not record the lock file"; return 1; }
 	[ -f "$J" ] || { JERR="the journal is not a regular file"; return 1; }
 	snapshot || return 1
 	bad=
@@ -189,6 +245,7 @@ jscan() {
 			case "$o0" in flash|restore) ;; *) bad="line $n: unresolved of a reboot"; break ;; esac
 			eval "S_$id=U; V_$id=unresolved; X_$id=$4"; UNRES=1; UNRESBY=$id ;;
 		failed) [ "$#" = 4 ] && [ "$st" = D ] && [ "$3" = "$o0" ] && is_tok "$4" || { bad="line $n: bad failed"; break; }
+			[ "$b0" = "$LB" ] || [ "$4" = stale-boot ] || { bad="line $n: a dispatch of an earlier boot failed for another reason than stale-boot"; break; }
 			eval "S_$id=X; V_$id=failed; X_$id=$4" ;;
 		withdrawn) [ "$#" = 4 ] && [ "$st" = D ] && [ "$3" = "$o0" ] && [ "$4" = "$b0" ] && [ "$4" = "$LB" ] || { bad="line $n: bad withdrawal"; break; }
 			eval "S_$id=X; V_$id=withdrawn; X_$id=$4" ;;
@@ -204,8 +261,9 @@ jscan() {
 		confirmed) [ "$#" = 4 ] && [ "$st" = Q ] && [ "$3" = "$o0" ] && is_boot "$4" && [ "$4" != "$b0" ] || { bad="line $n: bad confirm"; break; }
 			fwd "$4" || { bad="line $n: boot goes back"; break; }
 			eval "S_$id=X; V_$id=confirmed; X_$id=$4" ;;
-		verified) [ "$#" = 4 ] && [ -z "$st" ] && [ "$3" = "$ORIG" ] && is_boot "$4" && [ "$UNRES" = 1 ] || { bad="line $n: bad verified"; break; }
-			fwd "$4" || { bad="line $n: boot goes back"; break; }
+		verified) [ "$#" = 4 ] && [ -z "$st" ] && [ "$3" = "$ORIG" ] && is_boot "$4" || { bad="line $n: bad verified"; break; }
+			fwd "$4" || { bad="line $n: boot goes back"; break; }	# first: a newer boot may leave the slot unresolved (R18b D1)
+			[ "$UNRES" = 1 ] || { bad="line $n: verified while the slot was not unresolved"; break; }
 			for x in $IDS; do eval "xs=\$S_$x; xb=\$B_$x"; case "$xs" in S|Q) bad="line $n: verified beside an open op"; break ;; D) [ "$xb" = "$4" ] && { bad="line $n: verified beside a dispatch"; break; } ;; esac; done
 			[ -z "$bad" ] || break
 			eval "S_$id=X; V_$id=verified; X_$id=$4"; ALLIDS="$ALLIDS $id"; UNRES=0; UNRESBY= ;;
@@ -214,7 +272,7 @@ jscan() {
 	done < "$SNAP"
 	[ -z "$bad" ] || { JERR=$bad; return 1; }
 	[ "$n" = "$NL" ] || { JERR="the journal was not read to its end ($n of $NL lines)"; return 1; }
-	case "$BOOTS" in *" $cb "*) [ "$cb" = "$LB" ] || { JERR="the current boot appears before a later boot"; return 1; } ;; esac
+	case "$BOOTS" in *" $cb "*) [ "$cb" = "$LB" ] || { JERR="the current boot appears before a later boot"; return 1; } ;; *) bootmoved "$cb" ;; esac
 	JOK=1; JGEN="$n $jl"
 	ju=; jr=; jd=; jp=; jh=; jq=
 	for id in $IDS; do
@@ -246,9 +304,12 @@ idstate() {
 	case "$st" in
 	'') s=none ;; I) s=init ;; D) s=dispatched ;; S) s=started ;; Q) s=requested ;; X|U) s="$v $x" ;;
 	esac
-	r=0; rx=
-	if [ -f "$DIAG" ]; then r=$(grep -c "^$1 rejected " "$DIAG" 2>/dev/null); rx=$(grep "^$1 rejected " "$DIAG" 2>/dev/null | tail -n 1 | cut -d' ' -f5); fi
-	echo "id $1 $s rejected=${r:-0}${rx:+ last=$rx}"
+	r=0; rx=; is=
+	if [ -f "$DIAG" ]; then
+		r=$(grep -c "^$1 rejected " "$DIAG" 2>/dev/null); rx=$(grep "^$1 rejected " "$DIAG" 2>/dev/null | tail -n 1 | cut -d' ' -f5)
+		grep -q "^$1 issued " "$DIAG" 2>/dev/null && is=1
+	fi
+	echo "id $1 $s rejected=${r:-0}${rx:+ last=$rx}${is:+ issued}"
 }
 LOCKED=0; ALLIDS=; NONCE=
 
@@ -259,7 +320,7 @@ c_state() {
 	# as running
 	if lock 2; then LOCKED=1; else LOCKED=0; fi
 	curboot || { echo "boot unreadable"; end 0; }
-	echo "boot $CB"; [ "$LOCKED" = 1 ] && echo "lock free" || echo "lock held"
+	echo "boot $CB"; if [ "$LOCKED" = 1 ]; then echo "lock free"; elif [ "${LKWHY:-}" = lock-replaced ]; then echo "lock replaced"; else echo "lock held"; fi
 	k=0; while :; do
 		jscan "$CB" && break
 		[ "$LOCKED" = 0 ] && [ "$k" -lt 3 ] && case "$JERR" in *"last byte"*|*NUL*|*"not read to its end"*) k=$((k + 1)); sleep 1; continue ;; esac
@@ -272,16 +333,18 @@ c_state() {
 	end 0
 }
 c_init() {
-	lock || { echo busy; end 75; }
+	lock || { [ "$LKWHY" = lock-replaced ] && { echo "refused: the lock file is not a regular file it can identify"; end 3; }; echo busy; end 75; }
 	curboot || { echo "boot unreadable"; end 3; }
 	# (R18 S81) checked under the lock: a delayed init can never replace a journal
 	if [ -e "$J" ] || [ -L "$J" ] || [ -e "$M" ] || [ -L "$M" ] || [ -e "$J.tmp" ] || [ -L "$J.tmp" ]; then echo "refused: the journal or its marker exists"; end 3; fi
-	printf '%s\n' "$NONCE init $CB" > "$J.tmp" && sync && mv "$J.tmp" "$J" && : > "$M" && sync && [ "$(cat "$J")" = "$NONCE init $CB" ] || { echo "init failed"; end 4; }
+	fdid=$(stat -L -c '%d:%i' /proc/self/fd/9 2>/dev/null) && [ -n "$fdid" ] || { echo "init failed: the lock file's identity is unreadable"; end 4; }
+	printf '%s\n' "$NONCE init $CB" > "$J.tmp" && fsync "$J.tmp" && sync && mv "$J.tmp" "$J" &&
+		printf 'lock %s\n' "$fdid" > "$M" && fsync "$M" && sync && [ "$(cat "$J")" = "$NONCE init $CB" ] || { echo "init failed"; end 4; }
 	echo ok; end 0
 }
 # the admin calls: lock, boot read after it (S91), a valid journal
 admin_start() {
-	lock || { echo busy; end 75; }
+	lock || { [ "$LKWHY" = lock-replaced ] && { echo "refused: the lock file is not the one the journal was initialized with (manual repair: run sheet)"; end 3; }; echo busy; end 75; }
 	curboot || { echo "boot unreadable"; end 3; }
 	[ "$CB" = "$ab" ] || { echo "refused: boot $CB is not $ab"; end 3; }
 	LOCKED=1; jscan "$CB" || { echo "state $JSTATE"; echo "refused: $JERR"; end 3; }
@@ -329,7 +392,8 @@ c_verify() {
 		[ "$want" = "$ORIG" ] && [ -n "$NONCE" ] || { echo "refused: the slot is unresolved (only the original, with an id, resolves it)"; end 3; }
 		eval "st=\${S_$NONCE:-}"; [ -z "$st" ] || { echo "refused: id $NONCE exists"; end 3; }
 	fi
-	# read under the lock: no write can start, run or end while it is held
+	# read under the lock (no write can start, run or end while it is held), from the device
+	blockdev --flushbufs "$T" 2>/dev/null || { echo "refused: RECOVERY's cache could not be dropped"; end 3; }
 	hashof "$T" || { echo "refused: RECOVERY could not be read"; end 3; }
 	got=$HO
 	if [ "$JSTATE" = unresolved ] && [ "$got" = "$ORIG" ]; then
@@ -342,12 +406,12 @@ c_verify() {
 	echo mismatch; end 3
 }
 c_exec() {
-	lock || { diag "$NONCE rejected $OP $$ busy"; exit 3; }
+	lock || { diag "$NONCE rejected $OP $$ $LKWHY"; exit 3; }
 	curboot || { diag "$NONCE rejected $OP $$ boot-unreadable"; exit 3; }
 	LOCKED=1; jscan "$CB" || { diag "$NONCE rejected $OP $$ damaged"; exit 3; }	# nothing may be appended
 	eval "st=\${S_$NONCE:-}; o0=\${O_$NONCE:-}; b0=\${B_$NONCE:-}"
 	[ "$st" = D ] && [ "$o0" = "$OP" ] && [ "$b0" = "$ab" ] || { diag "$NONCE rejected $OP $$ not-dispatched"; exit 3; }
-	fail() { jput "$NONCE failed $OP $1"; exit 3; }	# before "start": nothing was written
+	fail() { jput "$NONCE failed $OP $1" || { diag "$NONCE rejected $OP $$ journal-failed"; exit 4; }; exit 3; }	# before "start": nothing was written
 	[ "$ab" = "$CB" ] || fail stale-boot
 	admit "$NONCE" "$OP" "$CB"
 	[ -z "$AREASON" ] || fail "$AREASON"
@@ -365,9 +429,10 @@ c_exec() {
 		hashof "$PD/img" && [ "$HO" = "$want" ] || pfail source-sha
 		jput "$NONCE start $OP $$ $CB $want $cancels" || { rm -rf "$PD"; exit 4; }
 		# from here the slot may change: any end but "done" leaves it unresolved
-		unres() { rm -rf "$PD"; jput "$NONCE unresolved $OP $1"; exit 3; }
+		unres() { rm -rf "$PD"; jput "$NONCE unresolved $OP $1" || { diag "$NONCE rejected $OP $$ journal-failed"; exit 4; }; exit 3; }
 		dd if="$PD/img" of="$T" bs=4194304 conv=fsync 2>/dev/null || unres dd
 		sync || unres sync
+		blockdev --flushbufs "$T" 2>/dev/null || unres flushbufs	# the read-back from the device, not the page cache
 		hashof "$T" || unres readback-unreadable
 		[ "$HO" = "$want" ] || unres readback
 		rm -rf "$PD"
@@ -379,6 +444,7 @@ c_exec() {
 		# from here the reboot may happen, whatever the command's exit status
 		if [ "$OP" = reboot-recovery ]; then "$RB" recovery & else "$RB" & fi
 		rp=$!; i=0
+		diag "$NONCE issued $OP $$"	# (R18b D3) the PC's positive evidence that the command was started
 		while [ "$i" -lt "$HOLD" ]; do
 			if ! kill -0 "$rp" 2>/dev/null; then
 				wait "$rp"; rc=$?

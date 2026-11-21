@@ -20,6 +20,9 @@
 # It waits (bounded) for a write that is still running, closes one whose writer is gone on this
 # boot (abandoned), confirms a reboot of an earlier boot, and writes a restore over an open
 # dispatch (rt-op.sh cancels the dispatch under its lock: a late launch of it refuses).
+# (R18b P2) It refuses while Lineage's recovery updater is enabled (persist.vendor.recovery_update:
+# vendor_flash_recovery rewrites RECOVERY outside every lock); --status only reports it. The final
+# verdict holds "as of the fence": a writer outside every lock is out of scope by design.
 # (R18 C) THE FINAL VERDICT: every run except --status and a usage or owner refusal ends with the
 # fenced verification of RECOVERY on the current boot (rt-journal.sh rtj_verdict), printed last,
 # after every cleanup: "RECOVERY restored (verified <sha256>)" or "RECOVERY MAY BE ARMED: <why>".
@@ -89,6 +92,7 @@ CRIT=; STOPSIG=; ESC=0; ONEXIT=0; VERDICT=0; OK=0; HANDOFF=
 on_sig() {
   if [ -n "$STOPSIG" ]; then	# the second signal: stop at once
     ESC=1
+    rtj_kill_adb	# (R18b P5) no adb client acts after this exit
     log "interrupted again ($1): stopping now (nothing more is waited for or written)"
     log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified); ${HANDOFF:-run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh again once this one has exited}"
     rtj_cleanup
@@ -157,6 +161,11 @@ jstate() {
 # Bounded wait (Sol modem R7 S44): 15 min, then the owner falls back to Odin (see the run sheet).
 back_on_49 "${RAH_ADB_WAIT:-900}" || exit 3
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "RECOVERY STILL ARMED: rt-op.sh could not be placed on the phone"; exit 3; }
+# (R18b P2) nothing else on the phone rewrites RECOVERY: Lineage's recovery updater is off (read
+# only; --status only reports it)
+if ! rtj_no_updater; then
+  if [ -n "$STATUS" ]; then log "warning: $RTJ_WHY"; else log "refused: $RTJ_WHY"; exit 3; fi
+fi
 stop_if_asked
 if [ -n "$INIT" ]; then
   rtj_hashv "$RTJ_SLOT"; RH=$RTJ_HV

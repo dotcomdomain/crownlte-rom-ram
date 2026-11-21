@@ -18,18 +18,27 @@
 # printed last, after every cleanup: the fenced verification of RECOVERY on the current boot
 # (rt-journal.sh rtj_verdict): "RECOVERY restored (verified <sha256>)", or "RECOVERY MAY BE ARMED:
 # <why> ..." with the run sheet step. The trial's own failure is reported separately before it.
+# (R18b P8) Exactly one verdict per invocation: run by its owner (modem-m1-run.sh) this script
+# reports "check before handing back: RECOVERY verified|not verified" instead, and the owner's
+# final verdict is the one; the EXIT trap is in place before the owner lock is taken.
+# (R18b P2) THE VERDICT IS "AS OF THE FENCE". It certifies RECOVERY at the moment of the final fenced
+# verification, against every writer that goes through rt-op.sh (the only writer this harness has).
+# A writer outside every lock is out of scope by design; the one such writer on this phone,
+# Lineage's recovery updater (vendor_flash_recovery: install-recovery.sh on
+# persist.vendor.recovery_update=true), is checked off in the preflight (read only), and the run
+# refuses while it is enabled.
 #
 # Exit status (the run sheets and modem-m1-run.sh rely on these):
 #   0  the trial ran (a confirmed new 4.9 boot after the reboot, launch evidence in this attempt's
 #      capture) AND the final verdict verified RECOVERY
-#   1  refused or failed before the reboot (arguments, digests, owner, preflight, push, flash), and
-#      the final verdict verified RECOVERY (argument, digest and owner refusals: nothing was
-#      touched and no verdict is printed)
-#   3  the final verdict could not verify RECOVERY ("RECOVERY MAY BE ARMED"), whatever happened
-#      before: (R18 S109) this includes a phone that did not return in RETURN_SECS and an
-#      unreadable boot id after the return (formerly rc 2 and 6), TRIAL INDETERMINATE (a reboot
-#      that may still come), a journal that cannot be read, is damaged or uninitialized, and a
-#      second signal
+#   1  refused or failed (arguments, digests, owner, preflight, push, flash; (R18b P9) also a run
+#      that ended unverified after the reboot, e.g. a restore that failed once, when the final
+#      verdict then verified RECOVERY), and the final verdict verified RECOVERY (argument, digest
+#      and owner refusals: nothing was touched and no verdict is printed)
+#   3  ONLY when the final verdict could not verify RECOVERY ("RECOVERY MAY BE ARMED"), whatever
+#      happened before: (R18 S109) a phone that did not return in RETURN_SECS, an unreadable boot
+#      id after the return (formerly rc 2 and 6), TRIAL INDETERMINATE (a reboot that may still
+#      come), a journal that cannot be read, is damaged or uninitialized, and a second signal
 #   4  the trial did not run: the reboot request was refused DEFINITELY before the reboot command
 #      started (rt-op.sh refused it, or it was withdrawn under the phone's lock: (R18 S102) a reboot
 #      op that merely did not start within the wait is withdrawn first, else it is INDETERMINATE);
@@ -40,10 +49,10 @@
 #      deferred while a write or the reboot request is in flight and consumed after the restore.
 #      Once the reboot op was launched, a signal does not end the run: the capture is stopped,
 #      the phone is followed through its reboot and return, and RECOVERY is restored and verified.
-#      (R18 S103) From the reboot handoff through the restore a SECOND signal stops at once: the
-#      capture is told to stop (not waited for), nothing more is restored or waited for, and the
-#      exit status is 3 with a "RECOVERY MAY BE ARMED" line naming the run sheet step and the
-#      reboot's journal id
+#      (R18 S103, R18b P4) A SECOND signal always stops at once: the capture is told to stop (not
+#      waited for), the adb call in flight is ended, nothing more is restored or waited for, and
+#      the exit status is 3 with a "RECOVERY MAY BE ARMED" line naming the next step (after the
+#      reboot handoff: the run sheet step and the reboot's journal id)
 #
 # (R14-R18) The phone's rt-op.sh is the one authority over RECOVERY writes AND reboot requests
 # (rt-journal.sh is its PC side): each op is dispatched with a fresh nonce, journaled before its
@@ -76,7 +85,7 @@ TOOLS=${RUN_TRIAL_TOOLS:-$(cd "$(dirname "$0")" && pwd)}
 TK=${RUN_TRIAL_TASKKILL:-taskkill.exe}
 CAP_MARGIN=15	# the capture deadline: capture-seconds + this, from the capture's start
 CAP_GRACE=5	# after the stop request, wait at most this long for the launcher to exit
-LAUNCHER_SHA=08128e0ea39c2b0e261c6ba6f89a1a9bf42def644b2f9645ac9ef1dfc93846e6	# capture-launcher.ps1, pinned
+LAUNCHER_SHA=5b9b0ca8ce499e08f2493125bb3b43b46d5f03d581f742919b26071468d2d638	# capture-launcher.ps1, pinned
 # The phone by its USB serial: another adb device (an emulator, the NCM link of a trial) must never
 # receive these commands or make them fail with "more than one device".
 export ANDROID_SERIAL=${ANDROID_SERIAL:-PHONE_SERIAL}
@@ -134,22 +143,6 @@ fi
 [ "$(sha256sum < "$LAUNCHX" | cut -c1-64)" = "$LAUNCHER_SHA" ] || { log "refused: $TOOLS/capture-launcher.ps1 is not the pinned launcher ($LAUNCHER_SHA)"; cleanup_cap; exit 1; }
 log "capture script $CAP: private copy $CAPX (sha256 $CAPH); launcher pinned (${LAUNCHER_SHA:0:8})"
 RID=rt$(date +%Y%m%d%H%M%S)p$$
-# (R18 A) the owner of the phone on this PC, before anything touches it
-rtj_own run-trial || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; RECOVERY is that tool's to report"; cleanup_cap; exit 1; }
-
-# Each attempt is judged only on its own artifacts: the capture appends to serial-ready.bin, a
-# stale done.flag would end a new capture early, and a return timeout leaves the old pmsg and
-# reset-reason in place. Move any earlier attempt's files into attempt-<time>/ (never deleted).
-OLD=""
-for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt serial-ready.at-stop.bin capture.at-stop.log supervisor.log; do
-  [ -e "$D/$f" ] && OLD="$OLD $f"
-done
-if [ -n "$OLD" ]; then
-  ARCH="$D/attempt-$(date +%Y%m%d-%H%M%S)"
-  mkdir "$ARCH" || { log "cannot create $ARCH"; cleanup_cap; exit 1; }
-  for f in $OLD; do mv "$D/$f" "$ARCH/" || { log "cannot move $f to $ARCH (a capture still running holds it?)"; cleanup_cap; exit 1; }; done
-  log "earlier attempt's files moved to $ARCH:$OLD"
-fi
 P=$D/trial-progress.log
 progress() { echo "$(date +%H:%M:%S) $*" >> "$P"; }
 
@@ -163,20 +156,30 @@ sigrc() { case $STOPSIG in HUP) echo 129 ;; INT) echo 130 ;; *) echo 143 ;; esac
 handoff() { echo "the trial reboot $NR was launched on boot $BOOT0: run sheet, 'Interrupted after the reboot request': after this tool has exited, restore-after-hang.sh once the phone is back on 4.9 with a NEW boot id; while boot $BOOT0 is still up with the request pending, restore-after-hang.sh --reboot-first $NR"; }
 escalate() {
   local LOGF=	# to the terminal, also during the verdict
+  local why
   ESC=1; STOPSIG=$1
-  log "interrupted again ($1) during the reboot step or its restore: stopping now (nothing more is restored or waited for)"
+  rtj_kill_adb	# (R18b P5) no adb client acts after this exit
+  if [ "$REQ" = 1 ]; then log "interrupted again ($1) during the reboot step or its restore: stopping now (nothing more is restored or waited for)"
+  else log "interrupted again ($1): stopping now (nothing more is restored or waited for)"; fi
   # the capture is told to stop, not waited for; its supervisor removes the private copies when it
   # ends (no supervisor running: removed now)
   : > "$CTLDIR/orphan" 2>/dev/null
   if [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then : > "$CAPSTOPF" 2>/dev/null; kill -TERM "$SUP" 2>/dev/null
   else rm_capdirs; fi
   rtj_cleanup
-  log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified); $(handoff)"
+  if [ "$REQ" = 1 ]; then why=$(handoff)
+  elif [ "${ARMED:-0}" = 1 ]; then why="RECOVERY may hold the trial image (a write may still land): after this tool has exited, restore-after-hang.sh (run sheet)"
+  else why="nothing was written by this run: check with restore-after-hang.sh --status after this tool has exited"; fi
+  # (R18b P8) one verdict per invocation: under its owner (the wrapper) this is a handoff, not one
+  if [ "${RTJ_INHERITED:-0}" = 1 ]; then log "handoff (stopped by a second signal): $why"
+  else log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified); $why"; fi
   exit 3
 }
 on_sig() {
   local LOGF=	# to the terminal, also during the verdict
-  [ "$REQ" = 1 ] && [ -n "$STOPSIG" ] && escalate "$1"	# sticky from the reboot handoff to the exit
+  # (R18 S103, R18b P4) a second signal always stops at once (the first one was deferred, or the
+  # exit's own work is running): sticky from the first signal to the exit
+  [ -n "$STOPSIG" ] && escalate "$1"
   if [ -n "$CRIT" ] || [ "$ONEXIT" = 1 ]; then
     if [ -z "$STOPSIG" ]; then
       case $CRIT in
@@ -241,18 +244,18 @@ cap_start() {
   (
     # after an escalation (CTLDIR/orphan) the supervisor removes the private copies itself at its end
     trap '[ -e "$CTLDIR/orphan" ] && rm_capdirs' EXIT; trap '' HUP INT; stop=0; trap 'stop=1' TERM
-    exec 8>&- 2>/dev/null	# not an owner of the phone: a capture being torn down never blocks the next tool
+    exec 7>&- 8>&- 2>/dev/null	# not an owner of the phone (no keeper pipe): a capture being torn down never blocks the next tool
     rm -f "$CAPPIDF" "$CAPSTOPF"
     "$PSH" -NoProfile -ExecutionPolicy Bypass -File "$($CYG -w "$LAUNCHX")" -Script "$($CYG -w "$CAPX")" -Seconds "$SECS" \
       -Out "$WD\\serial-ready.bin" -PidFile "$($CYG -w "$CAPPIDF")" -StopFile "$($CYG -w "$CAPSTOPF")" > "$D/capture.log" 2>&1 &
     cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); lp=; job=
     echo "launch $cp" >> "$SUPF"
+    # readpid: the launcher's latest report ("<windows pid> nojob", then "<windows pid> job")
+    readpid() { local a b; [ -s "$CAPPIDF" ] || return 0; read -r a b < "$CAPPIDF"; [ -n "$a" ] || return 0; if [ "$a $b" != "$lp $job" ]; then lp=$a; job=$b; echo "launcher $lp ${job:--}" >> "$SUPF"; fi; }
+    winpid_ok() { [ -r "/proc/$cp/winpid" ] || return 0; [ "$(cat "/proc/$cp/winpid" 2>/dev/null)" = "$lp" ]; }
     # a monotonic deadline: nothing in this loop waits on anything but a 0.2 s sleep
-    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do
-      if [ -z "$lp" ] && [ -s "$CAPPIDF" ]; then read -r lp job < "$CAPPIDF"; echo "launcher $lp ${job:--}" >> "$SUPF"; fi
-      sleep 0.2
-    done
-    if [ -z "$lp" ] && [ -s "$CAPPIDF" ]; then read -r lp job < "$CAPPIDF"; echo "launcher $lp ${job:--}" >> "$SUPF"; fi
+    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do readpid; sleep 0.2; done
+    readpid
     if ! kill -0 "$cp" 2>/dev/null; then
       wait "$cp"; rc=$?
       echo "exit $rc $((SECONDS - t0))" >> "$SUPF"
@@ -262,10 +265,14 @@ cap_start() {
     if [ "$stop" = 1 ]; then echo "stop" >> "$SUPF"; else echo "timeout $((SECONDS - t0))" >> "$SUPF"; fi
     # the stop: the launcher's stop file (it kills itself; its job kills every child)
     : > "$CAPSTOPF"
-    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do sleep 0.2; done
+    # (R18b P7) a pid report that arrives during the grace is still taken
+    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do readpid; sleep 0.2; done
+    readpid
     # still running: taskkill /F on the Windows pid it reported about itself, only while this
-    # shell's process of it is alive (so that pid cannot have been reused)
-    if kill -0 "$cp" 2>/dev/null && [ -n "$lp" ]; then
+    # shell's process of it is alive and not yet reaped: this shell holds a handle to it until it
+    # waits for it, and Windows never reuses the pid of a process somebody holds a handle to; where
+    # Cygwin shows that process's Windows pid, it must be the reported one
+    if kill -0 "$cp" 2>/dev/null && [ -n "$lp" ] && winpid_ok; then
       echo "taskkill $lp" >> "$SUPF"
       timeout -k 1 3 "$TK" /PID "$lp" /F > /dev/null 2>&1
       g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do sleep 0.2; done
@@ -320,6 +327,7 @@ on_exit() {
   rc=$?
   [ "$ESC" = 1 ] && exit 3	# escalated: the handoff is printed, nothing more is done
   ONEXIT=1
+  rtj_kill_adb
   [ -n "$SUP" ] && cap_stop
   if [ "$ARMED" = 1 ]; then
     log "exit with the trial RECOVERY possibly flashed: trying to restore"
@@ -341,6 +349,11 @@ on_exit() {
     elif [ -n "$STOPSIG" ]; then
       [ "$rc" = "$(sigrc)" ] || log "interrupted ($STOPSIG) earlier: exit $(sigrc) (the run itself would have ended with $rc)"
       rc=$(sigrc)
+    elif [ "$rc" = 3 ]; then
+      # (R18b P9) 3 means "not verified" only: a run that ended unverified but whose final verdict
+      # verified RECOVERY failed (1)
+      log "exit status 1: the run ended unverified, but the final verdict verified RECOVERY"
+      rc=1
     fi
     cat "$vf" >&5
     rtj_cleanup
@@ -348,7 +361,24 @@ on_exit() {
   exit $rc
 }
 trap on_exit EXIT
+# (R18 A, R18b P8) the owner of the phone on this PC, before anything touches it; the EXIT trap is
+# already in place, so from the owner lock on every exit ends with the final verdict
+rtj_own run-trial || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; RECOVERY is that tool's to report"; exit 1; }
 VERDICT=1	# from here on, every exit ends with the final verdict
+
+# Each attempt is judged only on its own artifacts: the capture appends to serial-ready.bin, a
+# stale done.flag would end a new capture early, and a return timeout leaves the old pmsg and
+# reset-reason in place. Move any earlier attempt's files into attempt-<time>/ (never deleted).
+OLD=""
+for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt serial-ready.at-stop.bin capture.at-stop.log supervisor.log; do
+  [ -e "$D/$f" ] && OLD="$OLD $f"
+done
+if [ -n "$OLD" ]; then
+  ARCH="$D/attempt-$(date +%Y%m%d-%H%M%S)"
+  mkdir "$ARCH" || { log "cannot create $ARCH"; exit 1; }
+  for f in $OLD; do mv "$D/$f" "$ARCH/" || { log "cannot move $f to $ARCH (a capture still running holds it?)"; exit 1; }; done
+  log "earlier attempt's files moved to $ARCH:$OLD"
+fi
 log "preflight: 4.9 phone, normal RECOVERY, verified restore source"
 kernel
 case "$KERNEL" in
@@ -359,6 +389,8 @@ esac
 # S49, R8 S55). Read before arming: an unreadable one refuses here.
 rtj_bootv; BOOT0=$RTJ_BOOT
 [[ $BOOT0 =~ $BOOTID_RE ]] || { log "refused: the 4.9 boot id is unreadable ('$BOOT0')"; exit 1; }
+# (R18b P2) nothing else on the phone rewrites RECOVERY: Lineage's recovery updater is off
+rtj_no_updater || { log "refused: $RTJ_WHY"; exit 1; }
 # the op script on the phone, by hash: the journal's validator is in it
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "refused: rt-op.sh could not be placed on the phone"; exit 1; }
 # the journal: valid, initialized, and nothing open (checked before RECOVERY is read)
@@ -451,20 +483,16 @@ refused_reboot() { # $1 why: definite, nothing was or will be issued
 }
 case $RRC in
 0) ;;
-1) refused_reboot "rt-op.sh: $RTJ_FAIL" ;;
+1) # (R18 S102, R18b D5) refused by rt-op.sh, or not started within the wait and withdrawn under the
+   # phone's lock by rt-journal.sh (it can never run)
+   if [ "$RTJ_FAIL" = withdrawn ]; then refused_reboot "$RTJ_WHY"; else refused_reboot "rt-op.sh: $RTJ_FAIL"; fi ;;
 2) refused_reboot "$RTJ_WHY" ;;
-*) # (R18 S102) not started within the wait is not yet definite: the dispatch is withdrawn under the
-   # phone's lock first (then it can never run); if that is refused, it may have started
-   if [ "$RTJ_STARTED" = 0 ] && rtj_admin withdraw "$NR" "$BOOT0"; then
-     REQ=0
-     refused_reboot "not started within ${RTJ_OPWAIT}s; withdrawn on the phone (it can never run)"
-   else
-     UNCERTAIN=1
-     log "TRIAL INDETERMINATE: $RTJ_WHY; the reboot op could not be withdrawn"
-     cap_stop
-     log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
-     exit 3
-   fi ;;
+*) # started (its command not seen issued), or not started and its withdrawal refused: it may reboot
+   UNCERTAIN=1
+   log "TRIAL INDETERMINATE: $RTJ_WHY"
+   cap_stop
+   log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
+   exit 3 ;;
 esac
 # (R13 S56, R14) the 4.9 transport must be gone (none, three polls in a row) within the grace
 # period; offline/unauthorized/unknown do not count. Polls are capped to the grace left.

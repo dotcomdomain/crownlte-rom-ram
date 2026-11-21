@@ -5,13 +5,16 @@
 # 1. Creates a job object with KILL_ON_JOB_CLOSE (breakaway not allowed) and assigns this process to
 #    it BEFORE anything else starts: every child and grandchild of the capture is in the job, and
 #    when this process ends (normally or killed) the kernel closes the job and kills them all.
-# 2. Writes "<its own Windows pid> job" to -PidFile (only once the job is in place).
+# 2. Writes "<its own Windows pid> nojob" to -PidFile at once, before anything else (R18b P7: a
+#    launcher that stalls in its setup can still be stopped by its pid), and "<pid> job" only once
+#    the job is in place.
 # 3. Starts a background thread that kills this process (and so the job) once -StopFile exists.
 # 4. Runs the capture script in this process (-Seconds, -Out passed on) and exits with its status.
 # Exit 97: the job could not be set up (nothing was started).
 param([Parameter(Mandatory = $true)][string]$Script, [int]$Seconds = 180, [Parameter(Mandatory = $true)][string]$Out,
       [Parameter(Mandatory = $true)][string]$PidFile, [Parameter(Mandatory = $true)][string]$StopFile)
 $ErrorActionPreference = 'Stop'
+[System.IO.File]::WriteAllText($PidFile, "$PID nojob`n")
 try {
 	Add-Type -TypeDefinition @'
 using System;
