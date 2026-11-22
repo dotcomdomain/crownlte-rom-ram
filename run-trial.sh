@@ -21,6 +21,10 @@
 # (R18b P8) Exactly one verdict per invocation: run by its owner (modem-m1-run.sh) this script
 # reports "check before handing back: RECOVERY verified|not verified" instead, and the owner's
 # final verdict is the one; the EXIT trap is in place before the owner lock is taken.
+# (R18c PB2) Exactly one verdict on every path: a signal while the owner lock is being taken is
+# deferred (it takes at most 4 s) and handled right after it, so an exit that holds the lock always
+# prints the verdict; and once the verdict is decided (rt-journal.sh rtj_verdict) no signal prints
+# another or changes the exit status.
 # (R18b P2) THE VERDICT IS "AS OF THE FENCE". It certifies RECOVERY at the moment of the final fenced
 # verification, against every writer that goes through rt-op.sh (the only writer this harness has).
 # A writer outside every lock is out of scope by design; the one such writer on this phone,
@@ -68,7 +72,12 @@
 # deadline (capture-seconds + 15 s from the launch, never waiting on a query); the capture has
 # ended when the launcher has exited (with its job in place, as it reported); to stop it, the
 # supervisor creates the launcher's stop file (it kills itself), and only while the launcher is
-# provably alive, taskkill /F on the Windows pid the launcher reported about itself. A capture
+# provably alive, taskkill /F on the Windows pid the launcher reported about itself. (R18c PS3) The
+# supervisor reads the launcher's Windows pid as Cygwin shows it for the process it spawned (once
+# it has run a second, after its exec): a launcher that never reported is stopped through that
+# pid; a reported pid that differs from it, or a Windows pid that is no longer readable, gets no
+# taskkill (the launcher is left alone and reported). (R18c PS2) Helpers that must not own the
+# phone (the launcher, attrib, the adb client) run without the owner's keeper pipe (fd 7). A capture
 # still running at its deadline, one that exited after it, or one whose launcher reported no job
 # is a capture failure (rc 5); a launcher that survives its stop leaves its output judged from the
 # snapshot taken at the stop (*.at-stop.*).
@@ -127,14 +136,14 @@ CTLDIR=$(mktemp -d "${TMPDIR:-/tmp}/rt-ctl.XXXXXXXX") || { rmdir "$CAPDIR"; log 
 CAPX=$CAPDIR/capture-script.ps1; LAUNCHX=$CAPDIR/capture-launcher.ps1
 CAPPIDF=$CTLDIR/launcher.pid; CAPSTOPF=$CTLDIR/launcher.stop
 rm_capdirs() {
-  [ -n "$CAPDIR" ] && [ -d "$CAPDIR" ] && { attrib -R "$($CYG -w "$CAPX")" >/dev/null 2>&1; attrib -R "$($CYG -w "$LAUNCHX")" >/dev/null 2>&1; chmod -R u+w "$CAPDIR" 2>/dev/null; rm -rf "$CAPDIR"; }
+  [ -n "$CAPDIR" ] && [ -d "$CAPDIR" ] && { attrib -R "$($CYG -w "$CAPX")" >/dev/null 2>&1 7>&-; attrib -R "$($CYG -w "$LAUNCHX")" >/dev/null 2>&1 7>&-; chmod -R u+w "$CAPDIR" 2>/dev/null; rm -rf "$CAPDIR"; }
   [ -n "$CTLDIR" ] && [ -d "$CTLDIR" ] && rm -rf "$CTLDIR"
   return 0
 }
 cleanup_cap() { rm_capdirs; rtj_cleanup; return 0; }
 cp "$CAP" "$CAPX" 2>/dev/null && cp "$TOOLS/capture-launcher.ps1" "$LAUNCHX" 2>/dev/null && chmod a-w "$CAPX" "$LAUNCHX" && chmod 500 "$CAPDIR" ||
   { log "refused: the capture script $CAP or its launcher could not be copied"; cleanup_cap; exit 1; }
-attrib +R "$($CYG -w "$CAPX")" >/dev/null 2>&1; attrib +R "$($CYG -w "$LAUNCHX")" >/dev/null 2>&1
+attrib +R "$($CYG -w "$CAPX")" >/dev/null 2>&1 7>&-; attrib +R "$($CYG -w "$LAUNCHX")" >/dev/null 2>&1 7>&-	# (R18c PS2) not owners
 CAPH=$(sha256sum < "$CAPX" | cut -c1-64)
 if [ -n "$EXPC" ]; then
   [ "$CAPH" = "$EXPC" ] || { log "refused: the capture script $CAP is not the expected one ($EXPC)"; cleanup_cap; exit 1; }
@@ -248,13 +257,17 @@ cap_start() {
     rm -f "$CAPPIDF" "$CAPSTOPF"
     "$PSH" -NoProfile -ExecutionPolicy Bypass -File "$($CYG -w "$LAUNCHX")" -Script "$($CYG -w "$CAPX")" -Seconds "$SECS" \
       -Out "$WD\\serial-ready.bin" -PidFile "$($CYG -w "$CAPPIDF")" -StopFile "$($CYG -w "$CAPSTOPF")" > "$D/capture.log" 2>&1 &
-    cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); lp=; job=
+    cp=$!; t0=$SECONDS; dl=$((t0 + SECS + CAP_MARGIN)); lp=; job=; swp=; n=0
     echo "launch $cp" >> "$SUPF"
     # readpid: the launcher's latest report ("<windows pid> nojob", then "<windows pid> job")
     readpid() { local a b; [ -s "$CAPPIDF" ] || return 0; read -r a b < "$CAPPIDF"; [ -n "$a" ] || return 0; if [ "$a $b" != "$lp $job" ]; then lp=$a; job=$b; echo "launcher $lp ${job:--}" >> "$SUPF"; fi; }
-    winpid_ok() { [ -r "/proc/$cp/winpid" ] || return 0; [ "$(cat "/proc/$cp/winpid" 2>/dev/null)" = "$lp" ]; }
+    # (R18c PS3) the launcher's Windows pid as Cygwin shows it for this shell's process of it (PR:
+    # /proc, or the test's stand-in on a host without Windows pids), read once it has run about a
+    # second (after its exec), and again at the stop
+    PR=${RUN_TRIAL_PROCROOT:-/proc}; onwin=0; { [ -n "${RUN_TRIAL_PROCROOT:-}" ] || [ -r "/proc/$BASHPID/winpid" ]; } && onwin=1
+    spawnwin() { n=$((n + 1)); [ "$onwin" = 1 ] && [ -z "$swp" ] && [ "$n" -ge 5 ] || return 0; swp=$(cat "$PR/$cp/winpid" 2>/dev/null); [ -n "$swp" ] && echo "winpid $swp" >> "$SUPF"; return 0; }
     # a monotonic deadline: nothing in this loop waits on anything but a 0.2 s sleep
-    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do readpid; sleep 0.2; done
+    while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$dl" ] && [ "$stop" = 0 ]; do readpid; spawnwin; sleep 0.2; done
     readpid
     if ! kill -0 "$cp" 2>/dev/null; then
       wait "$cp"; rc=$?
@@ -266,18 +279,24 @@ cap_start() {
     # the stop: the launcher's stop file (it kills itself; its job kills every child)
     : > "$CAPSTOPF"
     # (R18b P7) a pid report that arrives during the grace is still taken
-    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do readpid; sleep 0.2; done
+    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do readpid; spawnwin; sleep 0.2; done
     readpid
-    # still running: taskkill /F on the Windows pid it reported about itself, only while this
-    # shell's process of it is alive and not yet reaped: this shell holds a handle to it until it
-    # waits for it, and Windows never reuses the pid of a process somebody holds a handle to; where
-    # Cygwin shows that process's Windows pid, it must be the reported one
-    if kill -0 "$cp" 2>/dev/null && [ -n "$lp" ] && winpid_ok; then
-      echo "taskkill $lp" >> "$SUPF"
-      timeout -k 1 3 "$TK" /PID "$lp" /F > /dev/null 2>&1
+    # still running: taskkill /F, only while this shell's process of it is alive and not yet reaped
+    # (this shell holds a handle to it until it waits for it, and Windows never reuses the pid of a
+    # process somebody holds a handle to). (R18c PS3) Where Cygwin shows Windows pids, the target is
+    # that process's Windows pid: readable now, the one read at its spawn, and the reported one if it
+    # reported (a launcher that never reported is stopped through it); otherwise, the reported pid
+    tgt=
+    if [ "$onwin" = 1 ]; then
+      cur=$(cat "$PR/$cp/winpid" 2>/dev/null); [ -n "$swp" ] || swp=$cur
+      [ -n "$cur" ] && [ "$cur" = "$swp" ] && { [ -z "$lp" ] || [ "$lp" = "$cur" ]; } && tgt=$cur
+    else tgt=$lp; fi
+    if kill -0 "$cp" 2>/dev/null && [ -n "$tgt" ]; then
+      echo "taskkill $tgt" >> "$SUPF"
+      timeout -k 1 3 "$TK" /PID "$tgt" /F > /dev/null 2>&1
       g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do sleep 0.2; done
     fi
-    if kill -0 "$cp" 2>/dev/null; then echo "survivor ${lp:-unknown}" >> "$SUPF"
+    if kill -0 "$cp" 2>/dev/null; then echo "survivor ${lp:-${swp:-unknown}}" >> "$SUPF"
     else wait "$cp" 2>/dev/null; if [ "$job" = job ]; then echo "stopped" >> "$SUPF"; else echo "stopped tree unknown" >> "$SUPF"; fi; fi
     exit 0
   ) &
@@ -362,9 +381,13 @@ on_exit() {
 }
 trap on_exit EXIT
 # (R18 A, R18b P8) the owner of the phone on this PC, before anything touches it; the EXIT trap is
-# already in place, so from the owner lock on every exit ends with the final verdict
-rtj_own run-trial || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; RECOVERY is that tool's to report"; exit 1; }
+# already in place, so from the owner lock on every exit ends with the final verdict. (R18c PB2) A
+# signal during the owner step is deferred and handled right after it (VERDICT is set by then)
+CRIT="the owner step"
+rtj_own run-trial || { CRIT=; log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; RECOVERY is that tool's to report"; exit 1; }
 VERDICT=1	# from here on, every exit ends with the final verdict
+CRIT=
+stop_if_asked
 
 # Each attempt is judged only on its own artifacts: the capture appends to serial-ready.bin, a
 # stale done.flag would end a new capture early, and a return timeout leaves the old pmsg and

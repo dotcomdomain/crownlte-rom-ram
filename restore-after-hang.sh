@@ -21,8 +21,10 @@
 # boot (abandoned), confirms a reboot of an earlier boot, and writes a restore over an open
 # dispatch (rt-op.sh cancels the dispatch under its lock: a late launch of it refuses).
 # (R18b P2) It refuses while Lineage's recovery updater is enabled (persist.vendor.recovery_update:
-# vendor_flash_recovery rewrites RECOVERY outside every lock); --status only reports it. The final
-# verdict holds "as of the fence": a writer outside every lock is out of scope by design.
+# vendor_flash_recovery rewrites RECOVERY outside every lock). (R18c PS5) That read-only check comes
+# first, before anything is pushed or written, in every mode; --status reports it (exit 3) without
+# pushing anything. The final verdict holds "as of the fence": a writer outside every lock is out
+# of scope by design.
 # (R18 C) THE FINAL VERDICT: every run except --status and a usage or owner refusal ends with the
 # fenced verification of RECOVERY on the current boot (rt-journal.sh rtj_verdict), printed last,
 # after every cleanup: "RECOVERY restored (verified <sha256>)" or "RECOVERY MAY BE ARMED: <why>".
@@ -48,8 +50,15 @@
 # flight (then it finishes, and the final verdict follows); otherwise the run stops and the final
 # verdict follows. A second signal stops at once: no more waiting, no verdict, exit 3 with the
 # "RECOVERY MAY BE ARMED" line naming what to run next.
+# (R18c PB2) The traps are in place before the owner lock: a signal while it is being taken is
+# handled right after it, so every exit that holds the lock prints the final verdict; once the
+# verdict is decided, no signal prints another. (R18c PS1) Every exit first ends and reaps the adb
+# call in flight (TERM, a 2 s grace, KILL), so no client acts after this tool has exited.
 # Exit: 0 RECOVERY verified normal by the final verdict and the requested action done; 3 otherwise
-# ("RECOVERY MAY BE ARMED", a refusal, or a usage error).
+# ("RECOVERY MAY BE ARMED", a refusal, or a usage error). (R18c, the R18b P9 note) Unlike
+# run-trial.sh and modem-m1-run.sh, an interrupted run exits 3 even when the final verdict verified
+# RECOVERY: the action it was asked for (the restore, the reboot first, the init) was not completed,
+# and the run sheet runs it again.
 # RAH_ADB, RAH_ADB_WAIT, RAH_POLL, RAH_TOOLS, RAH_CYGPATH, RTJ_OWNER_LOCK, RTJ_OPWAIT and RTJ_POLL
 # exist for the host test (run-trial-test.sh); leave them unset.
 set -u
@@ -84,9 +93,6 @@ ab() { rtj_adb "$@"; }
 left() { local r=$(($1 - SECONDS)); [ "$r" -gt "$2" ] && r=$2; echo "$r"; }
 nap() { sleep "$1" & rtj_wait $!; }	# an interruptible sleep
 
-# (R18 A, replacing the R14 S66 process scan) the owner of the phone on this PC
-rtj_own restore-after-hang || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; let it finish (its final verdict is the RECOVERY state)"; exit 3; }
-
 # ---- signals and the final verdict ------------------------------------------------------------
 CRIT=; STOPSIG=; ESC=0; ONEXIT=0; VERDICT=0; OK=0; HANDOFF=
 on_sig() {
@@ -112,6 +118,7 @@ on_exit() {
   local rc=$? vr
   [ "$ESC" = 1 ] && exit 3
   ONEXIT=1
+  rtj_kill_adb	# (R18c PS1) the call in flight is ended and reaped first
   if [ "$VERDICT" = 1 ]; then
     rtj_verdict "${HANDOFF:-}"; vr=$?
     rtj_cleanup
@@ -123,6 +130,15 @@ on_exit() {
 }
 trap on_exit EXIT
 stop_if_asked() { [ -z "$STOPSIG" ] || exit 3; }
+
+# (R18 A, replacing the R14 S66 process scan) the owner of the phone on this PC. (R18c PB2) A
+# signal while it is being taken is deferred; from the lock on, every exit (not --status) ends with
+# the final verdict
+CRIT="the owner step"
+rtj_own restore-after-hang || { CRIT=; log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; let it finish (its final verdict is the RECOVERY state)"; exit 3; }
+[ -z "$STATUS" ] && VERDICT=1	# from here every exit ends with the final verdict (not --status)
+CRIT=
+stop_if_asked
 
 # back_on_49 <adb wait s>: the phone on adb, boot completed, on 4.9; CB = its (readable) boot id
 back_on_49() {
@@ -157,15 +173,15 @@ jstate() {
   [ -n "$RTJ_ITEMS" ] && while read -r i; do [ -n "$i" ] && log "journal: open: $i"; done <<< "$RTJ_ITEMS"
   return 0
 }
-[ -z "$STATUS" ] && VERDICT=1	# from here every exit ends with the final verdict (not --status)
 # Bounded wait (Sol modem R7 S44): 15 min, then the owner falls back to Odin (see the run sheet).
 back_on_49 "${RAH_ADB_WAIT:-900}" || exit 3
-rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "RECOVERY STILL ARMED: rt-op.sh could not be placed on the phone"; exit 3; }
-# (R18b P2) nothing else on the phone rewrites RECOVERY: Lineage's recovery updater is off (read
-# only; --status only reports it)
+# (R18b P2, R18c PS5) nothing else on the phone rewrites RECOVERY: Lineage's recovery updater is off.
+# Read only, and first: nothing is pushed or written before it, in any mode
 if ! rtj_no_updater; then
-  if [ -n "$STATUS" ]; then log "warning: $RTJ_WHY"; else log "refused: $RTJ_WHY"; exit 3; fi
+  if [ -n "$STATUS" ]; then log "status: NOT clear ($RTJ_WHY); nothing pushed or checked further"; else log "refused: $RTJ_WHY"; fi
+  exit 3
 fi
+rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "RECOVERY STILL ARMED: rt-op.sh could not be placed on the phone"; exit 3; }
 stop_if_asked
 if [ -n "$INIT" ]; then
   rtj_hashv "$RTJ_SLOT"; RH=$RTJ_HV

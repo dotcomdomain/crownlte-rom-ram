@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# rt-op.sh (round 18b): the ONE device-side authority over RECOVERY writes and reboot requests on
+# rt-op.sh (round 18c): the ONE device-side authority over RECOVERY writes and reboot requests on
 # the 4.9 phone (as root). The PC (rt-journal.sh) never writes the journal or RECOVERY and never
 # sends a reboot itself; it calls this script, which is pushed to /data/local/tmp/rt-op.sh and
 # checked by hash. POSIX sh (mksh R59), toybox 0.8.12.
@@ -97,10 +97,32 @@ set -o pipefail 2>/dev/null
 # device cache is flushed), its page cache is then dropped (blockdev --flushbufs) and only then is it
 # read back, from the device. A write dispatch of an earlier boot without an end, once a newer boot
 # is known, leaves the slot unresolved (a lost "start" after a power cut cannot hide a write).
+# (R18c B3) THE LIMIT: sync(2) reports no error, and with fsync_mode=nobarrier no userspace call
+# proves that a record reached the flash. The checked per-file call is used where one exists (toybox
+# fsync for the journal; dd conv=fsync for the slot; toybox 0.8.12's sync takes no file, and the 4.9
+# kernel's syncfs reports no writeback error); correctness does not rest on them: after a power cut,
+# boot replay treats a surviving dispatch of an earlier boot as "unresolved", and the PC's final
+# fenced verification of the slot's hash is the authority.
+# (R18c S1) Every read-back of the slot (the write's own, and verify's) reads it with O_DIRECT
+# (toybox dd iflag=direct; read-only check on the phone on 2026-11-21: RECOVERY, sda11, 68149248
+# bytes, 4096-byte sectors, the same hash as a cached read), so pages pinned in the cache that
+# BLKFLSBUF could not drop are never hashed; the cache is still dropped first.
 # (R18b D4) THE LOCK FILE'S IDENTITY: init records the lock file's device:inode in the marker
 # ("lock <dev>:<ino>"), and every lock taken is checked against it (fd 9, the path and the record
 # must agree). A lock file renamed, replaced or removed is refused by everyone ("lock-replaced"):
 # two holders on two inodes cannot happen silently. The lock file is never removed.
+# (R18c S2) /data is the block device sda25, device 259:9 ("blkext": numbers handed out at boot, in probe
+# order; read-only check on 2026-11-21), so its st_dev may change across boots or kernels: the
+# record is compared by its inode only, and the live check (fd 9's device:inode equals the path's)
+# keeps the device. (An inode reused by a new lock file after the old one was deleted would pass;
+# the lock file is never deleted.)
+# (R18c B1) init takes the lock, checks that fd 9 is the file at LF, creates the journal and then
+# the marker exclusively (noclobber: O_EXCL; it never replaces a file another init created), and
+# checks the lock's identity again before its "ok".
+# (R18c B2) A reboot op is refused before "start" unless its restart command is present and
+# executable; after "requested" the command is started and "issued" is logged only when it did not
+# fail to execute (exit 126/127 within a short window: "rejected ... reboot-cmd-exec" instead).
+# "requested" alone never proves a reboot: only a confirmed new boot does.
 is_boot() { case "$1" in ????????-????-????-????-????????????) case "$1" in *[!0-9a-f-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
 is_id() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac; [ "${#1}" -le 64 ]; }
 is_sha() { [ "${#1}" = 64 ] || return 1; case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
@@ -111,6 +133,9 @@ curboot() { CB=$(cat "$BF" 2>/dev/null) || return 1; is_boot "$CB"; }
 end() { echo @rtj-end; exit "${1:-0}"; }
 # hashof <file>: HO = its sha256, from sha256sum's own status and an exact 64-hex answer
 hashof() { HO=; ho=$(sha256sum "$1" 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
+# slothash: HO = the slot's sha256 read with O_DIRECT (R18c S1), from both commands' status
+# (pipefail) and an exact 64-hex answer
+slothash() { HO=; ho=$(dd if="$T" iflag=direct bs=1048576 2>/dev/null | sha256sum 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
 # diag <line>: the non-authoritative log (refused workers, the reboot command's status)
 diag() { printf '%s\n' "$*" >> "$DIAG" 2>/dev/null; return 0; }
 # the lock file must be a regular file (or not exist yet): never a directory or a symlink
@@ -124,7 +149,7 @@ lockid_ok() {
 	if [ -e "$M" ] || [ -L "$M" ]; then
 		[ -f "$M" ] && [ ! -L "$M" ] || return 1
 		mk=; mid=; read -r mk mid < "$M" 2>/dev/null
-		[ "$mk" = lock ] && [ "$mid" = "$fdid" ] || return 1
+		[ "$mk" = lock ] && [ "${mid##*:}" = "${fdid##*:}" ] || return 1	# (R18c S2) the inode; the device may move
 	fi
 	return 0
 }
@@ -338,8 +363,14 @@ c_init() {
 	# (R18 S81) checked under the lock: a delayed init can never replace a journal
 	if [ -e "$J" ] || [ -L "$J" ] || [ -e "$M" ] || [ -L "$M" ] || [ -e "$J.tmp" ] || [ -L "$J.tmp" ]; then echo "refused: the journal or its marker exists"; end 3; fi
 	fdid=$(stat -L -c '%d:%i' /proc/self/fd/9 2>/dev/null) && [ -n "$fdid" ] || { echo "init failed: the lock file's identity is unreadable"; end 4; }
-	printf '%s\n' "$NONCE init $CB" > "$J.tmp" && fsync "$J.tmp" && sync && mv "$J.tmp" "$J" &&
-		printf 'lock %s\n' "$fdid" > "$M" && fsync "$M" && sync && [ "$(cat "$J")" = "$NONCE init $CB" ] || { echo "init failed"; end 4; }
+	# (R18c B1) fd 9 is still the file at LF (it was not replaced since the lock was taken), and the
+	# journal and the marker are created exclusively: an init that lost a race refuses, never replaces
+	lockid_ok || { echo "refused: the lock file was replaced while init held it (run it again)"; end 3; }
+	( set -C; printf '%s\n' "$NONCE init $CB" > "$J" ) 2>/dev/null || { echo "refused: the journal appeared meanwhile (another init)"; end 3; }
+	fsync "$J" && sync || { echo "init failed: the journal could not be flushed (a lone journal: manual repair)"; end 4; }
+	( set -C; printf 'lock %s\n' "$fdid" > "$M" ) 2>/dev/null || { echo "init failed: the marker appeared meanwhile (manual repair)"; end 4; }
+	fsync "$M" && sync && [ "$(cat "$J")" = "$NONCE init $CB" ] || { echo "init failed"; end 4; }
+	lockid_ok || { echo "init failed: the lock file was replaced during init (manual repair: run sheet)"; end 4; }
 	echo ok; end 0
 }
 # the admin calls: lock, boot read after it (S91), a valid journal
@@ -394,7 +425,7 @@ c_verify() {
 	fi
 	# read under the lock (no write can start, run or end while it is held), from the device
 	blockdev --flushbufs "$T" 2>/dev/null || { echo "refused: RECOVERY's cache could not be dropped"; end 3; }
-	hashof "$T" || { echo "refused: RECOVERY could not be read"; end 3; }
+	slothash || { echo "refused: RECOVERY could not be read"; end 3; }
 	got=$HO
 	if [ "$JSTATE" = unresolved ] && [ "$got" = "$ORIG" ]; then
 		jput "$NONCE verified $ORIG $CB" || { echo "journal write failed"; end 4; }
@@ -433,19 +464,34 @@ c_exec() {
 		dd if="$PD/img" of="$T" bs=4194304 conv=fsync 2>/dev/null || unres dd
 		sync || unres sync
 		blockdev --flushbufs "$T" 2>/dev/null || unres flushbufs	# the read-back from the device, not the page cache
-		hashof "$T" || unres readback-unreadable
+		slothash || unres readback-unreadable
 		[ "$HO" = "$want" ] || unres readback
 		rm -rf "$PD"
 		jput "$NONCE done $OP $HO" || exit 4	# the op stays open (dead): abandoned = unresolved
 		exit 0 ;;
 	reboot-*)
+		# (R18c B2) the restart command must be there and executable, before anything is recorded
+		rbp=$(command -v "$RB" 2>/dev/null) && [ -f "$rbp" ] && [ -x "$rbp" ] || fail no-reboot-cmd
 		jput "$NONCE start $OP $$ $CB - -" || exit 4
 		jput "$NONCE requested $OP $CB" || exit 4	# not requested: the command is never issued
 		# from here the reboot may happen, whatever the command's exit status
 		if [ "$OP" = reboot-recovery ]; then "$RB" recovery & else "$RB" & fi
-		rp=$!; i=0
-		diag "$NONCE issued $OP $$"	# (R18b D3) the PC's positive evidence that the command was started
-		while [ "$i" -lt "$HOLD" ]; do
+		rp=$!; i=0; k=0
+		# (R18c B2) "issued" only once the command did not fail to execute: an exec failure exits
+		# at once with 126 or 127 (watched for 2 s); a command that runs, or ends otherwise, was issued
+		while [ "$k" -lt 4 ] && kill -0 "$rp" 2>/dev/null; do sleep 0.5; k=$((k + 1)); done
+		if ! kill -0 "$rp" 2>/dev/null; then
+			wait "$rp"; rc=$?
+			case "$rc" in
+			126|127) diag "$NONCE rejected $OP $$ reboot-cmd-exec"; i=$HOLD ;;	# never issued: the PC is told
+			*) diag "$NONCE issued $OP $$"; [ "$rc" = 0 ] || diag "$NONCE rejected $OP $$ reboot-cmd"; i=$((k / 2)) ;;	# then the hold
+			esac
+			rp=
+		else
+			diag "$NONCE issued $OP $$"	# (R18b D3) the PC's positive evidence that the command was started
+			i=$((k / 2))
+		fi
+		while [ -n "$rp" ] && [ "$i" -lt "$HOLD" ]; do
 			if ! kill -0 "$rp" 2>/dev/null; then
 				wait "$rp"; rc=$?
 				[ "$rc" = 0 ] || diag "$NONCE rejected $OP $$ reboot-cmd"
