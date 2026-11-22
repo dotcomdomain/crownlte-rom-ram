@@ -1766,7 +1766,11 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
        keeper process that lives exactly as long as the owning tool or any process it started
        (they hold its pipe); a tool tries for 4 s before it refuses. If a tool refuses although no
        tool runs, check `ps -ef | grep -E "perl|adb"` (a leftover process of the last tool still
-       holds it) and report it; do not delete the lock file;
+       holds it) and report it; do not delete the lock file. (R18c PB1) The lock's record
+       (`<lock>.owner`) names the owning run's random token: a tool whose keeper ended stops at its
+       next step (`nothing more is sent`), even when another tool holds the lock by then. (R18c PS2)
+       The adb client and the capture launcher never hold the keeper's pipe, so an adb server that
+       adb starts does not keep the lock;
      - (R18b P2) **Lineage's recovery updater is off:**
        `$A -s <SERIAL> shell getprop persist.vendor.recovery_update` prints nothing,
        `false` or `0`. When it is `true`, the vendor service `vendor_flash_recovery`
@@ -1774,7 +1778,9 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
        outside every lock; the tools refuse while it is enabled. Never enable "update recovery"
        on this phone. (Read on 2026-11-21: not set.) Every verdict holds "as of the fence": it
        certifies RECOVERY against the writers that go through `rt-op.sh`, the only writer this
-       harness has;
+       harness has. (R18c PS5) `restore-after-hang.sh` checks this first, before it pushes or
+       writes anything, in every mode; `--status` reports `status: NOT clear (Lineage's recovery
+       update is enabled ...)` and exits 3 without pushing;
      - in `/c/Users/Patrick/tools/trial-romram-20261104/modem-m1-r8`, `sha256sum -c SHA256SUMS`
        is OK. `modem-m1-run.sh` and `modem-m1-dumps.sh` have the sha256 that modem-1.md section 8
        lists, as do `/c/Users/Patrick/tools/run-trial.sh`, `restore-after-hang.sh`,
@@ -1920,6 +1926,11 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
        request" below, with the reboot's journal id). The wrapper then stops too: its own
        `RECOVERY MAY BE ARMED: stopped by a second signal` line, exit 3, no restore, no
        verification.
+     - (R18c PB2, PS4) A signal while a tool takes the owner lock is held for that moment (at most
+       4 s) and handled right after it: the run still ends with its one final verdict. Two signals
+       held that way count as two (the second stops at once). Once the final verdict is decided,
+       later signals change nothing: the printed verdict and the exit status are final. (R18c PS1)
+       Every exit ends the adb call in flight and waits for it (a 2 s grace, then KILL).
    - (R14, R15) The phone journal, not the PC, decides. If it shows a `dispatched` without a start
      or an end, a write `start` without its end, or a `reboot pending`/`indeterminate` on the
      current boot, RECOVERY counts as possibly armed. `restore-after-hang.sh` waits (bounded) for
@@ -1958,6 +1969,15 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
    - (R18, R18b P9) Exit status: 3 when, and only when, the final verdict does not verify
      RECOVERY; otherwise the run's own (0, 1, 4, 5, 130/143; a run that ended unverified but whose
      final verdict verified RECOVERY is 1). rc 2 and rc 6 no longer exist (S109).
+     `restore-after-hang.sh` is different on purpose: an interrupted restorer exits 3 even when its
+     verdict verified RECOVERY (the restore, reboot or init it was asked for did not finish: run
+     it again).
+   - (R18c B2) `TRIAL FAILED: reboot request refused (rt-op.sh: no-reboot-cmd)` (rc 4): the phone's
+     restart command is missing or not executable; nothing was requested, RECOVERY was restored.
+     Report it. `TRIAL INDETERMINATE: ... its restart command could not be started on the phone
+     (exec failed)` (rc 3): the request is open on the phone but no restart came from it; follow
+     "Interrupted after the reboot request" (`restore-after-hang.sh --reboot-first <id>`; if that
+     refuses for the same reason, force-restart the phone, then `restore-after-hang.sh`).
 7. **Keep the run folder whole:**
    - `serial-ready.bin`;
    - `first-return-pmsg.bin`, the pstore tail; the CP stop lines may be only there;
@@ -2067,6 +2087,17 @@ below only when the agent says "go" for it.** The agent says go only after its t
      - (R18b D1) After a power cut, a write dispatch of an earlier boot without an end leaves the
        slot `unresolved` (`state unresolved`, `slot unresolved <id>`): `restore-after-hang.sh`
        resolves it with a journaled restore or a verification of the normal image.
+     - (R18c B1) `--init-journal` refuses (`refused: the lock file was replaced while init held
+       it` or `the journal appeared meanwhile`) instead of replacing anything; run it again once
+       nothing else runs. `init failed: the lock file was replaced during init` or `... the marker
+       appeared meanwhile`: repair as for a damaged journal.
+     - (R18c S2) The lock check compares the lock file's inode with the marker (its device number
+       may change across boots); a different inode still means `lock replaced`.
+     - (R18c B3, S1) Durability: on this phone (f2fs `fsync_mode=nobarrier`) no command proves
+       that a journal line reached the flash; a power cut is handled by the boot replay (an open
+       write dispatch of an earlier boot is `unresolved`) and by the final verdict's fenced read of
+       RECOVERY. Every read-back of RECOVERY on the phone reads it with O_DIRECT (past the page
+       cache).
    - (R15) a `reboot pending`/`indeterminate` on the current boot: the request may still be
      carried out, and nothing may write RECOVERY under it. There is no override for it any more;
      only a new boot ends it:
