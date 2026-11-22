@@ -48,6 +48,14 @@
 #    run-trial.sh, run by this script, prints no verdict of its own (only "check before handing
 #    back: ..."): the wrapper's is the one verdict of the invocation. (R18b P2) The preflight
 #    refuses while Lineage's recovery updater is enabled; the verdict holds "as of the fence".
+#    (R18c PB2) Exactly one verdict on every path: signals while the owner lock is being taken are
+#    held and handled right after it (an exit that holds the lock prints the verdict), and once the
+#    verdict is decided no signal prints another or changes the exit status. (R18c PS4) Signals
+#    held while run-trial.sh is started (or the owner lock taken) are counted: a second one
+#    escalates as soon as they are handled. Known and accepted: an INT sent to this script's pid
+#    alone while it runs a foreground command (grep, sha256sum, ...) is delayed or dropped by bash
+#    itself (it waits for the command; a child that did not die of INT makes bash ignore it). A
+#    Ctrl-C reaches the whole terminal group, and TERM is not affected.
 # 6. (R11) Every adb command of this script and of run-trial.sh goes to the
 #    4.9 phone by its USB serial (ANDROID_SERIAL=PHONE_SERIAL, exported
 #    unconditionally): the trial's NCM adb that modem-m1-dumps.sh connects
@@ -134,7 +142,7 @@ RUN=		# this invocation's run directory
 VERDICT=0	# 1: this invocation owns the phone: every exit ends with the final verdict
 STOPSIG=	# the first INT/TERM
 ESC=0		# 1: a second signal: stop at once
-LAUNCHING=0; PENDSIG=	# a signal while run-trial.sh is started and its pid not yet recorded
+LAUNCHING=0; PENDSIG=; PENDN=0	# signals while run-trial.sh is started (pid not yet recorded) or the owner lock is taken
 EXDL=		# the absolute deadline of the exit's waits
 # a RECOVERY write or the reboot may still be in flight (R13 S53): run-trial.sh's last step
 in_flight() { [ -n "$RUN" ] && [ -s "$RUN/trial-progress.log" ] && tail -1 "$RUN/trial-progress.log" | grep -Eq -- '-(start|uncertain)$'; }
@@ -165,7 +173,7 @@ wait_child() {
 }
 on_sig() {
 	local LOGF=	# its messages go to the terminal, also during the verdict
-	if [ "$LAUNCHING" = 1 ]; then PENDSIG=${PENDSIG:-$1}; return; fi	# handled right after $!
+	if [ "$LAUNCHING" = 1 ]; then PENDSIG=${PENDSIG:-$1}; PENDN=$((PENDN + 1)); return; fi	# handled right after (R18c PS4: counted)
 	if [ -n "$STOPSIG" ]; then
 		# (R18 S103) the second signal: forwarded, and this script stops at once
 		ESC=1
@@ -189,6 +197,18 @@ on_sig() {
 	exit "$(sigrc)"
 }
 sigrc() { case $STOPSIG in INT) echo 130 ;; HUP) echo 129 ;; *) echo 143 ;; esac; }
+# (R18c PS4) pending: the signals held while LAUNCHING: the first is handled as a first signal, a
+# second one escalates (run-trial.sh, if it runs, gets both TERMs)
+pending() {
+	[ -n "$PENDSIG" ] || return 0
+	local sig=$PENDSIG n=$PENDN; PENDSIG=; PENDN=0
+	if [ "$n" -ge 2 ]; then
+		STOPSIG=$sig; [ -n "$EXDL" ] || EXDL=$((SECONDS + CHILDWAIT))
+		case $sig in INT) log "interrupted (INT)" ;; *) log "terminated ($sig)" ;; esac
+		[ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null && kill -TERM "$CHILD" 2>/dev/null
+	fi
+	on_sig "$sig"	# a first signal, or (with STOPSIG set) the escalation
+}
 on_exit() {
 	local rc=$? vr vf
 	[ "$ESC" = 1 ] && exit 3
@@ -259,9 +279,12 @@ SZ=$(stat -c %s "$D/recovery.img")
 	{ log "capture-seconds '$SECS': use 700-900 (720; M0 r8 reached its return at 635 s)"; exit 1; }
 grep -q "^RESTORE=$RESTORE\$" "$RT" || { log "$RT does not restore ${RESTORE:0:8}: refusing"; exit 1; }
 grep -q "RECOVERY MAY BE ARMED" "$RT" || { log "$RT has no final verdict (R18): refusing"; exit 1; }
-# (R18 A) the owner of the phone on this PC, until the final verdict
-rtj_own modem-m1-run || { log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; its final verdict is the RECOVERY state"; exit 1; }
+# (R18 A) the owner of the phone on this PC, until the final verdict. (R18c PB2) Signals during
+# the owner step are held and handled right after it (VERDICT is set by then)
+LAUNCHING=1
+rtj_own modem-m1-run || { LAUNCHING=0; PENDSIG=; PENDN=0; log "refused: another tool owns the phone on this PC (owner lock $RTJ_OWNER_LOCK): nothing touched; its final verdict is the RECOVERY state"; exit 1; }
 VERDICT=1	# from here every exit ends with the final verdict
+LAUNCHING=0; pending
 
 # ---- preflight on the phone -----------------------------------------------------
 on_49 || { log "phone not reachable on 4.9 Lineage"; exit 1; }
@@ -311,8 +334,7 @@ log "image digest $IMGSHA; capture digest ${CAPSHA:0:8} (both passed to run-tria
 LAUNCHING=1
 EXPECT_CAP_SHA256=$CAPSHA "$RT" "$RUN" "$SECS" "$CAP" "$IMGSHA" &
 CHILD=$!
-LAUNCHING=0
-[ -n "$PENDSIG" ] && on_sig "$PENDSIG"
+LAUNCHING=0; pending
 TDL=$((SECONDS + TRIALMAX))
 wait_child "$TDL" || { log "run-trial.sh still running after ${TRIALMAX}s: stopping it"; on_sig TERM; }
 wait "$CHILD"

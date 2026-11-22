@@ -13,6 +13,7 @@ run() { # $1: dir with modem-m1-run.sh and the test (its log: $1/run.log; the wa
 cp "$SRC/modem-m1-run.sh" "$SRC/modem-m1-run-test.sh" "$SRC/modem-m1-make-record.sh" "$SRC/rt-journal.sh" "$SRC/rt-op.sh" "$W/src/"
 run "$W/src" || { echo "baseline FAILS"; cat "$W/src/run.log"; exit 1; }
 echo "baseline: $(tail -1 "$W/src/run.log")"
+# (R18c) signals held during the owner step (PB2), counted so that a second escalates (PS4).
 # (R18b) the second signal forwarded as a TERM (P4), 3 only without a verified RECOVERY (P9), the
 # recovery-update preflight (P2).
 # (R17, R17b) S78-S80 and the fenced verifications; (R18, Sol R12-P) the owner lock, the final
@@ -63,6 +64,9 @@ MUT=(
 'r18b-int-forwarded-as-int|s/\t\t\tkill -TERM "\$CHILD" 2>\/dev\/null\t# \(R18b P4\)[^\n]*/\t\t\tkill -"\$1" "\$CHILD" 2>\/dev\/null/'
 'r18b-rc3-kept|s/; rc=1; fi\t# \(R18b P9\)/; fi\t# (R18b P9)/'
 'r18b-no-updater-check|s/\nrtj_no_updater \|\| \{ log "refused: \$RTJ_WHY"; exit 1; \}[^\n]*//'
+'r18c-own-not-deferred|s/\nLAUNCHING=1\nrtj_own modem-m1-run/\nrtj_own modem-m1-run/'
+'r18c-pending-not-counted|s/ PENDN=\$\(\(PENDN \+ 1\)\);//'
+'r18c-pending-second-dropped|s/\tif \[ "\$n" -ge 2 \]; then/\tif false; then/'
 'r18-second-sig-goes-on|s/; rtj_cleanup\n\t\texit 3/; rtj_cleanup\n\t\tESC=0; return/'
 'r18-trial-unbounded|s/\nwait_child "\$TDL" \|\| \{/\ntrue || {/'
 'r18-exit-wait-unbounded|s/\t\tif wait_child "\$EXDL"; then/\t\twhile kill -0 "\$CHILD" 2>\/dev\/null; do sleep 1; done; if true; then/'

@@ -91,8 +91,8 @@ flock($fh, $mode | ($nb ? LOCK_NB : 0)) or exit 1;
 exit 0;
 EOF
 fi
-printf '#!/bin/bash\nfor f; do [ -f "$f" ] || exit 1; read -r h < "$f"; echo "$h  $f"; done\n' > "$W/fbin/sha256sum"
-printf '#!/bin/bash\nfor a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_slow" ] && sleep "$(cat "$PHONE/dd_slow")"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
+printf '#!/bin/bash\nif [ $# = 0 ]; then read -r h || h=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855; echo "$h  -"; exit 0; fi\nfor f; do [ -f "$f" ] || exit 1; read -r h < "$f"; echo "$h  $f"; done\n' > "$W/fbin/sha256sum"	# (R18c S1) also stdin
+printf '#!/bin/bash\no=; for a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done\nif [ -z "$o" ]; then [ -f "$i" ] || exit 1; head -1 "$i"; exit 0; fi\necho dd >> "$PHONE/dd.log"\n[ -e "$PHONE/dd_slow" ] && sleep "$(cat "$PHONE/dd_slow")"\n[ -e "$PHONE/dd_works" ] && cp "$i" "$o"\nexit 0\n' > "$W/fbin/dd"
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/sync"
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/fsync"	# (R18b) toybox fsync <file>
 printf '#!/bin/bash\nexit 0\n' > "$W/fbin/blockdev"	# (R18b) toybox blockdev --flushbufs <dev>
@@ -521,6 +521,31 @@ pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/nu
 # (R18b P2) Lineage's recovery updater enabled: refused before the trial
 T=p2-updater; mkphone ok; echo true > "$P/recovery_update"; runw M1_GO=1
 check '[ $RC = 1 ] && has "recovery update" && ! started && vok' "P2: the wrapper ran with the recovery updater enabled (rc $RC)"
+# (R18c PB2, PS4) signals while the owner lock is being taken (after its keeper holds it): they
+# are counted and handled right after it; one TERM: one final verdict, rc 143; two TERMs: the
+# second escalates (one verdict, rc 3); a TERM after the final verdict was printed changes nothing
+cat > "$W/own-gate" <<'EOF'
+_og() { [ -e "$PHONE/own.gated" ] && return 0; : > "$PHONE/own.gated"; : > "$PHONE/own.inflight"; local sp; sleep 6 & sp=$!; while kill -0 $sp 2>/dev/null; do wait $sp; done; return 0; }	# the signals are handled meanwhile (main shell)
+read() { [[ ${FUNCNAME[1]:-} == rtj_own && ${BASH_SOURCE[1]:-} == */rt-journal.sh ]] && _og; builtin read "$@"; }
+printf() { [[ " $* " == *" modem-m1-run-"* && ${BASH_SOURCE[1]:-} == */rt-journal.sh ]] && _og; builtin printf "$@"; }
+cat() {
+	[[ "$*" == *.owner && ${BASH_SOURCE[1]:-} == */rt-journal.sh && ${FUNCNAME[1]:-} == rtj_own ]] && _og
+	if [[ "${1:-}" == */verdict && -e "$PHONE/verdict_gate" && ! -e "$PHONE/printed" ]]; then
+		command cat "$@"; : > "$PHONE/printed"; local i; for ((i = 0; i < 100; i++)); do [ -e "$PHONE/exitcat" ] && break; command sleep 0.1; done; return 0
+	fi
+	command cat "$@"
+}
+EOF
+owngo() { env --default-signal=INT,TERM,HUP $(wenv) M1_GO=1 BASH_ENV="$W/own-gate" bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
+	for i in $(seq 1 1800); do [ -e "$P/own.inflight" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done; }
+T=pb2-term-during-own; mkphone ok; owngo; kill -TERM $WP; wait $WP; RC=$?
+check '[ -e "$P/own.inflight" ] && [ $RC = 143 ] && vok && ! started' "PB2: a TERM during the owner step (rc $RC, $(nverdict) verdicts): $(tail -2 "$W/out" | tr "\n" " ")"
+T=ps4-two-during-own; mkphone ok; owngo; kill -TERM $WP; sleep 0.3; kill -TERM $WP; wait $WP; RC=$?
+check '[ -e "$P/own.inflight" ] && [ $RC = 3 ] && varmed && has "interrupted again (TERM)" && ! started' "PS4: the second of two pending TERMs did not escalate (rc $RC, $(nverdict) verdicts): $(tail -2 "$W/out" | tr "\n" " ")"
+T=pb2-after-verdict; mkphone ok; touch "$P/verdict_gate"; owngo; kill -TERM $WP
+for i in $(seq 1 1800); do [ -e "$P/printed" ] && break; kill -0 $WP 2>/dev/null || break; sleep 0.1; done
+kill -TERM $WP; sleep 1; touch "$P/exitcat"; wait $WP; RC=$?
+check '[ -e "$P/printed" ] && [ $RC = 143 ] && vok && ! has "interrupted again"' "PB2: a TERM after the printed verdict added one or changed the rc (rc $RC, $(nverdict) verdicts): $(tail -2 "$W/out" | tr "\n" " ")"
 # S104: run-trial.sh as a whole is bounded (CROWNLTE_M1_TRIAL_MAX)
 T=s104-trial-max; mkphone hang; touch "$P/dd_works"; t0=$SECONDS; runw "M1_GO=1 CROWNLTE_M1_TRIAL_MAX=3"; DUR=$((SECONDS - t0))
 check '[ $DUR -lt 90 ] && has "run-trial.sh still running after 3s: stopping it" && ! kill -0 "$(cat "$P/rt.pid")" 2>/dev/null && vok' "S104: no outer deadline on run-trial.sh (rc $RC, $DUR s)"
