@@ -25,6 +25,7 @@ echo "baseline: $(tail -1 "$W/src/run.log")"
 # Equivalent, so not listed: removing on_exit's ESC guard ([ "$ESC" = 1 ] && exit 3): in the wrapper a
 # second signal always arrives while on_exit already runs, and an exit inside the EXIT trap ends at once.
 MUT=(
+'r18d-childleft-verdict-not-final|s/\n\t\ttrap .. HUP INT TERM\t# the final verdict and exit status are decided//'
 'rc-not-propagated|s/\nexit "\$rc"\t# on_exit/\nexit 0\t# on_exit/'
 'armed-cleared-after-run-trial|s/\nCHILD=\nrm -f "\$PATCHED"/\nCHILD=\nARMED=0\nrm -f "\$PATCHED"/'
 'never-armed|s/\nARMED=1\n/\n/'
@@ -104,4 +105,4 @@ while read -r k name; do
 	esac
 done < "$W/list"
 echo "modem-m1-run-mutants: $c/$n caught ($cw by the watchdog); harness errors or broken mutants: $bad"
-[ $c -eq $n ] && [ $bad = 0 ]
+[ $c -eq $n ] && [ $cw = 0 ] && [ $bad = 0 ]

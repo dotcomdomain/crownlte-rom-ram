@@ -118,7 +118,7 @@ mut lib-ready-deadline-running-only $L 's#^\t\t\[ "\$it" -gt 0 \] && \[ "\$SECON
 mut lib-launch-after-signal $L 's#^\t_rtj_stopped "after the dispatch of \$id \$op, before its launch (the dispatch stays open: a restore cancels it)" && return 2$#\t:#'
 mut lib-adb-foreground $L 's#^\ttimeout -k "\$k" "\$t" "\$A" \${RTJ_S:+-s "\$RTJ_S"} "\$@" 7>&- & p=\$!$#\ttimeout -k "$k" "$t" "$A" ${RTJ_S:+-s "$RTJ_S"} "$@" 7>\&-; return $?#'
 # (R18 A) the owner lock: an inherited ownership needs the owner's token AND its held lock
-mut own-token-unchecked $L 's#^\t\t\[ "\$(cat "\$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "\$RT_OWNER_TOKEN" \] || return 1$#\t\t:#'
+mut own-inherited-token-unchecked $L 's#^\t\t_rtj_token_ok || return 1$#\t\t:#'
 mut own-lock-unchecked $L 's#^\t\t_rtj_lockprobe 2>/dev/null; \[ "\$?" = 1 \] || return 1\t.*$#\t\t:#'
 mut own-keeper-no-lock $L 's#^flock(\$f, LOCK_EX | LOCK_NB) or exit 1;$#1;#'
 mut own-no-retry $L 's#^\t_rtj_tmp; dl=\$((SECONDS + 4))$#\t_rtj_tmp; dl=$SECONDS#'
@@ -133,7 +133,7 @@ mut hup-not-trapped $R "s#^trap 'on_sig HUP' HUP\$#:#"
 mut no-stop-after-flash $R '/^\[ "\$FRC" = 1 \] && {/,/^stop_if_asked$/s/^stop_if_asked$/:/'
 # (R17b, R18 S103) after the reboot handoff: the return path; a second signal stops at once (sticky
 # through the restore and the exit), no restore and no waiting after it
-mut sig-no-return-deferral $R 's#^\[ "\$RRC" = 0 \] && CRIT=return\t.*$#CRIT=#'
+mut sig-no-return-deferral $R 's#^0|4) CRIT=return$#0|4) CRIT=#'
 mut sig-capture-not-stopped $R 's#^if \[ -n "\$STOPSIG" \] && \[ -n "\$SUP" \] && kill -0 "\$SUP" 2>/dev/null; then$#if false; then#'
 mut sig-req-not-recorded $R 's#^REQ=1\t#REQ=0\t#'
 mut sig-not-sticky $R 's#^  \[ -n "\$STOPSIG" \] && escalate "\$1"$#  [ -n "$STOPSIG" ] \&\& [ "$CRIT" = return ] \&\& escalate "$1"#'
@@ -196,14 +196,14 @@ mut v-fwd-no-unresolve $O 's#^fwd() { \(.*\); bootmoved "\$1"; }$#fwd() { \1; }#
 mut v-cb-no-unresolve $O 's#;; \*) bootmoved "\$cb" ;; esac$#;; esac#'
 mut op-no-flushbufs $O 's#^\t\tblockdev --flushbufs "\$T" 2>/dev/null || unres flushbufs\t.*$#\t\t:#'
 mut op-verify-no-flushbufs $O 's#^\tblockdev --flushbufs "\$T" 2>/dev/null || { echo "refused: RECOVERY.s cache could not be dropped"; end 3; }$#\t:#'
-mut op-no-issued $O 's#^\t\t\tdiag "\$NONCE issued \$OP \$\$"\t.*$#\t\t\t:#'
-mut op-no-issued-quick $O 's#^\t\t\t\*) diag "\$NONCE issued \$OP \$\$"; #\t\t\t*) #'
+mut op-no-launched $O 's#^\t\t\tdiag "\$NONCE launched \$OP \$\$"\t.*$#\t\t\t:#'
+mut op-no-launched-quick $O 's#^\t\t\t\*) diag "\$NONCE launched \$OP \$\$"; #\t\t\t*) #'
 mut op-lockid-unchecked $O 's#^\tlockid_ok || { LKWHY=lock-replaced; return 1; }$#\t:#'
-mut v-marker-content-unchecked $O 's#^\t\[ "\$mk" = lock \] && \[ -n "\$mid" \] || { JERR=#\ttrue || { JERR=#'
+mut v-marker-content-unchecked $O 's#^\tmarker_id || { JERR=#\ttrue || { JERR=#'
 mut v-marker-type-unchecked $O 's#^\t\[ -f "\$M" \] && \[ ! -L "\$M" \] || { JERR="the init marker is not a regular file"; return 1; }$#\t:#'
 mut v-failed-newboot-ok $O 's#^\t\t\t\[ "\$b0" = "\$LB" \] || \[ "\$4" = stale-boot \] || { bad=#\t\t\ttrue || { bad=#'
 mut op-fail-status-ignored $O 's#^\tfail() { jput "\$NONCE failed \$OP \$1" || { diag "\$NONCE rejected \$OP \$\$ journal-failed"; exit 4; }; exit 3; }#\tfail() { jput "$NONCE failed $OP $1"; exit 3; }#'
-mut lib-requested-without-issued $L 's#^\t\t\trequested) RTJ_STARTED=1; \[\[ " \$rest " == \*" issued "\* \]\] && { RTJ_REQ=requested; return 0; }$#\t\t\trequested) RTJ_REQ=requested; return 0;#'
+mut lib-requested-without-launch $L 's#^\t\t\t\t\[\[ " \$rest " == \*" launched "\* \]\] && { RTJ_REQ=launched; return 4; } ;;$#\t\t\t\tRTJ_REQ=launched; return 4 ;;#'
 mut lib-boot-unreadable-changed $L 's#^\t\[\[ \$b =~ \$RTJ_BOOTID_RE \]\] || { RTJ_ERR="the phone.s boot id is unreadable"; return 1; }\t.*$#\t:#'
 mut lib-no-late-withdraw $L 's#^\t_rtj_withdraw_late "\$op" "\$id" "\$cb"$#\treturn 3#'
 mut lib-seen-early $L 's#^\trtj_admin withdraw "\$id" "\$cb" || return 1$#\t_RTJ_SEEN=$n; rtj_admin withdraw "$id" "$cb" || return 1#'
@@ -239,25 +239,40 @@ mut rah-init-over-armed $H 's#^  \[ "\$RH" = "\$RESTORE" \] || { log "refused: R
 mut rah-accepts-pending $H 's#^  reboot-pending) log "RECOVERY STILL ARMED: reboot \$RTJ_WID is requested on this boot: it cannot be accepted.*$#  reboot-pending) ;;#'
 # ---- (R18c, Sol R14-D/R14-P) ----
 mut op-init-no-lockid $O 's#^\tlockid_ok || { echo "refused: the lock file was replaced while init held it (run it again)"; end 3; }$#\t:#'
-mut op-init-not-exclusive $O 's#^\t( set -C; printf .%s\\n. "\$NONCE init \$CB" > "\$J" )#\t( printf "%s\\n" "$NONCE init $CB" > "$J" )#'
+mut op-init-not-exclusive $O 's#^\t( set -C; { printf#\t( { printf#'
 mut op-init-marker-not-exclusive $O 's#^\t( set -C; printf .lock %s\\n. "\$fdid" > "\$M" )#\t( printf "lock %s\\n" "$fdid" > "$M" )#'
 mut op-init-no-final-lockid $O 's#^\tlockid_ok || { echo "init failed: the lock file was replaced during init (manual repair: run sheet)"; end 4; }$#\t:#'
 mut op-reboot-no-cmd-check $O 's#^\t\trbp=\$(command -v "\$RB" 2>/dev/null) && \[ -f "\$rbp" \] && \[ -x "\$rbp" \] || fail no-reboot-cmd$#\t\t:#'
-mut op-reboot-exec-issued $O 's#^\t\t\t126|127) diag "\$NONCE rejected \$OP \$\$ reboot-cmd-exec"; i=\$HOLD ;;#\t\t\t126|127) diag "$NONCE issued $OP $$"; i=$HOLD ;;#'
+mut op-reboot-exec-launched $O 's#^\t\t\t126|127) diag "\$NONCE rejected \$OP \$\$ reboot-cmd-exec"; i=\$HOLD ;;#\t\t\t126|127) diag "$NONCE launched $OP $$"; i=$HOLD ;;#'
 mut op-slot-cached-read $O 's#dd if="\$T" iflag=direct bs=1048576#dd if="$T" bs=1048576#'
-mut op-marker-full-id $O 's#\[ "\${mid\#\#\*:}" = "\${fdid\#\#\*:}" \]#[ "$mid" = "$fdid" ]#'
-mut op-marker-id-unchecked $O 's#\[ "\$mk" = lock \] && \[ "\${mid\#\#\*:}" = "\${fdid\#\#\*:}" \] || return 1#[ "$mk" = lock ] || return 1#'
+mut op-marker-full-id $O 's#\[ "\$mark_ino" = "\${fdid\#\#\*:}" \]#[ "$mid" = "$fdid" ]#'
+mut op-marker-id-unchecked $O 's#marker_id && \[ "\$mark_ino" = "\${fdid\#\#\*:}" \]#marker_id#'
 mut lib-kill-no-reap $L 's#^\tfor ((i = 0; i < (\${RTJ_ADBK:-2} + 2) \* 10; i++)); do kill -0 "\$p" 2>/dev/null || break; sleep 0.1; done$#\treturn 0#'
 mut lib-adb-holds-fd7 $L 's#"\$@" 7>&- & p=\$!$#"$@" \& p=$!#'
-mut own-token-unchecked $L 's#^\t\[ "\$rc" = 1 \] && \[ "\$(cat "\$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "\${RT_OWNER_TOKEN:-}" \] && return 0$#\t[ "$rc" = 1 ] \&\& return 0#'
-mut own-probe-error-ok $L 's#^\t\[ "\$rc" = 1 \] && \[ "\$(cat "\$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "\${RT_OWNER_TOKEN:-}" \] && return 0$#\t[ "$rc" != 0 ] \&\& [ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "${RT_OWNER_TOKEN:-}" ] \&\& return 0#'
-mut own-keeper-no-token $L 's#^open(my \$o, ">", "\$lock.owner") or exit 3; print \$o "\$tok\\n"; close \$o or exit 3;$#1;#'
-mut lib-reboot-exec-ignored $L 's#^\t\t\t\t\[\[ " \$rest " == \*" last=reboot-cmd-exec "\* \]\] && {.*$#\t\t\t\t: ;;#'
+mut own-current-token-unchecked $L 's#^\t\[ "\$rc" = 1 \] && _rtj_token_ok && return 0$#\t[ "$rc" = 1 ] \&\& return 0#'
+mut own-probe-error-ok $L 's#^\t\[ "\$rc" = 1 \] && _rtj_token_ok && return 0$#\t[ "$rc" != 0 ] \&\& _rtj_token_ok \&\& return 0#'
+mut own-keeper-no-token $L 's#^my \$record = "\$tok\\n"; .*exit 3;$#1;#'
+mut lib-reboot-exec-ignored $L 's#^\t\t\t\t\[\[ " \$rest " == \*" last=reboot-cmd-exec "\* \]\] && {.*$#\t\t\t\t:#'
 mut lib-verdict-not-final $L 's#^\t\ttrap .. HUP INT TERM\t\# (R18c PB2) decided: from here.*$#\t\t:#'
 mut rt-own-not-deferred $R 's#^CRIT="the owner step"$#CRIT=#'
 mut rah-own-not-deferred $H 's#^CRIT="the owner step"$#CRIT=#'
 mut rah-exit-no-kill $H 's#^  rtj_kill_adb\t\# (R18c PS1) the call in flight is ended and reaped first$#  :#'
 mut rah-updater-after-push $H 's#^if ! rtj_no_updater; then$#if false; then#'
+
+# ---- (R18d) ----
+mut op-marker-legacy-format $O '/^marker_id() {$/,/^}$/c\marker_id() { read -r _ mid < "$M"; mark_ino=${mid##*:}; [ -n "$mid" ]; }'
+mut op-header-promises-durability $O 's/nothing is proven durable/the flush proves the journal is durable/'
+mut op-init-write-is-contention $O 's#echo "init failed: the journal could not be written (a lone journal: manual repair)"; end 4#echo "refused: the journal appeared meanwhile (another init)"; end 3#'
+mut lib-reports-exec-failure $L 's#launch failed or helper exited 126/127#restart command could not be executed#'
+mut lib-launch-is-boot $L 's#RTJ_REQ=launched; return 4#RTJ_REQ=launched; return 0#'
+mut lib-probe-io-is-contention $L 's#exit((\$! == EAGAIN || \$! == EWOULDBLOCK) ? 1 : 2);#exit 1;#'
+mut own-unpublished-token-ok $L 's#^\t_rtj_lockprobe "\$RTJ_OWNER_LOCK.owner" 2>/dev/null; \[ "\$?" = 1 \] || return 1$#\t:#'
+mut rah-contention-verdict $H 's#^    if \[ "\$RTJ_OWNED" != 1 \]; then$#    if false; then#'
+mut lib-cancel-clears-pid-early $L 's#^\tlocal p=\${RTJ_ADBPID:-} i$#\tlocal p=${RTJ_ADBPID:-} i; RTJ_ADBPID=#'
+mut lib-deadline-no-margin $L 's#RTJ_DEADLINE - SECONDS - 1#RTJ_DEADLINE - SECONDS#'
+mut sup-stop-winpid-is-start $R 's#^      cur=\$(cat "\$PR/\$cp/winpid" 2>/dev/null)$#      cur=$(cat "$PR/$cp/winpid" 2>/dev/null); [ -n "$swp" ] || swp=$cur#'
+mut sup-grace-winpid-is-start $R 's#^\(    g=.*; do readpid;\) sleep 0.2; done$#\1 spawnwin; sleep 0.2; done#'
+mut rah-preflight-exit-verifies $H 's#^    if \[ "\$PREFLIGHT" != passed \]; then rtj_cleanup; exit 3; fi$#    :#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
 	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
@@ -274,4 +289,4 @@ while read -r n rest; do
 	esac
 done < "$W/list"
 echo "run-trial-mutants: $((ka + kw))/$total killed ($ka by an assertion, $kw by the watchdog); survived $sv, harness errors $hn, broken $br"
-[ "$((ka + kw))" = "$total" ]
+[ "$ka" = "$total" ]

@@ -23,9 +23,10 @@
 # (R18b P2) It refuses while Lineage's recovery updater is enabled (persist.vendor.recovery_update:
 # vendor_flash_recovery rewrites RECOVERY outside every lock). (R18c PS5) That read-only check comes
 # first, before anything is pushed or written, in every mode; --status reports it (exit 3) without
-# pushing anything. The final verdict holds "as of the fence": a writer outside every lock is out
+# pushing anything. An updater preflight refusal skips the final verifier, which can write the
+# journal. The final verdict holds "as of the fence": a writer outside every lock is out
 # of scope by design.
-# (R18 C) THE FINAL VERDICT: every run except --status and a usage or owner refusal ends with the
+# (R18 C) THE FINAL VERDICT: every run except --status or a usage, owner or updater refusal ends with the
 # fenced verification of RECOVERY on the current boot (rt-journal.sh rtj_verdict), printed last,
 # after every cleanup: "RECOVERY restored (verified <sha256>)" or "RECOVERY MAY BE ARMED: <why>".
 # Options:
@@ -94,13 +95,18 @@ left() { local r=$(($1 - SECONDS)); [ "$r" -gt "$2" ] && r=$2; echo "$r"; }
 nap() { sleep "$1" & rtj_wait $!; }	# an interruptible sleep
 
 # ---- signals and the final verdict ------------------------------------------------------------
-CRIT=; STOPSIG=; ESC=0; ONEXIT=0; VERDICT=0; OK=0; HANDOFF=
+CRIT=; STOPSIG=; ESC=0; ONEXIT=0; VERDICT=0; OK=0; HANDOFF=; PREFLIGHT=
 on_sig() {
   if [ -n "$STOPSIG" ]; then	# the second signal: stop at once
+    trap '' HUP INT TERM
     ESC=1
     rtj_kill_adb	# (R18b P5) no adb client acts after this exit
     log "interrupted again ($1): stopping now (nothing more is waited for or written)"
-    log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified); ${HANDOFF:-run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh again once this one has exited}"
+    if [ "$RTJ_OWNED" != 1 ]; then
+      log "not started: another owner holds the PC lock (owner lock $RTJ_OWNER_LOCK)"
+    elif [ -z "$STATUS" ]; then
+      log "RECOVERY MAY BE ARMED: stopped by a second signal (not verified); ${HANDOFF:-run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh again once this one has exited}"
+    fi
     rtj_cleanup
     exit 3
   fi
@@ -120,6 +126,11 @@ on_exit() {
   ONEXIT=1
   rtj_kill_adb	# (R18c PS1) the call in flight is ended and reaped first
   if [ "$VERDICT" = 1 ]; then
+    # Early exits still need the updater check before a verifier can append a journal record.
+    if [ -z "$PREFLIGHT" ]; then
+      if rtj_no_updater; then PREFLIGHT=passed; else log "refused: $RTJ_WHY"; fi
+    fi
+    if [ "$PREFLIGHT" != passed ]; then rtj_cleanup; exit 3; fi
     rtj_verdict "${HANDOFF:-}"; vr=$?
     rtj_cleanup
     { [ "$vr" = 0 ] && [ "$OK" = 1 ] && [ -z "$STOPSIG" ]; } && exit 0
@@ -177,10 +188,12 @@ jstate() {
 back_on_49 "${RAH_ADB_WAIT:-900}" || exit 3
 # (R18b P2, R18c PS5) nothing else on the phone rewrites RECOVERY: Lineage's recovery updater is off.
 # Read only, and first: nothing is pushed or written before it, in any mode
+PREFLIGHT=checking
 if ! rtj_no_updater; then
   if [ -n "$STATUS" ]; then log "status: NOT clear ($RTJ_WHY); nothing pushed or checked further"; else log "refused: $RTJ_WHY"; fi
   exit 3
 fi
+PREFLIGHT=passed
 rtj_ensure_op "$TOOLS/rt-op.sh" "$($CYG -w "$TOOLS/rt-op.sh")" || { log "RECOVERY STILL ARMED: rt-op.sh could not be placed on the phone"; exit 3; }
 stop_if_asked
 if [ -n "$INIT" ]; then
@@ -231,9 +244,9 @@ if [ -n "$REBOOT" ]; then
   CRIT="the normal reboot"
   rtj_reboot reboot-system "$NB" "$OLD" reboot-system; rc=$?
   case $rc in
-  0) ;;
+  0|4) ;;
   1) CRIT=; log "RECOVERY STILL ARMED: the normal reboot was refused on the phone ($RTJ_FAIL)"; exit 3 ;;
-  *) CRIT=; log "RECOVERY STILL ARMED: the normal reboot was not issued: $RTJ_WHY"; exit 3 ;;
+  *) CRIT=; log "RECOVERY STILL ARMED: the normal reboot could not be confirmed: $RTJ_WHY"; exit 3 ;;
   esac
   DL=$((SECONDS + ${RAH_ADB_WAIT:-900}))
   new=0

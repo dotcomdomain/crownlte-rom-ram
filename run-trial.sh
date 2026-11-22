@@ -279,18 +279,18 @@ cap_start() {
     # the stop: the launcher's stop file (it kills itself; its job kills every child)
     : > "$CAPSTOPF"
     # (R18b P7) a pid report that arrives during the grace is still taken
-    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do readpid; spawnwin; sleep 0.2; done
+    g=$((SECONDS + CAP_GRACE)); while kill -0 "$cp" 2>/dev/null && [ "$SECONDS" -lt "$g" ]; do readpid; sleep 0.2; done
     readpid
     # still running: taskkill /F, only while this shell's process of it is alive and not yet reaped
     # (this shell holds a handle to it until it waits for it, and Windows never reuses the pid of a
     # process somebody holds a handle to). (R18c PS3) Where Cygwin shows Windows pids, the target is
-    # that process's Windows pid: readable now, the one read at its spawn, and the reported one if it
-    # reported (a launcher that never reported is stopped through it); otherwise, the reported pid
+    # that process's Windows pid: readable now, the one read before stopping, and the reported one if
+    # it reported. Without the start-time sample, the stop file and launcher job handle the stop.
     tgt=
     if [ "$onwin" = 1 ]; then
-      cur=$(cat "$PR/$cp/winpid" 2>/dev/null); [ -n "$swp" ] || swp=$cur
+      cur=$(cat "$PR/$cp/winpid" 2>/dev/null)
       [ -n "$cur" ] && [ "$cur" = "$swp" ] && { [ -z "$lp" ] || [ "$lp" = "$cur" ]; } && tgt=$cur
-    else tgt=$lp; fi
+    fi
     if kill -0 "$cp" 2>/dev/null && [ -n "$tgt" ]; then
       echo "taskkill $tgt" >> "$SUPF"
       timeout -k 1 3 "$TK" /PID "$tgt" /F > /dev/null 2>&1
@@ -485,7 +485,7 @@ cap_start
 progress "capture-start"
 sleep 2
 # (R17 S73) the reboot is the phone's own op, admitted under its lock on the boot the trial was
-# armed on, and journaled as requested before it is issued. Until a NEW 4.9 boot is confirmed
+# armed on, and journaled as requested before the helper is launched. Until a NEW 4.9 boot is confirmed
 # (or the request was refused definitely), nothing restores RECOVERY under it.
 CRIT=reboot; progress "reboot-start"
 NR=$(rtj_nonce "${RID}b")
@@ -495,8 +495,10 @@ rtj_reboot reboot-recovery "$NR" "$BOOT0" write; RRC=$?
 case $RRC in 1|2) REQ=0 ;; esac	# refused definitely: no reboot can come from it
 progress "reboot-done rc=$RRC${RTJ_REQ:+ ($RTJ_REQ)}"
 # (R17b) after the request a signal is deferred through the return and the restore
-[ "$RRC" = 0 ] && CRIT=return	# otherwise CRIT stays "reboot" through the handling below
-[ "$RRC" = 0 ] && [ -n "$STOPSIG" ] && log "interrupted ($STOPSIG) during the reboot request, which was issued: following the phone through its reboot and return to restore RECOVERY first (the capture is stopped; a second signal stops at once, RECOVERY MAY BE ARMED)"
+case $RRC in
+0|4) CRIT=return
+     [ -z "$STOPSIG" ] || log "interrupted ($STOPSIG) during the reboot request: waiting for a new boot and return before restoring RECOVERY (the capture is stopped; a second signal stops at once, RECOVERY MAY BE ARMED)" ;;
+esac
 refused_reboot() { # $1 why: definite, nothing was or will be issued
   log "TRIAL FAILED: reboot request refused ($1)"
   cap_stop
@@ -505,12 +507,12 @@ refused_reboot() { # $1 why: definite, nothing was or will be issued
   CRIT=; exit 4
 }
 case $RRC in
-0) ;;
+0|4) ;;
 1) # (R18 S102, R18b D5) refused by rt-op.sh, or not started within the wait and withdrawn under the
    # phone's lock by rt-journal.sh (it can never run)
    if [ "$RTJ_FAIL" = withdrawn ]; then refused_reboot "$RTJ_WHY"; else refused_reboot "rt-op.sh: $RTJ_FAIL"; fi ;;
 2) refused_reboot "$RTJ_WHY" ;;
-*) # started (its command not seen issued), or not started and its withdrawal refused: it may reboot
+*) # request unresolved, or the pending dispatch could not be withdrawn
    UNCERTAIN=1
    log "TRIAL INDETERMINATE: $RTJ_WHY"
    cap_stop

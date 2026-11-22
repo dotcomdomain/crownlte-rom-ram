@@ -92,13 +92,13 @@ set -o pipefail 2>/dev/null
 # (R18b) DURABILITY. /data is f2fs with fsync_mode=nobarrier and the UFS write cache is write-back.
 # Each journal append is flushed per file (toybox fsync: f2fs writes the file and reports an error)
 # and then globally (sync: the f2fs checkpoint goes with a cache flush, REQ_PREFLUSH|REQ_FUA), and
-# is read back as the journal's exact last bytes, newline included: "dispatched" and "start" are
-# durable before the slot is written. The slot is written with dd conv=fsync (blkdev_fsync: the
+# is read back as the journal's exact last bytes, newline included, before the slot is written.
+# The slot is written with dd conv=fsync (blkdev_fsync: the
 # device cache is flushed), its page cache is then dropped (blockdev --flushbufs) and only then is it
 # read back, from the device. A write dispatch of an earlier boot without an end, once a newer boot
 # is known, leaves the slot unresolved (a lost "start" after a power cut cannot hide a write).
-# (R18c B3) THE LIMIT: sync(2) reports no error, and with fsync_mode=nobarrier no userspace call
-# proves that a record reached the flash. The checked per-file call is used where one exists (toybox
+# (R18c B3, R18d D-S3) THE LIMIT: sync(2) reports no error. On f2fs with fsync_mode=nobarrier,
+# nothing is proven durable. The checked per-file call is used where one exists (toybox
 # fsync for the journal; dd conv=fsync for the slot; toybox 0.8.12's sync takes no file, and the 4.9
 # kernel's syncfs reports no writeback error); correctness does not rest on them: after a power cut,
 # boot replay treats a surviving dispatch of an earlier boot as "unresolved", and the PC's final
@@ -120,9 +120,8 @@ set -o pipefail 2>/dev/null
 # the marker exclusively (noclobber: O_EXCL; it never replaces a file another init created), and
 # checks the lock's identity again before its "ok".
 # (R18c B2) A reboot op is refused before "start" unless its restart command is present and
-# executable; after "requested" the command is started and "issued" is logged only when it did not
-# fail to execute (exit 126/127 within a short window: "rejected ... reboot-cmd-exec" instead).
-# "requested" alone never proves a reboot: only a confirmed new boot does.
+# executable. After "requested", "launched" reports an unconfirmed launch. Exit 126/127 seen in
+# the short watch means launch failed or helper exited 126/127. Only a new boot proves a reboot.
 is_boot() { case "$1" in ????????-????-????-????-????????????) case "$1" in *[!0-9a-f-]*) return 1 ;; esac; return 0 ;; esac; return 1; }
 is_id() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac; [ "${#1}" -le 64 ]; }
 is_sha() { [ "${#1}" = 64 ] || return 1; case "$1" in *[!0-9a-f]*) return 1 ;; esac; }
@@ -140,6 +139,15 @@ slothash() { HO=; ho=$(dd if="$T" iflag=direct bs=1048576 2>/dev/null | sha256su
 diag() { printf '%s\n' "$*" >> "$DIAG" 2>/dev/null; return 0; }
 # the lock file must be a regular file (or not exist yet): never a directory or a symlink
 lockfile_ok() { [ ! -L "$LF" ] && { [ ! -e "$LF" ] || [ -f "$LF" ]; }; }
+# marker_id: parse the exact init record into mid. The length check includes the one final newline.
+marker_id() {
+	IFS= read -r mark_line < "$M" 2>/dev/null || return 1
+	case "$mark_line" in 'lock '*:*) ;; *) return 1 ;; esac
+	mid=${mark_line#lock }; mark_dev=${mid%%:*}; mark_ino=${mid#*:}
+	case "$mark_dev" in ''|*[!0-9]*) return 1 ;; esac
+	case "$mark_ino" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$(wc -c < "$M" 2>/dev/null)" -eq "$((${#mark_line} + 1))" ] 2>/dev/null
+}
 # lockid_ok: fd 9 is the lock file at LF (a regular file), and, once the journal exists, the very
 # file its marker records (R18b D4)
 lockid_ok() {
@@ -148,8 +156,7 @@ lockid_ok() {
 	paid=$(stat -c '%d:%i' "$LF" 2>/dev/null) && [ "$fdid" = "$paid" ] || return 1
 	if [ -e "$M" ] || [ -L "$M" ]; then
 		[ -f "$M" ] && [ ! -L "$M" ] || return 1
-		mk=; mid=; read -r mk mid < "$M" 2>/dev/null
-		[ "$mk" = lock ] && [ "${mid##*:}" = "${fdid##*:}" ] || return 1	# (R18c S2) the inode; the device may move
+		marker_id && [ "$mark_ino" = "${fdid##*:}" ] || return 1	# (R18c S2) the inode; the device may move
 	fi
 	return 0
 }
@@ -230,8 +237,7 @@ jscan() {
 	fi
 	[ -e "$M" ] || { JERR="the journal has no init marker"; return 1; }
 	[ -f "$M" ] && [ ! -L "$M" ] || { JERR="the init marker is not a regular file"; return 1; }
-	mk=; mid=; read -r mk mid < "$M" 2>/dev/null
-	[ "$mk" = lock ] && [ -n "$mid" ] || { JERR="the init marker does not record the lock file"; return 1; }
+	marker_id || { JERR="the init marker does not record the lock file"; return 1; }
 	[ -f "$J" ] || { JERR="the journal is not a regular file"; return 1; }
 	snapshot || return 1
 	bad=
@@ -332,9 +338,9 @@ idstate() {
 	r=0; rx=; is=
 	if [ -f "$DIAG" ]; then
 		r=$(grep -c "^$1 rejected " "$DIAG" 2>/dev/null); rx=$(grep "^$1 rejected " "$DIAG" 2>/dev/null | tail -n 1 | cut -d' ' -f5)
-		grep -q "^$1 issued " "$DIAG" 2>/dev/null && is=1
+		grep -q "^$1 launched " "$DIAG" 2>/dev/null && is=1
 	fi
-	echo "id $1 $s rejected=${r:-0}${rx:+ last=$rx}${is:+ issued}"
+	echo "id $1 $s rejected=${r:-0}${rx:+ last=$rx}${is:+ launched}"
 }
 LOCKED=0; ALLIDS=; NONCE=
 
@@ -366,7 +372,15 @@ c_init() {
 	# (R18c B1) fd 9 is still the file at LF (it was not replaced since the lock was taken), and the
 	# journal and the marker are created exclusively: an init that lost a race refuses, never replaces
 	lockid_ok || { echo "refused: the lock file was replaced while init held it (run it again)"; end 3; }
-	( set -C; printf '%s\n' "$NONCE init $CB" > "$J" ) 2>/dev/null || { echo "refused: the journal appeared meanwhile (another init)"; end 3; }
+	# An exclusive open can succeed even when writing to the new file fails.
+	( set -C; { printf '%s\n' "$NONCE init $CB" >&8 || exit 4; } 8>"$J" ) 2>/dev/null
+	rc=$?
+	if [ "$rc" = 4 ]; then
+		echo "init failed: the journal could not be written (a lone journal: manual repair)"; end 4
+	elif [ "$rc" != 0 ]; then
+		if [ -e "$J" ] || [ -L "$J" ]; then echo "refused: the journal appeared meanwhile (another init)"; end 3; fi
+		echo "init failed: the journal could not be created"; end 4
+	fi
 	fsync "$J" && sync || { echo "init failed: the journal could not be flushed (a lone journal: manual repair)"; end 4; }
 	( set -C; printf 'lock %s\n' "$fdid" > "$M" ) 2>/dev/null || { echo "init failed: the marker appeared meanwhile (manual repair)"; end 4; }
 	fsync "$M" && sync && [ "$(cat "$J")" = "$NONCE init $CB" ] || { echo "init failed"; end 4; }
@@ -477,18 +491,18 @@ c_exec() {
 		# from here the reboot may happen, whatever the command's exit status
 		if [ "$OP" = reboot-recovery ]; then "$RB" recovery & else "$RB" & fi
 		rp=$!; i=0; k=0
-		# (R18c B2) "issued" only once the command did not fail to execute: an exec failure exits
-		# at once with 126 or 127 (watched for 2 s); a command that runs, or ends otherwise, was issued
+		# (R18d D-B1/D-S1) The 2 s watch catches a quick 126/127. "launched" after the watch
+		# says only that a child was spawned: even its exec can still be pending.
 		while [ "$k" -lt 4 ] && kill -0 "$rp" 2>/dev/null; do sleep 0.5; k=$((k + 1)); done
 		if ! kill -0 "$rp" 2>/dev/null; then
 			wait "$rp"; rc=$?
 			case "$rc" in
-			126|127) diag "$NONCE rejected $OP $$ reboot-cmd-exec"; i=$HOLD ;;	# never issued: the PC is told
-			*) diag "$NONCE issued $OP $$"; [ "$rc" = 0 ] || diag "$NONCE rejected $OP $$ reboot-cmd"; i=$((k / 2)) ;;	# then the hold
+			126|127) diag "$NONCE rejected $OP $$ reboot-cmd-exec"; i=$HOLD ;;	# launch failed or helper exited 126/127
+			*) diag "$NONCE launched $OP $$"; [ "$rc" = 0 ] || diag "$NONCE rejected $OP $$ reboot-cmd"; i=$((k / 2)) ;;	# then the hold
 			esac
 			rp=
 		else
-			diag "$NONCE issued $OP $$"	# (R18b D3) the PC's positive evidence that the command was started
+			diag "$NONCE launched $OP $$"	# unconfirmed until a new boot
 			i=$((k / 2))
 		fi
 		while [ -n "$rp" ] && [ "$i" -lt "$HOLD" ]; do

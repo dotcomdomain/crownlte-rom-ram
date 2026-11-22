@@ -11,7 +11,8 @@
 #   becomes a scratch path, and every restart-command string a neutral placeholder;
 # - CHANGES-*.md in the source dir is copied too.
 # (R18c) --neutral: in addition, every output file has these words replaced throughout:
-# RECOVERY->SLOTB, recovery->slotb, reboot->restart, flash->write, phone->unit. Line numbers stay
+# recovery->slotb, reboot->restart, flash->write, phone->unit (lowercase, title case and uppercase,
+# even within identifiers). Line numbers stay
 # as they are (word for word on each line), and the set stays runnable (the same replacement
 # everywhere: scripts, fakes, tests).
 # Every copy is checked afterwards: no partition path and no restart-command string is left.
@@ -48,10 +49,13 @@ fi
 if [ "$NEUTRAL" = 1 ]; then
 	for f in rt-op.sh rt-journal.sh $PCF $DOCS; do
 		n0=$(wc -l < "$O/$f")
-		sed -i -e 's/RECOVERY/SLOTB/g' -e 's/recovery/slotb/g' -e 's/reboot/restart/g' -e 's/flash/write/g' -e 's/phone/unit/g' "$O/$f"
+		sed -i -e 's/RECOVERY/SLOTB/g; s/Recovery/Slotb/g; s/recovery/slotb/g' \
+		    -e 's/REBOOT/RESTART/g; s/Reboot/Restart/g; s/reboot/restart/g' \
+		    -e 's/FLASH/WRITE/g; s/Flash/Write/g; s/flash/write/g' \
+		    -e 's/PHONE/UNIT/g; s/Phone/Unit/g; s/phone/unit/g' "$O/$f"
 		[ "$(wc -l < "$O/$f")" = "$n0" ] || { echo "make-review-copy: --neutral changed the line count of $f" >&2; exit 1; }
 	done
-	if (cd "$O" && grep -n 'RECOVERY\|recovery\|reboot\|flash\|phone' rt-op.sh rt-journal.sh $PCF $DOCS); then
+	if (cd "$O" && grep -inE 'recovery|reboot|flash|phone' rt-op.sh rt-journal.sh $PCF $DOCS); then
 		echo "make-review-copy: --neutral left the words above" >&2; exit 1
 	fi
 fi

@@ -1200,7 +1200,9 @@ unchanged. **Sleep trials and M1 stay on hold until the rehearsal in `REHEARSAL-
   - The wrapper's exit status follows its final verification. After a trial it is 3 whenever its
     RESULT says RECOVERY may still be armed; `run-trial.sh`'s own status is logged as
     `run-trial.sh rc=<n>`.
-  - rc 4 is only a definite refusal before the reboot was issued; an unchanged boot id is rc 3;
+  - rc 4 is only a definite refusal before a reboot could occur. The device's `launched`
+    diagnostic is unconfirmed. If the boot id does not change by the deadline, the trial is
+    indeterminate (rc 3) and ends with the fenced verification;
     rc 1 before the preflight's RECOVERY check verified nothing about RECOVERY.
 - **S80.**
   - The dumps helper escalates TERM to KILL and cleans up its whole process tree, within bounds.
@@ -2048,10 +2050,12 @@ below only when the agent says "go" for it.** The agent says go only after its t
      image` when the journal then shows nothing open;
    - (R18 C) **ends with its final verdict, printed last**: `RECOVERY restored (verified
      8763860c…)` (exit 0, also after `--init-journal`) or `RECOVERY MAY BE ARMED: <why> (...)`
-     (exit 3). Only that last line counts;
+     (exit 3). Only that last line counts. Owner and updater preflight refusals have exit 3
+     and no slot verdict. An updater refusal skips the verifier and leaves the journal untouched;
    - (R18 S104) HUP/INT/TERM: deferred while its restore write or its normal reboot is in flight,
      otherwise it stops and the final verdict follows; a second signal stops it at once (exit 3)
-     with `RECOVERY MAY BE ARMED: stopped by a second signal; <what to run next>`.
+     with `RECOVERY MAY BE ARMED: stopped by a second signal; <what to run next>`. During
+     owner contention it reports `not started: another owner holds the PC lock` instead.
 2. **If it refuses on an open journal entry**, the agent reviews it before anything else:
    - read `bash /c/Users/Patrick/tools/restore-after-hang.sh --status`, the journal
      (`$A -s <SERIAL> shell "su -c 'cat /data/local/tmp/rt-journal2'"`),

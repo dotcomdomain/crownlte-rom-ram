@@ -65,7 +65,7 @@ rtj_wait() {
 rtj_adb() {
 	local t=$1 k=2 p rc r; shift
 	if [ -n "${RTJ_DEADLINE:-}" ]; then
-		r=$((RTJ_DEADLINE - SECONDS))
+		r=$((RTJ_DEADLINE - SECONDS - 1))	# leave one tick for SECONDS' whole-second rounding
 		if [ "$r" -lt $((t + k)) ]; then [ "$r" -lt 4 ] && k=1; t=$((r - k)); fi
 	fi
 	[ "$t" -lt 1 ] && return 124
@@ -77,12 +77,12 @@ rtj_adb() {
 # on and KILLs the client after its grace), wait for it (bounded), KILL it if it is still there
 rtj_kill_adb() {
 	local p=${RTJ_ADBPID:-} i
-	RTJ_ADBPID=
-	[ -n "$p" ] || return 0
+	[ -n "$p" ] || return 0	# keep the PID visible to a signal handler until the client is reaped
 	kill -TERM "$p" 2>/dev/null
 	for ((i = 0; i < (${RTJ_ADBK:-2} + 2) * 10; i++)); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
 	kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
-	wait "$p" 2>/dev/null
+	rtj_wait "$p" 2>/dev/null
+	[ "${RTJ_ADBPID:-}" != "$p" ] || RTJ_ADBPID=
 	return 0
 }
 # _rtj_tmp: RTJ_F = a private temp file of this shell (the long calls write there, not into $(...),
@@ -112,18 +112,31 @@ rtj_q() {
 # A child inherits the ownership with the owner's token (RT_OWNER_TOKEN, exported; the same in
 # RTJ_OWNER_LOCK.owner) while it holds fd 7 and the lock is held. (R18c PB1) The token is a fresh
 # random nonce of this acquisition, written into the lock record by the keeper itself once it holds
-# the lock: whoever holds the lock now is named there, and rtj_owner_ok compares it with ours (a
-# replacement keeper of another tool writes its own). 1: another tool owns the phone,
+# the lock. The keeper also holds a lock on the token record itself, so a record left by a killed
+# keeper gives no ownership even before its replacement publishes a token. 1: another tool owns the phone,
 # or the lock cannot be had within 4 s (the keeper of a tool that has just ended lets go at once).
 # The keeper ignores INT/HUP/TERM/QUIT (a Ctrl-C reaches the whole terminal group).
 # RTJ_OWNED=1 (RTJ_INHERITED=1 for a child); rtj_owner_ok checks later that the lock is still held.
-_rtj_lockprobe() { perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; exit 0' "$RTJ_OWNER_LOCK"; }
+_rtj_lockprobe() {
+	perl -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
+		open(my $f, "<", $ARGV[0]) or exit 2;
+		-f $f or exit 2;
+		exit 0 if flock($f, LOCK_EX | LOCK_NB);
+		exit(($! == EAGAIN || $! == EWOULDBLOCK) ? 1 : 2);
+	' "${1:-$RTJ_OWNER_LOCK}"
+}
+_rtj_token_ok() {
+	_rtj_lockprobe "$RTJ_OWNER_LOCK.owner" 2>/dev/null; [ "$?" = 1 ] || return 1
+	[ -n "${RT_OWNER_TOKEN:-}" ] && [ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "$RT_OWNER_TOKEN" ]
+}
 _RTJ_KEEPER='use Fcntl qw(:flock);
 $SIG{INT} = $SIG{HUP} = $SIG{TERM} = $SIG{QUIT} = $SIG{PIPE} = "IGNORE";
 my ($lock, $held, $tok) = @ARGV;
 open(my $f, ">>", $lock) or exit 2;
 flock($f, LOCK_EX | LOCK_NB) or exit 1;
-open(my $o, ">", "$lock.owner") or exit 3; print $o "$tok\n"; close $o or exit 3;
+open(my $o, ">", "$lock.owner") or exit 3;
+flock($o, LOCK_EX | LOCK_NB) or exit 3;
+my $record = "$tok\n"; (syswrite($o, $record) // 0) == length($record) or exit 3;
 open(my $h, ">", $held) or exit 3; print $h "held\n"; close $h;
 my $b; while (sysread(STDIN, $b, 4096)) {}
 exit 0;'
@@ -131,9 +144,9 @@ RTJ_OWNED=0; RTJ_INHERITED=0
 rtj_own() {
 	local tok dl t
 	if [ -n "${RT_OWNER_TOKEN:-}" ]; then
-		[ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "$RT_OWNER_TOKEN" ] || return 1
 		{ : >&7; } 2>/dev/null || return 1	# it holds the owner's keeper pipe (inherited at its start)
 		_rtj_lockprobe 2>/dev/null; [ "$?" = 1 ] || return 1	# held by somebody (a probe error is not "held")
+		_rtj_token_ok || return 1
 		RTJ_OWNED=1; RTJ_INHERITED=1
 		return 0
 	fi
@@ -161,7 +174,7 @@ rtj_owner_ok() {
 	[ "${RTJ_OWNED:-0}" = 1 ] || return 0
 	local rc
 	_rtj_lockprobe 2>/dev/null; rc=$?
-	[ "$rc" = 1 ] && [ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "${RT_OWNER_TOKEN:-}" ] && return 0
+	[ "$rc" = 1 ] && _rtj_token_ok && return 0
 	if [ "$rc" = 1 ]; then RTJ_WHY="another tool's keeper holds the PC owner lock now: nothing more is sent"
 	elif [ "$rc" = 0 ]; then RTJ_WHY="this tool no longer holds the PC owner lock (its keeper ended): nothing more is sent"
 	else RTJ_WHY="the PC owner lock cannot be checked (probe error $rc): nothing more is sent"; fi
@@ -421,7 +434,7 @@ rtj_dispatch() {
 			unresolved) RTJ_STARTED=1; RTJ_FAIL=unresolved-${rest%% *}	# (R18b D6) ended without proof
 				RTJ_WHY="$id $op ended without proof (${rest%% *}): RECOVERY's content is unknown until a restore"; return 1 ;;
 			abandoned) RTJ_STARTED=1; RTJ_WHY="$id $op was closed as abandoned"; return 3 ;;
-			requested) RTJ_STARTED=1; case "$op" in reboot-*) return 0 ;; esac ;;
+			requested) RTJ_STARTED=1 ;;
 			started) RTJ_STARTED=1 ;;
 			dispatched) _rtj_refused "$op" "$id" "$cb" "$src $sha" "$rest" && return 1 ;;
 			esac
@@ -445,8 +458,8 @@ _rtj_withdraw_late() {
 	return 3
 }
 # rtj_reboot <op> <id> <boot> <mode>: a reboot op (reboot-recovery / reboot-system), dispatched and
-# launched like a write; the phone journals "requested" and issues the reboot itself.
-# 0: under way (RTJ_REQ: requested, boot-changed, or no-answer while the transport is gone);
+# launched like a write; the phone journals "requested" and launches the helper itself.
+# 0: confirmed boot change; 4: unconfirmed (helper launched or transport unavailable), watch for a new boot;
 # 1 refused definitely (RTJ_FAIL: failed before the reboot command, cancelled, or (R17b) its
 # worker refused while only dispatched: rejected-<reason>). (R17b e) Once "requested", never 1:
 # the command may have queued the reboot whatever its exit status;
@@ -467,12 +480,9 @@ rtj_reboot() {
 			[ "$RTJ_STATE" = boot-changed ] && { RTJ_REQ=boot-changed; return 0; }
 			read -r _ s rest <<< "$RTJ_ID"
 			case "$s" in
-			# (R18b D3) the request record alone (read without the lock, maybe before its flush) is
-			# not enough: the worker's "issued" (its command started) must be there too
-			requested) RTJ_STARTED=1; [[ " $rest " == *" issued "* ]] && { RTJ_REQ=requested; return 0; }
-				# (R18c B2) its command failed to execute: no reboot comes from it, but the request
-				# stays open on the phone (only a new boot closes it)
-				[[ " $rest " == *" last=reboot-cmd-exec "* ]] && { RTJ_WHY="$id $op: its restart command could not be started on the phone (exec failed); the request stays open: a new boot closes it"; return 3; } ;;
+			requested) RTJ_STARTED=1
+				[[ " $rest " == *" last=reboot-cmd-exec "* ]] && { RTJ_WHY="$id $op: launch failed or helper exited 126/127; the request stays open: a new boot closes it"; return 3; }
+				[[ " $rest " == *" launched "* ]] && { RTJ_REQ=launched; return 4; } ;;
 			failed) RTJ_FAIL=${rest%% *}; return 1 ;;
 			cancelled) RTJ_FAIL=cancelled; return 1 ;;
 			withdrawn) RTJ_FAIL=withdrawn; return 1 ;;
@@ -480,12 +490,12 @@ rtj_reboot() {
 			dispatched) _rtj_refused "$op" "$id" "$cb" "" "$rest" && return 1 ;;
 			esac
 		elif rtj_q 10 get-state; [ "$RTJ_Q" != device ]; then
-			RTJ_REQ=no-answer; return 0	# the phone is going down (or gone): the transport watch decides
+			RTJ_REQ=no-answer; return 4	# transport loss is unconfirmed; watch for a new boot
 		fi
 		[ "$SECONDS" -ge "$dl" ] && break
 		sleep "$RTJ_POLL" & rtj_wait $!
 	done
-	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but its command was not seen issued within ${RTJ_OPWAIT}s: it may still reboot"; return 3; fi
+	if [ "$RTJ_STARTED" = 1 ]; then RTJ_WHY="$id $op started but no helper launch was seen within ${RTJ_OPWAIT}s: it may still reboot"; return 3; fi
 	_rtj_withdraw_late "$op" "$id" "$cb"
 }
 # rtj_final <boot>: 0 if RECOVERY is verified (fenced, rtj_verify) to be the normal image while

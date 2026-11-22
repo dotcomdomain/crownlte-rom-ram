@@ -555,5 +555,25 @@ check '[ $RC = 1 ] && has "not an option of this tool" && [ ! -e "$W/rec.bin" ] 
 rm -f "$W/rec2.bin"; bash "$SRC/modem-m1-make-record.sh" $NVSHA 1048576 "$W/rec2.bin"; RC=$?
 check '[ $RC = 0 ] && [ "$(stat -c %s "$W/rec2.bin")" = 4096 ] && [ "$(head -c 17 "$W/rec2.bin")" = CROWNLTE-NVREF-1 ] && grep -aq "^nv_sha256=$NVSHA$" "$W/rec2.bin"' "S108: modem-m1-make-record.sh (rc $RC)"
 
+# A TERM after the child-still-running verdict reaches stdout must leave that verdict and rc final.
+T=r18d-childleft-verdict; mkphone ignoreterm-clean
+cat > "$W/childleft-gate" <<'EOF'
+echo() {
+	builtin echo "$@"
+	if [[ "$*" == *'RECOVERY MAY BE ARMED: run-trial.sh'* ]]; then
+		: > "$PHONE/printed"
+		while [ ! -e "$PHONE/release" ]; do sleep 0.1 & wait $!; done
+	fi
+}
+EOF
+env --default-signal=INT,TERM,HUP $(wenv) M1_GO=1 CROWNLTE_M1_CHILD_WAIT=2 BASH_ENV="$W/childleft-gate" bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1 & WP=$!
+for i in $(seq 1 600); do [ -e "$P/rt_running" ] && break; sleep 0.1; done
+kill -TERM "$WP"
+for i in $(seq 1 300); do [ -e "$P/printed" ] && break; kill -0 "$WP" 2>/dev/null || break; sleep 0.1; done
+kill -TERM "$WP"; sleep 0.3; touch "$P/release"; wait "$WP"; RC=$?
+check '[ -e "$P/printed" ] && [ $RC = 3 ] && varmed && [ "$(nverdict)" = 1 ] && ! has "interrupted again"' "PB2: a TERM during the child-still-running verdict caused another verdict (rc $RC, $(nverdict) verdicts)"
+pid=$(cat "$P/rt.pid"); kill -KILL "$pid" 2>/dev/null
+
+
 if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
 echo "modem-m1-run-test: PASS $checks checks"

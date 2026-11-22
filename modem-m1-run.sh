@@ -176,6 +176,7 @@ on_sig() {
 	if [ "$LAUNCHING" = 1 ]; then PENDSIG=${PENDSIG:-$1}; PENDN=$((PENDN + 1)); return; fi	# handled right after (R18c PS4: counted)
 	if [ -n "$STOPSIG" ]; then
 		# (R18 S103) the second signal: forwarded, and this script stops at once
+		trap '' HUP INT TERM
 		ESC=1
 		rtj_kill_adb	# (R18b P5) no adb client acts after this exit
 		log "interrupted again ($1): forwarded to run-trial.sh; stopping now (no restore, no verification)"
@@ -230,6 +231,7 @@ on_exit() {
 		exit "$rc"
 	fi
 	if [ "$CHILDLEFT" = 1 ]; then	# never verified beside a run-trial.sh that may still write
+		trap '' HUP INT TERM	# the final verdict and exit status are decided
 		log "RESULT: rc=3; RECOVERY MAY BE ARMED (see the final verdict below)"
 		log "RECOVERY MAY BE ARMED: run-trial.sh (pid $CHILD) is still running (not verified; run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh once it has exited)"
 		rtj_cleanup; exit 3
