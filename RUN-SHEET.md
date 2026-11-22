@@ -1927,6 +1927,9 @@ While the phone sleeps:
        - **One final verdict, the LAST line of `run-trial.sh`'s output**: `RECOVERY restored
          (verified 8763860c…)` or `RECOVERY MAY BE ARMED: <why> (...)`. rc 2 and rc 6 are gone:
          every unverified end is rc 3 with the `RECOVERY MAY BE ARMED` line.
+     - (Round 18c, 2026-11-21) Still on hold until the rehearsal has run again. One final verdict on
+       every path (also a signal while the owner lock is taken); a missing restart command on the
+       phone is a definite refusal (rc 4); `run-trial.sh` is called as before.
      - (Round 18b, 2026-11-21) Still on hold until the rehearsal has run again.
        - `run-trial.sh` refuses while Lineage's recovery updater is enabled
          (`persist.vendor.recovery_update`; it rewrites RECOVERY outside every lock); the verdict
