@@ -126,8 +126,13 @@ _rtj_lockprobe() {
 	' "${1:-$RTJ_OWNER_LOCK}"
 }
 _rtj_token_ok() {
+	local tok
+	[ -n "${RT_OWNER_TOKEN:-}" ] || return 1
+	tok=$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null) && [ "$tok" = "$RT_OWNER_TOKEN" ] || return 1
+	# A keeper only holds the record lock while it holds the main lock. A fresh token on
+	# every acquisition brackets this probe with the identity of the keeper we checked.
 	_rtj_lockprobe "$RTJ_OWNER_LOCK.owner" 2>/dev/null; [ "$?" = 1 ] || return 1
-	[ -n "${RT_OWNER_TOKEN:-}" ] && [ "$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null)" = "$RT_OWNER_TOKEN" ]
+	tok=$(cat "$RTJ_OWNER_LOCK.owner" 2>/dev/null) && [ "$tok" = "$RT_OWNER_TOKEN" ]	# confirm after the probe
 }
 _RTJ_KEEPER='use Fcntl qw(:flock);
 $SIG{INT} = $SIG{HUP} = $SIG{TERM} = $SIG{QUIT} = $SIG{PIPE} = "IGNORE";

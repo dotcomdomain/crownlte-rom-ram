@@ -42,13 +42,13 @@
 #    is printed separately (M1 FAILED / M1 DID NOT RUN ...) and never
 #    overrides that rule. Refusals before the owner lock (M1_GO, pack, capture,
 #    arguments, run-trial.sh checks, the journal library, another owner) touch
-#    nothing and print "RESULT: rc=1; refused before touching the phone ...".
+#    nothing on the phone and print only a refusal RESULT, with no slot verdict.
 #    (R18b P9) 3 only when the final verdict does not verify RECOVERY: a run-trial.sh that ended
 #    unverified (its 3) whose RECOVERY this script then restored and verified is 1. (R18b P8)
 #    run-trial.sh, run by this script, prints no verdict of its own (only "check before handing
 #    back: ..."): the wrapper's is the one verdict of the invocation. (R18b P2) The preflight
 #    refuses while Lineage's recovery updater is enabled; the verdict holds "as of the fence".
-#    (R18c PB2) Exactly one verdict on every path: signals while the owner lock is being taken are
+#    (R18c PB2) Signals while the owner lock is being taken are
 #    held and handled right after it (an exit that holds the lock prints the verdict), and once the
 #    verdict is decided no signal prints another or changes the exit status. (R18c PS4) Signals
 #    held while run-trial.sh is started (or the owner lock taken) are counted: a second one
@@ -226,6 +226,7 @@ on_exit() {
 	fi
 	[ -n "$PATCHED" ] && rm -f "$PATCHED"
 	if [ "$VERDICT" != 1 ]; then
+		trap '' HUP INT TERM	# the refusal result and exit status are decided
 		log "RESULT: rc=$rc; refused before touching the phone; RECOVERY not checked by this run"
 		[ "$RTLIB" = 1 ] && rtj_cleanup
 		exit "$rc"

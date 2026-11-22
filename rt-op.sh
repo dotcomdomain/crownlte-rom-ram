@@ -92,10 +92,11 @@ set -o pipefail 2>/dev/null
 # (R18b) DURABILITY. /data is f2fs with fsync_mode=nobarrier and the UFS write cache is write-back.
 # Each journal append is flushed per file (toybox fsync: f2fs writes the file and reports an error)
 # and then globally (sync: the f2fs checkpoint goes with a cache flush, REQ_PREFLUSH|REQ_FUA), and
-# is read back as the journal's exact last bytes, newline included, before the slot is written.
-# The slot is written with dd conv=fsync (blkdev_fsync: the
-# device cache is flushed), its page cache is then dropped (blockdev --flushbufs) and only then is it
-# read back, from the device. A write dispatch of an earlier boot without an end, once a newer boot
+# is read back as the journal's exact last bytes, newline included.
+# The dispatched and start records are read back before the slot write.
+# The slot is written with dd conv=fsync (blkdev_fsync flushes the device cache), then its page
+# cache is dropped (blockdev --flushbufs) before read-back from the device.
+# A write dispatch of an earlier boot without an end, once a newer boot
 # is known, leaves the slot unresolved (a lost "start" after a power cut cannot hide a write).
 # (R18c B3, R18d D-S3) THE LIMIT: sync(2) reports no error. On f2fs with fsync_mode=nobarrier,
 # nothing is proven durable. The checked per-file call is used where one exists (toybox

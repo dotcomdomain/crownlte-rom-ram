@@ -356,7 +356,11 @@ shell)
 		"state "*) [ -e "$P/state_slow" ] && { sleep 20; echo late-client >> "$P/events"; } ;;	# (R18b P5) it writes after its wait
 		"dispatch "*) [ -e "$P/slow_dispatch" ] && { rm -f "$P/slow_dispatch"; touch "$P/dispatching"; sleep 2; } ;;
 		"abandon "*) [ -e "$P/abandon_noop" ] && { printf 'ok\n@rtj-end\n'; exit 0; } ;;
-		"verify "*) if [ -e "$P/verify_rc42" ]; then PATH=$path "$BASH_BIN" "$P/rt-op.sh" $a; exit 42; fi ;;	# (R18b P3)
+		"verify "*)
+			if [ -e "$P/watch_final_verify" ] && grep -q "TRIAL INDETERMINATE:" "$P/out"; then
+				echo fenced-after-reboot-wait >> "$P/events"
+			fi
+			if [ -e "$P/verify_rc42" ]; then PATH=$path "$BASH_BIN" "$P/rt-op.sh" $a; exit 42; fi ;;	# (R18b P3)
 		"withdraw "*)	# (S102) the held launch runs first and starts before the withdrawal
 			[ -e "$P/withdraw_fail_once" ] && { rm -f "$P/withdraw_fail_once"; exit 1; }	# (R18b D5) no answer once
 			[ -e "$P/withdraw_fail" ] && exit 1	# (R18b D5) no answer at all
@@ -1559,7 +1563,7 @@ echo $R4 > "$PHONE/racesrc"; touch "$PHONE/race_on_cleanup"; go
 check '[ $RC = 3 ] && grep -q "^cf done flash $R4" "$PHONE/journal" && ! has "RECOVERY restored (verified" && lastv armed' "S101: verified although a competing flash ran in the cleanup (rc $RC): $(tail -2 "$PHONE/out" | tr "\n" " ")"
 
 # ---- (R18d) regression schedules ---------------------------------------------------------------
-T=r18d-delayed-launch; SETUP_HOLD=12 setup r18d-delayed-launch; touch "$PHONE/rb_badexec"
+T=r18d-delayed-launch; SETUP_HOLD=12 setup r18d-delayed-launch; touch "$PHONE/rb_badexec" "$PHONE/watch_final_verify"
 # Suspend the background child before exec. Leave it there until after the host's reboot deadline.
 sed 's#"$RB" recovery \&#( : > "$PHONE/preexec"; while [ ! -e "$PHONE/resume-exec" ]; do sleep 0.1; done; exec "$RB" recovery ) \&#' \
 	"$PHONE/rt-op.sh" > "$PHONE/gated.sh"
@@ -1567,7 +1571,9 @@ mv "$PHONE/gated.sh" "$PHONE/rt-op.sh"
 ( for i in $(seq 1 300); do has "TRIAL INDETERMINATE" && break; sleep 0.1; done; touch "$PHONE/resume-exec" ) & gate=$!
 TGRACE=4 TOPW=16 go
 wait "$gate"
-check '[ -e "$PHONE/preexec" ] && jr " launched reboot-recovery " && prog "reboot-done rc=4 (launched)" && [ $RC = 3 ] && [ "$(cat "$PHONE/boot")" = "$BOOT0" ] && has "TRIAL INDETERMINATE" && lastv armed && grep -q "rt-op.sh verify" "$PHONE/calls.log" && [ "$(nrestore)" = 0 ]' "D-B1: an unconfirmed launch was not reported and fenced as indeterminate (rc $RC)"
+check '[ -e "$PHONE/preexec" ] && jr " launched reboot-recovery " && prog "reboot-done rc=4 (launched)" && [ $RC = 3 ] && [ "$(cat "$PHONE/boot")" = "$BOOT0" ] && has "TRIAL INDETERMINATE" && lastv armed && [ "$(nrestore)" = 0 ]' "D-B1: an unconfirmed launch was not reported and fenced as indeterminate (rc $RC)"
+
+check '[ "$(ev fenced-after-reboot-wait)" -ge 1 ]' "18e: no fenced verification after the reboot wait ended"
 
 T=r18d-helper-127; setup r18d-helper-127
 echo exit127 > "$PHONE/reboot_mode"; TOPW=20 go
@@ -1586,6 +1592,8 @@ check '[ $r = 3 ] && grep -q "^refused:" <<< "$o"' "D-S2: marker without the fin
 
 T=r18d-durability; setup r18d-durability
 check 'grep -q "nothing is proven durable" "$SRC/rt-op.sh" && ! grep -q "^# durable before" "$SRC/rt-op.sh"' "D-S3: the header still promises durability before the slot write"
+
+check 'grep -q "^# The dispatched and start records are read back before the slot write\\.$" "$SRC/rt-op.sh"' "18e: the header should scope the pre-write read-back to dispatched and start"
 
 T=r18d-init-write; setup r18d-init-write; rm -f "$PHONE/journal" "$PHONE/journal.init"
 o=$(printf() { [ "${2:-}" = "broken init $BOOT0" ] && return 1; builtin printf "$@"; }; export BOOT0; export -f printf
@@ -1613,6 +1621,40 @@ T=r18d-owner-unpublished; setup r18d-owner-unpublished
 ) > /dev/null 2>&1
 check '[ "$(cat "$PHONE/old.rc")" = 1 ]' "PB1: stale owner accepted before replacement token publication"
 check '[ "$(cat "$PHONE/inherit.rc")" = 1 ]' "PB1: stale inherited owner accepted before replacement token publication"
+
+T=r18e-owner-token-race; setup r18e-owner-token-race
+(
+	export TMPDIR="$PHONE"
+	. "$SRC/rt-journal.sh"; RTJ_OWNER_LOCK=$PHONE/pc-owner.lock; unset RT_OWNER_TOKEN
+	rtj_own old || exit 10
+	# Wait for the old token to be sampled, then replace the keeper and publish a new token.
+	exec 8> >(exec 7>&-; waitfor "$PHONE/token-sampled" 300 || exit 11
+		kill -KILL "$RTJ_KEEPER" || exit 12
+		for ((i = 0; i < 300; i++)); do
+			perl -e "$_RTJ_KEEPER" "$RTJ_OWNER_LOCK" "$PHONE/replacement-held" replacement && exit 0
+			sleep 0.05
+		done)
+	# Keep the old keeper's pipe open in this caller, as during loss of the lock.
+	replacement=$!
+	cat() {
+		local token
+		if [ "$1" = "$RTJ_OWNER_LOCK.owner" ] && [ ! -e "$PHONE/token-sampled" ]; then
+			token=$(command cat "$@") || return
+			[ "$token" = "$RT_OWNER_TOKEN" ] || return 1
+			: > "$PHONE/token-sampled"
+			waitfor "$PHONE/replacement-held" 300 || return 1
+			printf '%s\n' "$token"
+		else
+			command cat "$@"
+		fi
+	}
+	if rtj_owner_ok; then echo 0; else echo 1; fi > "$PHONE/race.rc"
+	exec 8>&-
+	wait "$replacement"
+	wait "$RTJ_KEEPER" 2>/dev/null
+	rtj_cleanup
+) > /dev/null 2>&1
+check '[ -s "$PHONE/replacement-held" ] && [ "$(cat "$PHONE/pc-owner.lock.owner")" = replacement ] && [ "$(cat "$PHONE/race.rc")" = 1 ]' "18e: the stale owner passed after a replacement published its token (rc $(cat "$PHONE/race.rc" 2>/dev/null))"
 
 T=r18d-owner-ioerror; setup r18d-owner-ioerror
 cat > "$PHONE/FlockFail.pm" <<'EOF'

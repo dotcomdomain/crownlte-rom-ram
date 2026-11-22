@@ -14,14 +14,15 @@
 #
 # (R18) ONE OWNER, ONE VERDICT. Before anything touches the phone, this script takes the PC-side
 # owner lock of the phone (rt-journal.sh rtj_own; inherited from modem-m1-run.sh when it runs us):
-# any other tool refuses while we run. Every exit after that point ends with ONE final verdict,
+# any other tool refuses while we run. An owner acquisition refusal touches nothing on the phone
+# and prints no slot verdict. An exit that holds the lock ends with ONE final verdict,
 # printed last, after every cleanup: the fenced verification of RECOVERY on the current boot
 # (rt-journal.sh rtj_verdict): "RECOVERY restored (verified <sha256>)", or "RECOVERY MAY BE ARMED:
 # <why> ..." with the run sheet step. The trial's own failure is reported separately before it.
 # (R18b P8) Exactly one verdict per invocation: run by its owner (modem-m1-run.sh) this script
 # reports "check before handing back: RECOVERY verified|not verified" instead, and the owner's
 # final verdict is the one; the EXIT trap is in place before the owner lock is taken.
-# (R18c PB2) Exactly one verdict on every path: a signal while the owner lock is being taken is
+# (R18c PB2) A signal while the owner lock is being taken is
 # deferred (it takes at most 4 s) and handled right after it, so an exit that holds the lock always
 # prints the verdict; and once the verdict is decided (rt-journal.sh rtj_verdict) no signal prints
 # another or changes the exit status.

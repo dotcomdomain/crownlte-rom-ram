@@ -26,7 +26,8 @@
 # pushing anything. An updater preflight refusal skips the final verifier, which can write the
 # journal. The final verdict holds "as of the fence": a writer outside every lock is out
 # of scope by design.
-# (R18 C) THE FINAL VERDICT: every run except --status or a usage, owner or updater refusal ends with the
+# --status and updater preflight refusals leave the slot and journal untouched and print no slot
+# verdict. (R18 C) Other runs that acquire the owner lock end with the
 # fenced verification of RECOVERY on the current boot (rt-journal.sh rtj_verdict), printed last,
 # after every cleanup: "RECOVERY restored (verified <sha256>)" or "RECOVERY MAY BE ARMED: <why>".
 # Options:

@@ -575,5 +575,25 @@ check '[ -e "$P/printed" ] && [ $RC = 3 ] && varmed && [ "$(nverdict)" = 1 ] && 
 pid=$(cat "$P/rt.pid"); kill -KILL "$pid" 2>/dev/null
 
 
+# A TERM during pre-ownership EXIT and a second after its RESULT reaches stdout.
+T=r18e-refusal-result; mkphone ok
+cat > "$W/refusal-result-gate" <<'EOF'
+function [ {
+	if [[ ${ONEXIT:-0} = 1 && ! -e "$PHONE/exit-term" ]]; then
+		: > "$PHONE/exit-term"; kill -TERM "$BASHPID"
+	fi
+	builtin [ "$@"
+}
+echo() {
+	builtin echo "$@"
+	if [[ "$*" == *'RESULT: rc=1; refused before touching'* ]]; then
+		: > "$PHONE/result-term"; kill -TERM "$BASHPID"
+	fi
+}
+EOF
+env --default-signal=INT,TERM,HUP $(wenv) M1_GO=0 BASH_ENV="$W/refusal-result-gate" bash "$WR" "$PACK" "$CSECS" > "$W/out" 2>&1
+RC=$?
+check '[ -e "$P/exit-term" ] && [ -e "$P/result-term" ] && [ $RC = 1 ] && [ "$(grep -c "RESULT:" "$W/out")" = 1 ] && ! has "RECOVERY MAY BE ARMED" && [ ! -s "$P/calls.log" ]' "18e: refusal printed a second RESULT or changed rc (rc $RC, $(grep -c "RESULT:" "$W/out") results)"
+
 if [ $fails != 0 ]; then echo "modem-m1-run-test: FAIL $fails of $checks checks"; exit 1; fi
 echo "modem-m1-run-test: PASS $checks checks"

@@ -1864,6 +1864,7 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      stopped, the journal tail kept, the staged copy removed): the fenced verification of
      RECOVERY on the current boot, `RECOVERY restored (verified 8763860c…)` or `RECOVERY MAY BE
      ARMED: <why> (...)`. Exit 0 only with a verified RECOVERY and a trial that ran.
+     An owner acquisition refusal touches nothing on the phone and prints no slot verdict.
    HUP/INT/TERM are deferred while a write or the reboot request is in flight. Every step that
    writes or reboots goes to `run-<...>/trial-progress.log`, and the journal's tail goes to
    `journal-tail.txt` at the end. The wrapper then:
@@ -1959,15 +1960,15 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
    - (R18b P8) Exactly one final verdict per run: `run-trial.sh`, run by the wrapper, prints only
      `check before handing back: RECOVERY verified|not verified ...`; the wrapper's last line is
      the verdict.
-   - Last line `RECOVERY MAY BE ARMED: <why> (...)` (always with exit status 3), a last line that is
-     neither of these, or **no final verdict at all**: RECOVERY is possibly armed. Do not boot into
-     recovery and do not start another trial. Restore it first, after window 1 has exited ("M1:
+   - `RECOVERY MAY BE ARMED: <why> (...)` (exit 3) or the absence of a verified verdict means
+     RECOVERY is possibly armed, except when the run explicitly refused before acquiring ownership.
+     In the possibly armed case, do not boot into recovery or start another trial. Restore it first, after window 1 has exited ("M1:
      restore RECOVERY by hand"). `TRIAL INDETERMINATE` and `RECOVERY STILL ARMED` lines above it
      say why.
    - A refusal before the wrapper touched the phone (M1_GO, the pack, the capture, the arguments,
      `run-trial.sh`, the journal library, another owner) ends with `RESULT: rc=1; refused before
-     touching the phone; RECOVERY not checked by this run` and no verdict: RECOVERY is in the
-     state the previous tool's verdict reported.
+     touching the phone; RECOVERY not checked by this run` and no slot verdict. An owner
+     acquisition refusal leaves the slot and journal to the current owner.
    - (R18, R18b P9) Exit status: 3 when, and only when, the final verdict does not verify
      RECOVERY; otherwise the run's own (0, 1, 4, 5, 130/143; a run that ended unverified but whose
      final verdict verified RECOVERY is 1). rc 2 and rc 6 no longer exist (S109).
@@ -2050,8 +2051,9 @@ below only when the agent says "go" for it.** The agent says go only after its t
      image` when the journal then shows nothing open;
    - (R18 C) **ends with its final verdict, printed last**: `RECOVERY restored (verified
      8763860c…)` (exit 0, also after `--init-journal`) or `RECOVERY MAY BE ARMED: <why> (...)`
-     (exit 3). Only that last line counts. Owner and updater preflight refusals have exit 3
-     and no slot verdict. An updater refusal skips the verifier and leaves the journal untouched;
+     (exit 3). Owner and updater preflight refusals have exit 3 and no slot verdict. An updater
+     refusal skips the verifier. `--status` prints a status report without a slot verdict.
+     Both the updater refusal and `--status` leave the slot and journal untouched;
    - (R18 S104) HUP/INT/TERM: deferred while its restore write or its normal reboot is in flight,
      otherwise it stops and the final verdict follows; a second signal stops it at once (exit 3)
      with `RECOVERY MAY BE ARMED: stopped by a second signal; <what to run next>`. During
@@ -2229,7 +2231,7 @@ observations" below.
 | C20 | **NV scan** (R12 S46): zero NV fallback strings (section 10.1 list, the `NV_FALLBACK` list of `modem-check.sh`), counted and never printed. Scan every source: Ks, L, every Kd of every `m1-adb*` series, and Pt. **Any hit is a FAIL.** Coverage is proven separately for the two parts. **C20-K** (cbd's strings, kernel records): Ks/Kd/Pt rules over T_launch → T_reap. **C20-L** (rild's strings, logcat) PASSes when (i) there is no fallback hit anywhere, (ii) logcat coverage is complete per the capture-loss rules from T_launch to the last forwarded `L;` frame, and (iii) that last frame is **within 2.0 s of T_td** (converted with the heartbeat offset); the measured tail is recorded. A tail over 2.0 s is INCONCLUSIVE. See the note below the table | Ks, Kd, L, Pt | **T_launch** (independent: before cbd or rild can run) → **T_td** (L) / **T_reap** (kernel) | DESIGN 3.1 |
 | C21 | **the scheduled teardown succeeded**, for the same `outer_pid=<p>`, in this order: T_launch, then T_td `... SIGKILL errno=0 ...`, then T_reap `... signaled=1 signal=9 ... namespace gone`. **T_td = T_pid1 + 575 s ± 1 s** (M0 r8: launch 36.024 s, teardown 577.190 s, T_pid1 2.19 s) | Ks/Kd/Pt | T_pid1 → the first `alive` heartbeat after T_reap | - |
 | C22 | **the CP stop at the return, ordered, in the same boot**: `mif: ss310ap_shutdown: +++`, then `CP stopped: reset asserted and confirmed`, then `--- CP stopped` (all `mif_err`, so on the console and in Pt), after T_td and before T_end. Ks, or Pt verified for the same boot. In M0 r8 the shutdown records reached only Pt. **A missing marker is INCONCLUSIVE unless the interval is independently bracketed**: a same-boot record at or before T_td and `reboot: Restarting system` (T_end) after it, both in the same source (Pt, or Ks). With those brackets present and the lines absent, it is an observed unmet requirement (FAIL) | Ks/Pt | T_td → T_end | 4.9 `modem_shutdown` |
-| C23 | (R18) window 1's **last** line is the final verdict `RECOVERY restored (verified 8763860c…)`, and the line before it `RESULT: rc=0; RECOVERY not armed (verified by the final verdict below)`. Any other last line means RECOVERY is possibly armed: restore it first | W | end of window 1 | - |
+| C23 | (R18) window 1's **last** line is the final verdict `RECOVERY restored (verified 8763860c…)`, and the line before it `RESULT: rc=0; RECOVERY not armed (verified by the final verdict below)`. Any other last line means RECOVERY is possibly armed, except for an explicit refusal before owner acquisition | W | end of window 1 | - |
 
 **C20 and the logcat tail (R12 S46), stated plainly.** PID1 forwards logcat continuously, but
 whatever logd held after the last forwarded frame is lost at the SIGKILL. In M0 r8 the last `L;`

@@ -273,6 +273,10 @@ mut lib-deadline-no-margin $L 's#RTJ_DEADLINE - SECONDS - 1#RTJ_DEADLINE - SECON
 mut sup-stop-winpid-is-start $R 's#^      cur=\$(cat "\$PR/\$cp/winpid" 2>/dev/null)$#      cur=$(cat "$PR/$cp/winpid" 2>/dev/null); [ -n "$swp" ] || swp=$cur#'
 mut sup-grace-winpid-is-start $R 's#^\(    g=.*; do readpid;\) sleep 0.2; done$#\1 spawnwin; sleep 0.2; done#'
 mut rah-preflight-exit-verifies $H 's#^    if \[ "\$PREFLIGHT" != passed \]; then rtj_cleanup; exit 3; fi$#    :#'
+# ---- (R18e) ----
+mut lib-owner-token-read-once $L 's#^\t.*	\# confirm after the probe$#\treturn 0#'
+mut lib-no-final-fence $L 's#if \[ -z "\$why" \] && rtj_final "\$cb"; then#if [ -z "$why" ] \&\& false; then#'
+mut op-unscoped-readback-header $O 's/^# The dispatched and start records are read back before the slot write\.$/# Every record is read back before the slot write./'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
 	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
