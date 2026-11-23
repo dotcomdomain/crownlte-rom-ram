@@ -3,7 +3,9 @@
 # usage: run-trial.sh <trial-dir> [capture-seconds] [capture-script] [expected recovery.img sha256]
 #   trial-dir: Windows-side dir holding recovery.img (+ manifest.json)
 #   capture-script: defaults to <trial-dir>/ready-capture.ps1 (READY frame only)
-#   RETURN_SECS (env): how long to wait for the phone after the capture (default 420)
+#   RETURN_SECS (env): how long to wait for the phone after the capture (default 420).
+#   After an interruption, allow at least capture-seconds + CAP_MARGIN + RETURN_SECS
+#   from the reboot request.
 #   (R16, capture-loss S34 follow-up) the expected sha256 of <trial-dir>/recovery.img, as the 4th
 #   argument or EXPECT_IMG_SHA256 (env; both: they must agree): refused before anything touches
 #   the phone unless this script's own hash of the image is that digest. The image is hashed once;
@@ -41,7 +43,7 @@
 #      verdict then verified RECOVERY), and the final verdict verified RECOVERY (argument, digest
 #      and owner refusals: nothing was touched and no verdict is printed)
 #   3  ONLY when the final verdict could not verify RECOVERY ("RECOVERY MAY BE ARMED"), whatever
-#      happened before: (R18 S109) a phone that did not return in RETURN_SECS, an unreadable boot
+#      happened before: (R18 S109) a phone that did not return by the deadline, an unreadable boot
 #      id after the return (formerly rc 2 and 6), TRIAL INDETERMINATE (a reboot that may still
 #      come), a journal that cannot be read, is damaged or uninitialized, and a second signal
 #   4  the trial did not run: the reboot request was refused DEFINITELY before the reboot command
@@ -491,6 +493,7 @@ sleep 2
 CRIT=reboot; progress "reboot-start"
 NR=$(rtj_nonce "${RID}b")
 REQ=1	# from here the reboot op may be launched (a second signal escalates)
+REQ_T0=$SECONDS
 rtj_reboot reboot-recovery "$NR" "$BOOT0" write; RRC=$?
 [ "$RTJ_LAUNCHED" = 1 ] || [ "$RRC" = 0 ] || REQ=0	# never launched: no reboot can come from it
 case $RRC in 1|2) REQ=0 ;; esac	# refused definitely: no reboot can come from it
@@ -611,6 +614,11 @@ fi
 
 log "wait for Lineage"
 DL=$((SECONDS + ${RETURN_SECS:-420}))
+# (R18f) A signal can cut the capture short while the trial image is still running.
+if [ -n "$STOPSIG" ]; then
+  RDL=$((REQ_T0 + SECS + CAP_MARGIN + ${RETURN_SECS:-420}))
+  [ "$RDL" -le "$DL" ] || DL=$RDL
+fi
 back=0
 while :; do
   rem=$((DL - SECONDS)); [ "$rem" -le 0 ] && break

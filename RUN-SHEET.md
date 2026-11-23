@@ -1901,13 +1901,15 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      return came 635 s after the capture started, plus the Lineage boot.
    - If the owner reports a hang, or the phone is not back on Lineage 15 minutes after the capture
      line, follow "M1: owner, if the phone hangs" together with the owner. Window 1 is still
-     running then: it waits for the phone after the capture ends (up to `RETURN_SECS`, 420 s).
+     running then: it waits for the phone for up to `RETURN_SECS` (default 420 s) after the capture.
+     After an interruption, the deadline is the later of that wait and capture-seconds + 15 s
+     + `RETURN_SECS` from the reboot request.
    - **Give the owner an explicit go-ahead before each phone action:** before the force restart,
      before Download mode, and before Odin's Start.
    - (R14 S66) **Give any of these go-aheads only after window 1 has EXITED** (`window 1 exit`
-     in its log). If the phone hangs while window 1 still waits for it (up to `RETURN_SECS`,
-     420 s, after the capture), either wait for it to end (exit 3, `RECOVERY MAY BE ARMED`), or
-     stop it with `kill -TERM <wrapper pid>`. It finishes any write or reboot request in flight first, and the
+     in its log). If the phone hangs while window 1 still waits for it, either wait for it to
+     end (exit 3, `RECOVERY MAY BE ARMED`), or stop it with `kill -TERM <wrapper pid>`.
+     It finishes any write or reboot request in flight first, and the
      phone journal keeps the state.
    - Before Odin, read the journal tail if the phone answers adb. The state it shows carries over
      into "M1: restore RECOVERY by hand".

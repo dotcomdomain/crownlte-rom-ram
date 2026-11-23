@@ -474,6 +474,7 @@ rah() { env PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BA
 has() { grep -q -- "$1" "$PHONE/out"; }
 # (R18 C) the last line is the final verdict: lastv ok | armed
 lastv() { case $1 in ok) tail -1 "$PHONE/out" | grep -q "RECOVERY restored (verified $RESTORE)" ;; *) tail -1 "$PHONE/out" | grep -q "RECOVERY MAY BE ARMED: " ;; esac; }
+nverdicts() { grep -c "^\[[0-9:]*\] \(RECOVERY restored (verified\|RECOVERY MAY BE ARMED: \|check before handing back: \)" "$PHONE/out"; }
 ev() { grep -c -- "^$1\$" "$PHONE/events"; }
 rec() { cat "$PHONE/RECOVERY"; }
 # jr/jwait: the journal or (R18) the phone's diagnostics log (refused workers, the reboot command)
@@ -809,11 +810,17 @@ check '[ $RC = 3 ] && has "TRIAL INDETERMINATE: the 4.9 boot id did not change" 
 T=restore-fails; setup restore-fails
 ( waitfor "$PHONE/rebooted_flag" 300; echo 0000 > "$PHONE/bright" ) & go; wait
 check '[ $RC = 3 ] && has "RECOVERY STILL ARMED: /data/local/tmp/bright-recovery.img is missing or not the normal image" && [ "$(rec)" = $IMG ]' "restore refused on a bad source (rc $RC)"
-# (R17b) a TERM during the capture after the reboot: the capture is stopped, the phone followed;
-# one that does not return in time: rc 3, RECOVERY MAY BE ARMED (nothing restored)
-T=term-capture; setup term-capture; echo 60 > "$PHONE/cap_secs"; echo 60 > "$PHONE/return_delay"; TRET=5 GOSECS=40	# (R18b) as r11-term-pending: a slow host must not reach the capture deadline first
-go_sig TERM "$PHONE/rebooted_flag"; TRET= GOSECS=
-check '[ $RC = 3 ] && { has "interrupted (TERM) .*waiting for a new boot and return" || has "interrupted (TERM) after the reboot request: following the phone"; } && has "stopping the capture now" && has "PHONE DID NOT RETURN" && lastv armed && capdead && [ "$(nrestore)" = 0 ]' "TERM during the capture, no return (rc $RC)"
+# (R18f) TERM just after the request stops the capture. The mock returns 19 s after
+# rebooting, past the old 3 s return wait but inside 16 + 15 + 3 s from the request.
+T=r18f-term-late-return; setup r18f-term-late-return; echo hangwrite > "$PHONE/cap_mode"; echo 19 > "$PHONE/return_delay"
+TRET=3 GOSECS=16 go_sig TERM "$PHONE/rebooted_flag"
+check '[ "$RC" = 143 ] && has "stopping the capture now" && capdead && jr " done restore $RESTORE" && [ "$(rec)" = "$RESTORE" ] && lastv ok && [ "$(nverdicts)" = 1 ]' "R18f: late return after TERM (rc $RC): $(tail -1 "$PHONE/out")"
+# A mock device that never returns still expires at the anchored deadline. TERM follows
+# closely after the request. Allow a few seconds for clock granularity and cleanup.
+T=r18f-term-no-return; setup r18f-term-no-return; echo hangwrite > "$PHONE/cap_mode"; echo noreturn > "$PHONE/reboot_mode"
+TRET=3 GOSECS=8 go_sig TERM "$PHONE/rebooted_flag"
+check '[ "$RC" = 3 ] && has "stopping the capture now" && has "PHONE DID NOT RETURN" && lastv armed && capdead && [ "$(nrestore)" = 0 ] && [ "$(nverdicts)" = 1 ]' "R18f: no return after TERM (rc $RC): $(tail -1 "$PHONE/out")"
+check '[ "$SIGDUR" -ge 22 ] && [ "$SIGDUR" -le 31 ]' "R18f: no-return exit $SIGDUR s after TERM (deadline 8 + 15 + 3 s from the request)"
 # a late reboot (beyond the grace): INDETERMINATE, nothing restored under it, the run sheet step named
 T=term-after-request; setup term-after-request; echo 30 > "$PHONE/late_delay"; echo 30 > "$PHONE/return_delay"
 ( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & go; wait
@@ -1362,7 +1369,6 @@ T=p9-rc; setup p9-rc; touch "$PHONE/bright_bad_once"; go
 check '[ $RC = 1 ] && lastv ok' "P9: rc $RC with the final verdict $(tail -1 "$PHONE/out" | cut -c1-80)"
 
 # ---- (R18c, Sol R14-D/R14-P) -----------------------------------------------------------------
-nverdicts() { grep -c "^\[[0-9:]*\] \(RECOVERY restored (verified\|RECOVERY MAY BE ARMED: \|check before handing back: \)" "$PHONE/out"; }
 opx() { ( PATH=$1 "$BASH_BIN" "$PHONE/rt-op.sh" "${@:2}" ) 2>&1; }	# rt-op.sh with a given PATH, its output
 # B1: an init that took the old lock file resumes after the lock file was replaced and a new
 # journal (with a write) was created under the new one: it never replaces it
