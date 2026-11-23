@@ -1999,9 +1999,9 @@ below only when the agent says "go" for it.** The agent says go only after both 
 
 1. **Normal run.** When the agent says the trial starts, the phone restarts by itself. About 11
    minutes later it restarts again and comes back to the normal Lineage lock screen.
-2. **It is hung** when, 15 minutes after the agent said the trial started, the phone is not back on
-   the Lineage lock screen: it is stuck on the logo, black, or restarting again and again. Tell
-   the agent, and wait for the go.
+2. **Report the phone's state at 15 minutes.** Tell the agent whether it is on the Lineage lock
+   screen, stuck on the logo, black, or repeatedly restarting. Wait for the agent's go-ahead
+   before taking any action.
 3. **Force restart** (after the agent's go). Hold **Power + Volume Down** together until the screen
    goes black (about 7-10 seconds). Let go and let it start. Tell the agent what you see.
    - Back on the Lineage lock screen: that's all. The agent checks and, if needed, restores

@@ -155,7 +155,7 @@ extended-wait)
 		sleep 0.1 & wait $!
 	done
 	[ -e "$P/got1" ] && [ -e "$P/can-return" ] || exit 3
-	cp "$P/bright" "$P/recovery"; touch "$P/rt_returned"; exit 143 ;;
+	touch "$P/rt_returned"; exit 143 ;;
 ignoreterm) trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (S80)
 ignoreterm-clean) cp "$P/bright" "$P/recovery"; trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (R18) RECOVERY normal meanwhile
 restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
@@ -483,16 +483,20 @@ runw_kill "M1_GO=1 CROWNLTE_M1_CHILD_WAIT=5" TERM "$P/rt_running"
 check '[ $RC = 3 ] && has "still running 5s after the stop request" && varmed && last | grep -q "run-trial.sh (pid [0-9]*) is still running" && ! has "RECOVERY restored (verified"' "R18: verified beside a run-trial.sh that is still running (rc $RC): $(last)"
 pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
 
-# (R18f) A trial can still be in its return or boot-completed wait 1800 s after TERM.
+# (R18f) A trial can still be finishing its restore work 2500 s after TERM.
 # Advance only the wrapper's clock at its first exit poll and let the child finish
-# once the wrapper proceeds with that poll.
-T=r18f-extended-child-wait; mkphone extended-wait
+# once the wrapper proceeds with that poll. The wrapper must restore the slot.
+T=r18f-extended-child-wait; mkphone extended-wait; touch "$P/dd_works"
 cat > "$W/child-wait-clock" <<'GATE'
 function [ {
 	if [[ ${FUNCNAME[1]:-} = wait_child && ${ONEXIT:-0} = 1 && ${2:-} = -lt && ! -e "$PHONE/wait-advanced" ]]; then
-		SECONDS=$((SECONDS + 1800))
+		SECONDS=$((SECONDS + 2500))
 		shift; set -- "$SECONDS" "$@"
 		: > "$PHONE/wait-advanced"
+	fi
+	if [[ ${FUNCNAME[1]:-} = restore_step && ${RTJ_WHY:-} = 'RECOVERY restored' &&
+	      -n ${EXDL:-} && ${RTJ_DEADLINE:-} = "$EXDL" && "$SECONDS" -lt "$EXDL" ]]; then
+		: > "$PHONE/restore-before-deadline"
 	fi
 	builtin [ "$@"
 }
@@ -505,6 +509,7 @@ sleep() {
 GATE
 runw_kill "M1_GO=1 BASH_ENV=$W/child-wait-clock" TERM "$P/rt_running"
 check '[ -e "$P/wait-advanced" ] && [ -e "$P/rt_returned" ] && [ "$RC" = 143 ] && vok && ! has "left alone"' "R18f: wrapper gave up during the extended wait (rc $RC): $(last)"
+check '[ -e "$P/restore-before-deadline" ] && [ "$(ndd)" = 1 ] && grep -q "^m1wr1_.* done restore $RESTORE$" "$P/journal"' "R18f: wrapper restore did not complete within the shared deadline (rc $RC, $(ndd) writes)"
 
 # ==== Sol R11 #1 for the wrapper (R17b): verification beside a competing flash ====
 R4=4444444444444444444444444444444444444444444444444444444444444444

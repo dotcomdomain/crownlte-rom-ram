@@ -299,7 +299,7 @@ state() {
 case "$1" in
 get-state)
 	[ -e "$P/getstate_slow" ] && { sleep 20; echo late-client >> "$P/events"; }	# (R18 S104) a hanging transport query (R18b P5: it writes after its wait)
-	[ -e "$P/getstate_slow6" ] && { touch "$P/getstate_inflight"; sleep 6; echo late-client >> "$P/events"; }	# (R18b P5) slow, but within its 10 s cap
+	if [ -e "$P/getstate_slow6" ] || [ "${HOLD_RETURN_POLL:-0}" = 1 ]; then touch "$P/getstate_inflight"; sleep 6; echo late-client >> "$P/events"; fi	# (R18b P5) slow, but within its 10 s cap
 	case $(state) in
 	device) echo device ;;
 	offline) echo "error: device offline" >&2; exit 1 ;;
@@ -849,14 +849,28 @@ check '[ "$RC" = 5 ] && has "TRIAL FAILED: capture script exited 1" && jr " done
 
 # The second TERM lands in a transport poll after the old return window would have elapsed.
 T=r18f-term-twice-waiting; setup r18f-term-twice-waiting; echo hangwrite > "$PHONE/cap_mode"; echo noreturn > "$PHONE/reboot_mode"
-env --default-signal=INT,TERM,HUP $(TRET=1 renv) bash "$RT" "$TD" 16 "$W/cap.ps1" > "$PHONE/out" 2>&1 & RP=$!
+cat > "$W/return-poll-hook" <<'GATE'
+timeout() {
+	if [[ ${FUNCNAME[1]:-} = rtj_adb ]]; then
+		# online called directly from main is the return loop. Cleanup calls it from a function.
+		if [[ ${FUNCNAME[3]:-} = online && ${FUNCNAME[4]:-} = main && -e "$PHONE/hold-return-poll" ]]; then
+			export HOLD_RETURN_POLL=1
+		fi
+		exec timeout "$@"
+	fi
+	command timeout "$@"
+}
+GATE
+env --default-signal=INT,TERM,HUP $(TRET=1 renv) BASH_ENV="$W/return-poll-hook" bash "$RT" "$TD" 16 "$W/cap.ps1" > "$PHONE/out" 2>&1 & RP=$!
 waitfor "$PHONE/rebooted_flag" 300 && kill -TERM "$RP"
 for i in $(seq 1 300); do has "wait for Lineage" && break; kill -0 "$RP" 2>/dev/null || break; sleep 0.1; done
 sleep 2
-touch "$PHONE/getstate_slow6"
+touch "$PHONE/hold-return-poll"
 for i in $(seq 1 50); do [ -e "$PHONE/getstate_inflight" ] && break; kill -0 "$RP" 2>/dev/null || break; sleep 0.1; done
-t0=$SECONDS; kill -TERM "$RP" 2>/dev/null; wait "$RP"; RC=$?; D2=$((SECONDS - t0))
-check '[ -e "$PHONE/getstate_inflight" ] && [ "$D2" -le 3 ] && [ "$RC" = 3 ] && [ "$(nrestore)" = 0 ] && [ "$(nverdicts)" = 1 ] && lastv armed && has "RECOVERY MAY BE ARMED: stopped by a second signal"' "R18f: second TERM during the extended wait (rc $RC, $D2 s): $(tail -1 "$PHONE/out")"
+t0=$SECONDS
+[ -e "$PHONE/getstate_inflight" ] && ! has "PHONE DID NOT RETURN" && kill -TERM "$RP" 2>/dev/null
+wait "$RP"; RC=$?; D2=$((SECONDS - t0))
+check '[ -e "$PHONE/getstate_inflight" ] && [ "$D2" -le 3 ] && [ "$RC" = 3 ] && [ "$(nrestore)" = 0 ] && [ "$(nverdicts)" = 1 ] && ! has "PHONE DID NOT RETURN" && lastv armed && has "RECOVERY MAY BE ARMED: stopped by a second signal"' "R18f: second TERM during the extended wait (rc $RC, $D2 s): $(tail -1 "$PHONE/out")"
 # a late reboot (beyond the grace): INDETERMINATE, nothing restored under it, the run sheet step named
 T=term-after-request; setup term-after-request; echo 30 > "$PHONE/late_delay"; echo 30 > "$PHONE/return_delay"
 ( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & go; wait
