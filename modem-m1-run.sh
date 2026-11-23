@@ -112,8 +112,9 @@ exec 5>&1
 log() { if [ -n "${LOGF:-}" ]; then echo "[$(date +%H:%M:%S)] modem-m1-run: $*" >> "$LOGF"; else echo "[$(date +%H:%M:%S)] modem-m1-run: $*" >&5; fi; }
 TOOLS=${CROWNLTE_M1_TOOLS:-/c/Users/Patrick/tools}
 # (R17 S80, R18 S104) after a signal: one absolute deadline (this long from the first signal) for
-# run-trial.sh to finish what it has in flight and for this script's own restore step
-CHILDWAIT=${CROWNLTE_M1_CHILD_WAIT:-900}
+# run-trial.sh to finish its return and boot-completed waits and restore, and for this script's
+# own restore step (2400 s with the supported capture lengths and default return budget).
+CHILDWAIT=${CROWNLTE_M1_CHILD_WAIT:-2400}
 TRIALMAX=${CROWNLTE_M1_TRIAL_MAX:-7200}
 CYG=${CROWNLTE_M1_CYGPATH:-cygpath}
 RTLIB=0

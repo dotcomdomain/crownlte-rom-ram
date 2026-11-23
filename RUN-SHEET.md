@@ -1277,7 +1277,7 @@ design); no rebuild, no repack.** The r8 packs and the `modem-m0-r8` qualificati
   - every adb call is bounded (`timeout -k`), the wrapper's too;
   - a missing or unwritable journal refuses before arming.
 - **Also:**
-  - S66: the owner's go-ahead comes only after window 1 has exited, and the journal state
+  - S66: the owner's go-ahead comes only after the runner and the wrapper have exited. The journal state
     carries into the manual recovery (`restore-after-hang.sh` refuses, `--accept-unfinished`
     after review);
   - S68: ROM-RAM captures need the device's `ROMRAM container outer_pid=... started` record; the
@@ -1843,7 +1843,7 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      `offline`/`unauthorized` states do not count. If the same 4.9 boot is still there after
      60 s, the request may still be pending: **TRIAL INDETERMINATE**, nothing is restored, and it
      exits 3. (R15) Only a new boot ends that entry (`restore-after-hang.sh --reboot-first <id>`,
-     after window 1 has exited);
+     after the runner and the wrapper have exited);
    - (R16-R18) supervises the capture from its launch. (R18) The capture runs inside a Windows
      **job object**: the pinned `capture-launcher.ps1` (its own sha256, checked; a private copy
      runs) puts itself into a kill-on-close job and runs the capture in its own process, so every
@@ -1899,24 +1899,23 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
    - Tell the owner when the phone reboots into the trial (the capture line).
    - The phone should be back on the Lineage lock screen about 11 minutes later: in M0 r8 the
      return came 635 s after the capture started, plus the Lineage boot.
-   - If the owner reports a hang, or the phone is not back on Lineage 15 minutes after the capture
-     line, follow "M1: owner, if the phone hangs" together with the owner. Window 1 is still
-     running then: it waits for the phone for up to `RETURN_SECS` (default 420 s) after the capture.
-     After an interruption, the deadline is the later of that wait and capture-seconds + 15 s
-     + `RETURN_SECS` from the reboot request.
+   - At 15 minutes after the capture line, check window 1's status. If the owner reports a
+     hang or the phone has yet to return to Lineage at that check, follow "M1: owner, if
+     the phone hangs" together. The return deadline is the later of `RETURN_SECS`
+     (default 420 s) after the capture ends and capture-seconds + 15 s + `RETURN_SECS`
+     from the start of the host's reboot request attempt.
    - **Give the owner an explicit go-ahead before each phone action:** before the force restart,
      before Download mode, and before Odin's Start.
-   - (R14 S66) **Give any of these go-aheads only after window 1 has EXITED** (`window 1 exit`
-     in its log). If the phone hangs while window 1 still waits for it, either wait for it to
-     end (exit 3, `RECOVERY MAY BE ARMED`), or stop it with `kill -TERM <wrapper pid>`.
-     It finishes any write or reboot request in flight first, and the
-     phone journal keeps the state.
+   - (R14 S66) **Give any of these go-aheads only after both `run-trial.sh` and
+     `modem-m1-run.sh` have exited.** Check the `window 1 exit` line for the wrapper
+     and confirm that the runner has exited. If the run is hung, use
+     `kill -TERM <wrapper pid>` and let the runner finish.
+     See the second-TERM procedure under "Stopping window 1" below.
    - Before Odin, read the journal tail if the phone answers adb. The state it shows carries over
      into "M1: restore RECOVERY by hand".
-5. **Never start a restorer while window 1 runs** (R12 S51). That means neither
-   `restore-after-hang.sh` nor the by-hand commands; window 1 and `run-trial.sh` restore and
-   verify RECOVERY themselves. A restorer starts only after window 1 has exited (`window 1 exit`
-   in its log).
+5. **Wait for the runner and the wrapper to exit before starting a restorer** (R12 S51).
+   This applies to `restore-after-hang.sh` and the by-hand commands. The runner and wrapper
+   restore and verify RECOVERY during the run.
    - **Stopping window 1:** only `kill -TERM <wrapper pid>`, never Ctrl-C or `kill -9`.
      `run-trial.sh` finishes a flash write, the reboot request or a restore write that is in
      flight before it stops (R13 S53).
@@ -1964,7 +1963,8 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
      the verdict.
    - `RECOVERY MAY BE ARMED: <why> (...)` (exit 3) or the absence of a verified verdict means
      RECOVERY is possibly armed, except when the run explicitly refused before acquiring ownership.
-     In the possibly armed case, do not boot into recovery or start another trial. Restore it first, after window 1 has exited ("M1:
+     In the possibly armed case, do not boot into recovery or start another trial. After the runner and
+     the wrapper have exited, restore RECOVERY first ("M1:
      restore RECOVERY by hand"). `TRIAL INDETERMINATE` and `RECOVERY STILL ARMED` lines above it
      say why.
    - A refusal before the wrapper touched the phone (M1_GO, the pack, the capture, the arguments,
@@ -1994,8 +1994,8 @@ the phone only after an explicit go-ahead from the agent** (R13 S53). `A` below 
 
 ### M1: owner, if the phone hangs (R12, R13 S44, S59)
 You do not type anything on the PC; the agent does that. You watch the phone. **Do each step
-below only when the agent says "go" for it.** The agent says go only after its trial program
-(window 1) has finished, so nothing on the PC can write to the phone while you act (R14).
+below only when the agent says "go" for it.** The agent says go only after both trial processes
+(the runner and the window 1 wrapper) have exited (R14).
 
 1. **Normal run.** When the agent says the trial starts, the phone restarts by itself. About 11
    minutes later it restarts again and comes back to the normal Lineage lock screen.
@@ -2028,7 +2028,7 @@ below only when the agent says "go" for it.** The agent says go only after its t
    goes black, let go, and let it start normally. Tell the agent. The agent then checks that
    RECOVERY is `8763860c…`.
 
-### M1: restore RECOVERY by hand (agent, R12-R17; only after window 1 has exited)
+### M1: restore RECOVERY by hand (agent, R12-R17; after the runner and the wrapper exit)
 (R14) Every RECOVERY write goes through the phone journal. Nobody writes RECOVERY with a bare
 `dd` any more; the only other way is Odin.
 
@@ -2148,7 +2148,7 @@ below only when the agent says "go" for it.** The agent says go only after its t
      the reboot request' ...`, exit 3). The trial image may still be in RECOVERY, and the reboot
      into it may still come. (`restore-after-hang.sh --reboot-first` interrupted in the same way
      names its own normal reboot and what to run next.)
-     1. Wait until window 1 has exited.
+     1. Wait until `run-trial.sh` and `modem-m1-run.sh` have both exited.
      2. Read `bash /c/Users/Patrick/tools/restore-after-hang.sh --status`.
      3. Then act on the phone's state:
         - **It is back on 4.9 with a NEW boot id** (the trial ran, or the phone was restarted):

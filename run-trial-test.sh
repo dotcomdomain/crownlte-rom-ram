@@ -815,12 +815,48 @@ check '[ $RC = 3 ] && has "RECOVERY STILL ARMED: /data/local/tmp/bright-recovery
 T=r18f-term-late-return; setup r18f-term-late-return; echo hangwrite > "$PHONE/cap_mode"; echo 19 > "$PHONE/return_delay"
 TRET=3 GOSECS=16 go_sig TERM "$PHONE/rebooted_flag"
 check '[ "$RC" = 143 ] && has "stopping the capture now" && capdead && jr " done restore $RESTORE" && [ "$(rec)" = "$RESTORE" ] && lastv ok && [ "$(nverdicts)" = 1 ]' "R18f: late return after TERM (rc $RC): $(tail -1 "$PHONE/out")"
-# A mock device that never returns still expires at the anchored deadline. TERM follows
-# closely after the request. Allow a few seconds for clock granularity and cleanup.
+# (R18f) Make the capture-to-request gap large enough to distinguish the anchors.
+# Measure the timeout itself from the request-start marker, before exit cleanup.
 T=r18f-term-no-return; setup r18f-term-no-return; echo hangwrite > "$PHONE/cap_mode"; echo noreturn > "$PHONE/reboot_mode"
-TRET=3 GOSECS=8 go_sig TERM "$PHONE/rebooted_flag"
+cat > "$W/delay-request" <<'GATE'
+sleep() {
+	if [[ ${BASH_SOURCE[1]:-} == */run-trial.sh && ${FUNCNAME[1]:-} = main && $1 = 2 && -z ${REQ_T0:-} ]]; then
+		command sleep 8
+	else
+		command sleep "$@"
+	fi
+}
+GATE
+GOENV="BASH_ENV=$W/delay-request" TRET=3 GOSECS=8 go_sig TERM "$PHONE/rebooted_flag"
 check '[ "$RC" = 3 ] && has "stopping the capture now" && has "PHONE DID NOT RETURN" && lastv armed && capdead && [ "$(nrestore)" = 0 ] && [ "$(nverdicts)" = 1 ]' "R18f: no return after TERM (rc $RC): $(tail -1 "$PHONE/out")"
-check '[ "$SIGDUR" -ge 22 ] && [ "$SIGDUR" -le 31 ]' "R18f: no-return exit $SIGDUR s after TERM (deadline 8 + 15 + 3 s from the request)"
+awk -F '[][ :]' '
+  function secs(h, m, s) { return h * 3600 + m * 60 + s }
+  / capture-start$/ { capture = secs($1, $2, $3); saw_capture = 1 }
+  / reboot-start$/ { request = secs($1, $2, $3); saw_request = 1 }
+  / PHONE DID NOT RETURN/ { timeout = secs($2, $3, $4); saw_timeout = 1 }
+  END {
+    if (!(saw_capture && saw_request && saw_timeout)) exit 1
+    print (request - capture + 86400) % 86400, (timeout - request + 86400) % 86400
+  }
+' "$TD/trial-progress.log" "$PHONE/out" > "$PHONE/elapsed"
+read -r gap elapsed < "$PHONE/elapsed" || { gap=-1; elapsed=-1; }
+check '[ "$gap" -ge 7 ] && [ "$elapsed" -ge 24 ] && [ "$elapsed" -le 29 ]' "R18f: timeout $elapsed s from request (expected 8 + 15 + 3 s), capture-to-request gap $gap s"
+
+# An early capture failure needs the same return budget without a signal.
+T=r18f-capture-fails-late-return; setup r18f-capture-fails-late-return; echo fail > "$PHONE/cap_mode"; echo 19 > "$PHONE/return_delay"
+TRET=3 GOSECS=16 go
+check '[ "$RC" = 5 ] && has "TRIAL FAILED: capture script exited 1" && jr " done restore $RESTORE" && lastv ok && [ "$(nverdicts)" = 1 ]' "R18f: late return after capture failure (rc $RC): $(tail -1 "$PHONE/out")"
+
+# The second TERM lands in a transport poll after the old return window would have elapsed.
+T=r18f-term-twice-waiting; setup r18f-term-twice-waiting; echo hangwrite > "$PHONE/cap_mode"; echo noreturn > "$PHONE/reboot_mode"
+env --default-signal=INT,TERM,HUP $(TRET=1 renv) bash "$RT" "$TD" 16 "$W/cap.ps1" > "$PHONE/out" 2>&1 & RP=$!
+waitfor "$PHONE/rebooted_flag" 300 && kill -TERM "$RP"
+for i in $(seq 1 300); do has "wait for Lineage" && break; kill -0 "$RP" 2>/dev/null || break; sleep 0.1; done
+sleep 2
+touch "$PHONE/getstate_slow6"
+for i in $(seq 1 50); do [ -e "$PHONE/getstate_inflight" ] && break; kill -0 "$RP" 2>/dev/null || break; sleep 0.1; done
+t0=$SECONDS; kill -TERM "$RP" 2>/dev/null; wait "$RP"; RC=$?; D2=$((SECONDS - t0))
+check '[ -e "$PHONE/getstate_inflight" ] && [ "$D2" -le 3 ] && [ "$RC" = 3 ] && [ "$(nrestore)" = 0 ] && [ "$(nverdicts)" = 1 ] && lastv armed && has "RECOVERY MAY BE ARMED: stopped by a second signal"' "R18f: second TERM during the extended wait (rc $RC, $D2 s): $(tail -1 "$PHONE/out")"
 # a late reboot (beyond the grace): INDETERMINATE, nothing restored under it, the run sheet step named
 T=term-after-request; setup term-after-request; echo 30 > "$PHONE/late_delay"; echo 30 > "$PHONE/return_delay"
 ( jwait " requested reboot-recovery " 100; sleep 0.2; killrt TERM ) & go; wait

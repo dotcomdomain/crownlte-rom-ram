@@ -3,9 +3,9 @@
 # usage: run-trial.sh <trial-dir> [capture-seconds] [capture-script] [expected recovery.img sha256]
 #   trial-dir: Windows-side dir holding recovery.img (+ manifest.json)
 #   capture-script: defaults to <trial-dir>/ready-capture.ps1 (READY frame only)
-#   RETURN_SECS (env): how long to wait for the phone after the capture (default 420).
-#   After an interruption, allow at least capture-seconds + CAP_MARGIN + RETURN_SECS
-#   from the reboot request.
+#   RETURN_SECS (env): the base return wait (default 420 s). The deadline is the later of
+#   RETURN_SECS after the capture ends and capture-seconds + CAP_MARGIN + RETURN_SECS
+#   from the start of the host's reboot request attempt.
 #   (R16, capture-loss S34 follow-up) the expected sha256 of <trial-dir>/recovery.img, as the 4th
 #   argument or EXPECT_IMG_SHA256 (env; both: they must agree): refused before anything touches
 #   the phone unless this script's own hash of the image is that digest. The image is hashed once;
@@ -614,11 +614,9 @@ fi
 
 log "wait for Lineage"
 DL=$((SECONDS + ${RETURN_SECS:-420}))
-# (R18f) A signal can cut the capture short while the trial image is still running.
-if [ -n "$STOPSIG" ]; then
-  RDL=$((REQ_T0 + SECS + CAP_MARGIN + ${RETURN_SECS:-420}))
-  [ "$RDL" -le "$DL" ] || DL=$RDL
-fi
+# (R18f) The capture can end while the trial image is still running.
+RDL=$((REQ_T0 + SECS + CAP_MARGIN + ${RETURN_SECS:-420}))
+[ "$RDL" -le "$DL" ] || DL=$RDL
 back=0
 while :; do
   rem=$((DL - SECONDS)); [ "$rem" -le 0 ] && break

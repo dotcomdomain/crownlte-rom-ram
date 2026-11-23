@@ -278,7 +278,8 @@ mut lib-owner-token-read-once $L 's#^\t.*	\# confirm after the probe$#\treturn 0
 mut lib-no-final-fence $L 's#if \[ -z "\$why" \] && rtj_final "\$cb"; then#if [ -z "$why" ] \&\& false; then#'
 mut op-unscoped-readback-header $O 's/^# The dispatched and start records are read back before the slot write\.$/# Every record is read back before the slot write./'
 # ---- (R18f) ----
-mut rt-return-from-capture $R 's#^  \[ "\$RDL" -le "\$DL" \] || DL=\$RDL$#  :#'
+mut rt-return-from-capture $R 's#^\[ "\$RDL" -le "\$DL" \] || DL=\$RDL$#:#'
+mut rt-return-from-capture-start $R 's#^RDL=\$((REQ_T0 + SECS#RDL=$((CAPT0 + SECS#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
 	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?

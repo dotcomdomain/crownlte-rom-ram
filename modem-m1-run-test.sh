@@ -147,6 +147,15 @@ noreboot) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: the 4.9 boot id did 
 capfail) cp "$P/bright" "$P/recovery"; echo "TRIAL FAILED: capture script exited 1"; exit 5 ;;	# restored, not captured
 lie) exit 0 ;;
 rc4armed) echo "TRIAL FAILED: reboot request refused"; exit 4 ;;	# (S78) left armed, rc 4
+extended-wait)
+	trap ': > "$P/got1"' TERM
+	touch "$P/rt_running"
+	for i in $(seq 1 100); do
+		[ -e "$P/got1" ] && [ -e "$P/can-return" ] && break
+		sleep 0.1 & wait $!
+	done
+	[ -e "$P/got1" ] && [ -e "$P/can-return" ] || exit 3
+	cp "$P/bright" "$P/recovery"; touch "$P/rt_returned"; exit 143 ;;
 ignoreterm) trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (S80)
 ignoreterm-clean) cp "$P/bright" "$P/recovery"; trap '' TERM; touch "$P/rt_running"; for i in $(seq 1 40); do sleep 1; done; exit 3 ;;	# (R18) RECOVERY normal meanwhile
 restore_fail) echo "RECOVERY STILL ARMED: restore failed 3 times"; exit 3 ;;
@@ -473,6 +482,29 @@ T=s80-child-clean; mkphone ignoreterm-clean
 runw_kill "M1_GO=1 CROWNLTE_M1_CHILD_WAIT=5" TERM "$P/rt_running"
 check '[ $RC = 3 ] && has "still running 5s after the stop request" && varmed && last | grep -q "run-trial.sh (pid [0-9]*) is still running" && ! has "RECOVERY restored (verified"' "R18: verified beside a run-trial.sh that is still running (rc $RC): $(last)"
 pid=$(cat "$P/rt.pid" 2>/dev/null); [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
+
+# (R18f) A trial can still be in its return or boot-completed wait 1800 s after TERM.
+# Advance only the wrapper's clock at its first exit poll and let the child finish
+# once the wrapper proceeds with that poll.
+T=r18f-extended-child-wait; mkphone extended-wait
+cat > "$W/child-wait-clock" <<'GATE'
+function [ {
+	if [[ ${FUNCNAME[1]:-} = wait_child && ${ONEXIT:-0} = 1 && ${2:-} = -lt && ! -e "$PHONE/wait-advanced" ]]; then
+		SECONDS=$((SECONDS + 1800))
+		shift; set -- "$SECONDS" "$@"
+		: > "$PHONE/wait-advanced"
+	fi
+	builtin [ "$@"
+}
+sleep() {
+	if [[ ${FUNCNAME[1]:-} = nap && -e "$PHONE/wait-advanced" ]]; then
+		: > "$PHONE/can-return"
+	fi
+	command sleep "$@"
+}
+GATE
+runw_kill "M1_GO=1 BASH_ENV=$W/child-wait-clock" TERM "$P/rt_running"
+check '[ -e "$P/wait-advanced" ] && [ -e "$P/rt_returned" ] && [ "$RC" = 143 ] && vok && ! has "left alone"' "R18f: wrapper gave up during the extended wait (rc $RC): $(last)"
 
 # ==== Sol R11 #1 for the wrapper (R17b): verification beside a competing flash ====
 R4=4444444444444444444444444444444444444444444444444444444444444444
