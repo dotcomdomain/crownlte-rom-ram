@@ -2,11 +2,14 @@
 # Mutation check for modem-m1-run-test.sh: every mutant of modem-m1-run.sh
 # (the M1 wrapper's RECOVERY handling, Sol R3 S10) must make the test FAIL.
 # usage: modem-m1-run-mutants.sh <romram-src> <workdir>
-#   (MUT_WATCHDOG=<seconds>: baseline and per-mutant time limit, default 1200 s)
+#   (MUT_WATCHDOG=<seconds>, 1-86400: the time limit of the baseline and of each mutant, default
+#   1200 s; timeout sends TERM then)
 set -u
 MUT_WATCHDOG=${MUT_WATCHDOG-1200}
-if [[ ! $MUT_WATCHDOG =~ ^0*[123456789][0123456789]*$ ]]; then
-	echo "MUT_WATCHDOG must be a positive integer in seconds" >&2
+# whole seconds, 1 to 86400 (leading zeros dropped), checked before any work
+if [[ $MUT_WATCHDOG =~ ^[0-9]{1,9}$ ]]; then MUT_WATCHDOG=$((10#$MUT_WATCHDOG)); else MUT_WATCHDOG=0; fi
+if [ "$MUT_WATCHDOG" -lt 1 ] || [ "$MUT_WATCHDOG" -gt 86400 ]; then
+	echo "MUT_WATCHDOG must be a whole number of seconds from 1 to 86400" >&2
 	exit 1
 fi
 SRC=$(cd "$1" && pwd); W=$2
@@ -93,16 +96,17 @@ for m in "${MUT[@]}"; do
 	if ! bash -n "$W/m.$n/modem-m1-run.sh" 2>/dev/null; then echo "MUTANT $name: DOES NOT PARSE"; bad=$((bad + 1)); continue; fi
 	echo "$n $name" >> "$W/list"
 done
-# (R18 S110) run JOBS at a time; caught only by a failed check (assertion) or the watchdog;
-# anything else is a harness error
-export W MUT_WATCHDOG
+# (R18 S110) run JOBS at a time; each mutant ends SURVIVED (test passed), ASSERT (a failed check),
+# WATCHDOG (timeout exited 124 or 137) or a harness error; the run passes only if every mutant is
+# ASSERT
+export W
 cut -d' ' -f1 "$W/list" | xargs -P "$JOBS" -I{} bash -c '
-	d="$W/m.$1"; timeout "$MUT_WATCHDOG" bash "$d/modem-m1-run-test.sh" "$d" "$d/t" > "$d/run.log" 2>&1; rc=$?
+	d="$W/m.$1"; timeout "$2" bash "$d/modem-m1-run-test.sh" "$d" "$d/t" > "$d/run.log" 2>&1; rc=$?
 	if [ "$rc" = 0 ]; then c=SURVIVED
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=WATCHDOG
 	elif grep -q "^FAIL \[" "$d/run.log"; then c=ASSERT
 	else c="HARNESS rc $rc"; fi
-	echo "$c" > "$d/class"' _ {}
+	echo "$c" > "$d/class"' _ {} "$MUT_WATCHDOG"
 while read -r k name; do
 	cl=$(cat "$W/m.$k/class" 2>/dev/null)
 	case "$cl" in

@@ -4,19 +4,21 @@
 # The unmutated test must pass first. Mutants run JOBS at a time (default 6); (R17b) each stops at
 # its first failing check (RT_STOP_AT_FAIL).
 # (R18 S110) Each mutant's result is classified: KILLED-ASSERT (a check of the test failed: a
-# "FAIL [" line), KILLED-WATCHDOG (the per-mutant watchdog, MUT_WATCHDOG, default 2400 s,
-# ended the test), SURVIVED (the test passed), HARNESS (the test ended non-zero without a failed
-# check: an ABORT, a crash, a syntax error). Only the first two count as killed; any HARNESS result
-# fails the run. A mutant that does not change its file, or does not parse, is BROKEN (and fails the
-# run as well).
+# "FAIL [" line), KILLED-WATCHDOG (timeout exited 124 or 137: the test was still running after
+# MUT_WATCHDOG seconds, default 2400, when timeout sends TERM), SURVIVED (the test passed), HARNESS
+# (the test ended non-zero without a failed check: an ABORT, a crash, a syntax error). The summary
+# counts the first two as killed, but the run passes (exit 0) only if every mutant is KILLED-ASSERT.
+# A mutant that does not change its file, or does not parse, is BROKEN (and fails the run as well).
 # usage: run-trial-mutants.sh <dir with the scripts and the test> <empty workdir>
 #   (MUT_ONLY="<name> ...": prepare and run only those mutants, for a re-check)
-#   (MUT_WATCHDOG=<seconds>: per-mutant time limit)
-# Prints "run-trial-mutants: <killed>/<total> killed"; exit 1 unless all.
+#   (MUT_WATCHDOG=<seconds>, 1-86400: the time limit of each mutant's test; the baseline run has none)
+# Prints "run-trial-mutants: <killed>/<total> killed"; exit 1 unless all are KILLED-ASSERT.
 set -u
 MUT_WATCHDOG=${MUT_WATCHDOG-2400}
-if [[ ! $MUT_WATCHDOG =~ ^0*[123456789][0123456789]*$ ]]; then
-	echo "MUT_WATCHDOG must be a positive integer in seconds" >&2
+# whole seconds, 1 to 86400 (leading zeros dropped), checked before any work
+if [[ $MUT_WATCHDOG =~ ^[0-9]{1,9}$ ]]; then MUT_WATCHDOG=$((10#$MUT_WATCHDOG)); else MUT_WATCHDOG=0; fi
+if [ "$MUT_WATCHDOG" -lt 1 ] || [ "$MUT_WATCHDOG" -gt 86400 ]; then
+	echo "MUT_WATCHDOG must be a whole number of seconds from 1 to 86400" >&2
 	exit 1
 fi
 SRC=$(cd "$1" && pwd)
@@ -288,14 +290,13 @@ mut op-unscoped-readback-header $O 's/^# The dispatched and start records are re
 mut rt-return-from-capture $R 's#^\[ "\$RDL" -le "\$DL" \] || DL=\$RDL$#:#'
 mut rt-return-from-capture-start $R 's#^RDL=\$((REQ_T0 + SECS#RDL=$((CAPT0 + SECS#'
 # run the prepared mutants, JOBS at a time
-export MUT_WATCHDOG
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
-	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout "$MUT_WATCHDOG" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
+	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout "$3" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
 	if [ "$rc" = 0 ]; then c=SURVIVED
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=KILLED-WATCHDOG
 	elif grep -q "^FAIL \[" "$d/test.log"; then c=KILLED-ASSERT
 	else c=HARNESS; fi
-	echo "$c" > "$d/class"; [ "$c" = KILLED-ASSERT ] || echo "$c $2 (rc $rc): $(tail -2 "$d/test.log" | tr "\n" " " | cut -c1-200)"' _ "$W" {}
+	echo "$c" > "$d/class"; [ "$c" = KILLED-ASSERT ] || echo "$c $2 (rc $rc): $(tail -2 "$d/test.log" | tr "\n" " " | cut -c1-200)"' _ "$W" {} "$MUT_WATCHDOG"
 total=$(wc -l < "$W/list"); ka=0; kw=0; sv=0; hn=0; br=0
 while read -r n rest; do
 	[ "$rest" = broken ] && { br=$((br + 1)); continue; }
