@@ -7,7 +7,7 @@
 set -u
 MUT_WATCHDOG=${MUT_WATCHDOG-1200}
 # whole seconds, 1 to 86400 (leading zeros dropped), checked before any work
-if [[ $MUT_WATCHDOG =~ ^[0-9]{1,9}$ ]]; then MUT_WATCHDOG=$((10#$MUT_WATCHDOG)); else MUT_WATCHDOG=0; fi
+if [[ $MUT_WATCHDOG =~ ^0*([0-9]{1,9})$ ]]; then MUT_WATCHDOG=$((10#${BASH_REMATCH[1]})); else MUT_WATCHDOG=0; fi
 if [ "$MUT_WATCHDOG" -lt 1 ] || [ "$MUT_WATCHDOG" -gt 86400 ]; then
 	echo "MUT_WATCHDOG must be a whole number of seconds from 1 to 86400" >&2
 	exit 1

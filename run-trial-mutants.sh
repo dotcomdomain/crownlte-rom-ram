@@ -4,8 +4,8 @@
 # The unmutated test must pass first. Mutants run JOBS at a time (default 6); (R17b) each stops at
 # its first failing check (RT_STOP_AT_FAIL).
 # (R18 S110) Each mutant's result is classified: KILLED-ASSERT (a check of the test failed: a
-# "FAIL [" line), KILLED-WATCHDOG (timeout exited 124 or 137: the test was still running after
-# MUT_WATCHDOG seconds, default 2400, when timeout sends TERM), SURVIVED (the test passed), HARNESS
+# "FAIL [" line), KILLED-WATCHDOG (the test, run under `timeout MUT_WATCHDOG`, exited 124 or 137;
+# timeout sends TERM after MUT_WATCHDOG seconds, default 2400), SURVIVED (the test passed), HARNESS
 # (the test ended non-zero without a failed check: an ABORT, a crash, a syntax error). The summary
 # counts the first two as killed, but the run passes (exit 0) only if every mutant is KILLED-ASSERT.
 # A mutant that does not change its file, or does not parse, is BROKEN (and fails the run as well).
@@ -16,7 +16,7 @@
 set -u
 MUT_WATCHDOG=${MUT_WATCHDOG-2400}
 # whole seconds, 1 to 86400 (leading zeros dropped), checked before any work
-if [[ $MUT_WATCHDOG =~ ^[0-9]{1,9}$ ]]; then MUT_WATCHDOG=$((10#$MUT_WATCHDOG)); else MUT_WATCHDOG=0; fi
+if [[ $MUT_WATCHDOG =~ ^0*([0-9]{1,9})$ ]]; then MUT_WATCHDOG=$((10#${BASH_REMATCH[1]})); else MUT_WATCHDOG=0; fi
 if [ "$MUT_WATCHDOG" -lt 1 ] || [ "$MUT_WATCHDOG" -gt 86400 ]; then
 	echo "MUT_WATCHDOG must be a whole number of seconds from 1 to 86400" >&2
 	exit 1
