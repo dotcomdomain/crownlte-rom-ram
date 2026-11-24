@@ -4,14 +4,21 @@
 # The unmutated test must pass first. Mutants run JOBS at a time (default 6); (R17b) each stops at
 # its first failing check (RT_STOP_AT_FAIL).
 # (R18 S110) Each mutant's result is classified: KILLED-ASSERT (a check of the test failed: a
-# "FAIL [" line), KILLED-WATCHDOG (the per-mutant watchdog, 2400 s, ended the test), SURVIVED (the
-# test passed), HARNESS (the test ended non-zero without a failed check: an ABORT, a crash, a syntax
-# error). Only the first two count as killed; any HARNESS result fails the run. A mutant that does
-# not change its file, or does not parse, is BROKEN (and fails the run as well).
+# "FAIL [" line), KILLED-WATCHDOG (the per-mutant watchdog, MUT_WATCHDOG, default 2400 s,
+# ended the test), SURVIVED (the test passed), HARNESS (the test ended non-zero without a failed
+# check: an ABORT, a crash, a syntax error). Only the first two count as killed; any HARNESS result
+# fails the run. A mutant that does not change its file, or does not parse, is BROKEN (and fails the
+# run as well).
 # usage: run-trial-mutants.sh <dir with the scripts and the test> <empty workdir>
 #   (MUT_ONLY="<name> ...": prepare and run only those mutants, for a re-check)
+#   (MUT_WATCHDOG=<seconds>: per-mutant time limit)
 # Prints "run-trial-mutants: <killed>/<total> killed"; exit 1 unless all.
 set -u
+MUT_WATCHDOG=${MUT_WATCHDOG-2400}
+if [[ ! $MUT_WATCHDOG =~ ^0*[123456789][0123456789]*$ ]]; then
+	echo "MUT_WATCHDOG must be a positive integer in seconds" >&2
+	exit 1
+fi
 SRC=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
@@ -281,8 +288,9 @@ mut op-unscoped-readback-header $O 's/^# The dispatched and start records are re
 mut rt-return-from-capture $R 's#^\[ "\$RDL" -le "\$DL" \] || DL=\$RDL$#:#'
 mut rt-return-from-capture-start $R 's#^RDL=\$((REQ_T0 + SECS#RDL=$((CAPT0 + SECS#'
 # run the prepared mutants, JOBS at a time
+export MUT_WATCHDOG
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
-	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout 2400 bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
+	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout "$MUT_WATCHDOG" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
 	if [ "$rc" = 0 ]; then c=SURVIVED
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=KILLED-WATCHDOG
 	elif grep -q "^FAIL \[" "$d/test.log"; then c=KILLED-ASSERT

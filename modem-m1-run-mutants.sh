@@ -2,13 +2,19 @@
 # Mutation check for modem-m1-run-test.sh: every mutant of modem-m1-run.sh
 # (the M1 wrapper's RECOVERY handling, Sol R3 S10) must make the test FAIL.
 # usage: modem-m1-run-mutants.sh <romram-src> <workdir>
+#   (MUT_WATCHDOG=<seconds>: baseline and per-mutant time limit, default 1200 s)
 set -u
+MUT_WATCHDOG=${MUT_WATCHDOG-1200}
+if [[ ! $MUT_WATCHDOG =~ ^0*[123456789][0123456789]*$ ]]; then
+	echo "MUT_WATCHDOG must be a positive integer in seconds" >&2
+	exit 1
+fi
 SRC=$(cd "$1" && pwd); W=$2
 mkdir -p "$W/src"
 W=$(cd "$W" && pwd)
 JOBS=${JOBS:-6}
-run() { # $1: dir with modem-m1-run.sh and the test (its log: $1/run.log; the watchdog: 1200 s)
-	timeout 1200 bash "$1/modem-m1-run-test.sh" "$1" "$1/t" > "$1/run.log" 2>&1
+run() { # $1: dir with modem-m1-run.sh and the test (its log: $1/run.log)
+	timeout "$MUT_WATCHDOG" bash "$1/modem-m1-run-test.sh" "$1" "$1/t" > "$1/run.log" 2>&1
 }
 cp "$SRC/modem-m1-run.sh" "$SRC/modem-m1-run-test.sh" "$SRC/modem-m1-make-record.sh" "$SRC/rt-journal.sh" "$SRC/rt-op.sh" "$W/src/"
 run "$W/src" || { echo "baseline FAILS"; cat "$W/src/run.log"; exit 1; }
@@ -89,9 +95,9 @@ for m in "${MUT[@]}"; do
 done
 # (R18 S110) run JOBS at a time; caught only by a failed check (assertion) or the watchdog;
 # anything else is a harness error
-export W
+export W MUT_WATCHDOG
 cut -d' ' -f1 "$W/list" | xargs -P "$JOBS" -I{} bash -c '
-	d="$W/m.$1"; timeout 1200 bash "$d/modem-m1-run-test.sh" "$d" "$d/t" > "$d/run.log" 2>&1; rc=$?
+	d="$W/m.$1"; timeout "$MUT_WATCHDOG" bash "$d/modem-m1-run-test.sh" "$d" "$d/t" > "$d/run.log" 2>&1; rc=$?
 	if [ "$rc" = 0 ]; then c=SURVIVED
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=WATCHDOG
 	elif grep -q "^FAIL \[" "$d/run.log"; then c=ASSERT
