@@ -25,9 +25,13 @@ SRC=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
 JOBS=${JOBS:-6}
-FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh capture-launcher.ps1"
+FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh capture-launcher.ps1 panic-lib.sh panic-e7.pl panic-score.pl panic-ledger.ps1"
+# (panic r8) MUT_TEST_ENV: extra environment for the baseline and every mutant's test, e.g.
+# MUT_TEST_ENV=RT_PANIC_ONLY=1 with MUT_ONLY="<the panic mutants>" (the panic-mode cases only)
+MUT_TEST_ENV=${MUT_TEST_ENV:-}
+[[ $MUT_TEST_ENV =~ ^([A-Z_]+=[A-Za-z0-9_]*( |$))*$ ]] || { echo "MUT_TEST_ENV must be NAME=value words" >&2; exit 1; }
 mkdir -p "$W/baseline"; for f in $FILES; do cp "$SRC/$f" "$W/baseline/"; done
-bash "$W/baseline/run-trial-test.sh" "$W/baseline" "$W/baseline/tw" > "$W/baseline.log" 2>&1 ||
+env $MUT_TEST_ENV bash "$W/baseline/run-trial-test.sh" "$W/baseline" "$W/baseline/tw" > "$W/baseline.log" 2>&1 ||
 	{ echo "baseline FAILS: $(tail -3 "$W/baseline.log" | tr '\n' ' ')"; exit 1; }
 echo "baseline: $(tail -1 "$W/baseline.log")"
 : > "$W/list"
@@ -117,7 +121,7 @@ mut lib-no-second-check $L '/^\t\trtj_hashv "\$RTJ_SLOT"; rh=\$RTJ_HV$/{n;d}'
 mut lib-no-own-read $L 's#^\t\t\[ "\$rh" = "\$want" \] || {.*$#\t\t:#'
 mut lib-unverified-uncertain $L 's#^\t\t\t\t\[ "\$vr" = 1 \] && { RTJ_FAIL=unverified; return 1; }$#\t\t\t\t:#'
 mut lib-ignores-rejected-dispatch $L 's#^\t\t\tdispatched) _rtj_refused "\$op" "\$id" "\$cb" "\$src \$sha" "\$rest" && return 1 ;;$#\t\t\tdispatched) ;;#'
-mut lib-ignores-rejected-reboot $L 's#^\t\t\tdispatched) _rtj_refused "\$op" "\$id" "\$cb" "" "\$rest" && return 1 ;;$#\t\t\tdispatched) ;;#'
+mut lib-ignores-rejected-reboot $L 's#^\t\t\tdispatched) _rtj_refused "\$op" "\$id" "\$cb" "\$xa" "\$rest" && return 1 ;;$#\t\t\tdispatched) ;;#'
 mut lib-no-relaunch $L 's#if \[ "\${_RTJ_RL:-0}" -lt "\$RTJ_RELAUNCH" \]; then#if false; then#'
 mut lib-no-withdraw $L 's#^\trtj_admin withdraw "\$id" "\$cb" || return 1$#\ttrue || return 1#'
 mut lib-admin-short $L 's#^RTJ_ADMINWAIT=\${RTJ_ADMINWAIT:-200}$#RTJ_ADMINWAIT=${RTJ_ADMINWAIT:-5}#'
@@ -289,14 +293,57 @@ mut op-unscoped-readback-header $O 's/^# The dispatched and start records are re
 # ---- (R18f) ----
 mut rt-return-from-capture $R 's#^\[ "\$RDL" -le "\$DL" \] || DL=\$RDL$#:#'
 mut rt-return-from-capture-start $R 's#^RDL=\$((REQ_T0 + SECS#RDL=$((CAPT0 + SECS#'
+# ---- (panic r8) rt-op.sh: the slot check, the E7 boundary, verify's boot line ----
+mut op-panic-no-slot-check $O 's#^\t\t\t\[ "\$hr" = "\$wantr" \] \&\& \[ "\$hb" = "\$wantb" \] || fail slot-check$#\t\t\t:#'
+mut op-panic-boot-not-compared $O 's#\[ "\$hr" = "\$wantr" \] \&\& \[ "\$hb" = "\$wantb" \] || fail slot-check#[ "$hr" = "$wantr" ] || fail slot-check#'
+mut op-panic-boot-cached $O 's#^bootslothash() { HO=; ho=\$(dd if="\$TB" iflag=direct#bootslothash() { HO=; ho=$(dd if="$TB"#'
+mut op-panic-boot-no-flushbufs $O 's#^\t\t\tblockdev --flushbufs "\$TB" 2>/dev/null \&\& bootslothash \&\& hb=\$HO$#\t\t\tbootslothash \&\& hb=$HO#'
+mut op-panic-no-boundary $O 's#^\t\t\tprintf .<5>rt-boundary %s\\n. "\$NONCE" > "\$KMSG" 2>/dev/null || fail boundary$#\t\t\t:#'
+mut op-panic-boundary-unread $O 's#^\t\t\t\[ "\$nb" = 1 \] || fail boundary$#\t\t\t:#'
+mut op-panic-boundary-ge1 $O 's#\[ "\$nb" = 1 \] || fail boundary#[ "$nb" -ge 1 ] || fail boundary#'
+mut op-panic-one-digest $O 's#\[ "\$\#" = 5 \] \&\& is_sha "\$4" \&\& is_sha "\$5" || exit 2#is_sha "$4" || exit 2#'
+mut op-panic-verify-no-boot $O 's#^\tif blockdev --flushbufs "\$TB" 2>/dev/null \&\& bootslothash; then echo "boot \$HO"; else echo "boot unreadable"; fi$#\t:#'
+mut op-panic-verify-boot-is-rec $O 's#then echo "boot \$HO"#then echo "boot $got"#'
+# ---- (panic r8) rt-journal.sh: the BOOT pin, the digests to the reboot op ----
+mut lib-panic-bootpin-ignored $L 's#^\t\tif \[ -n "\${RTJ_BOOTPIN:-}" \] \&\& {#\t\tif false \&\& {#'
+mut lib-panic-reboot-no-digests $L 's#_rtj_launch "\$op \$id \$cb\${xa:+ \$xa}"#_rtj_launch "$op $id $cb"#'
+mut lib-panic-relaunch-no-digests $L 's#_rtj_refused "\$op" "\$id" "\$cb" "\$xa" "\$rest"#_rtj_refused "$op" "$id" "$cb" "" "$rest"#'
+mut lib-panic-verdict-bootbad-msg $L 's#^\tif \[ -z "\$why" \] \&\& \[ "\${RTJ_BOOTBAD:-0}" = 1 \]; then$#\tif false; then#'
+mut lib-panic-restore-rewrites $L 's#^\t\t\[ "\${RTJ_BOOTBAD:-0}" = 1 \] \&\& \[ "\${RTJ_VREC:-}" = "\$RTJ_RESTORE" \] \&\& return 3$#\t\t:#'
+# ---- (panic r8) run-trial.sh: panic mode ----
+mut rt-panic-no-expected $R 's#^  \[ -n "\$EXPH" \] || { log "refused: panic mode needs#  true || { log "refused: panic mode needs#'
+mut rt-panic-no-manifest $R 's#^  pt_check_manifest "\$D/manifest.json" "\$PSTEP" "\$EXPH" || {#  pt_check_manifest "$D/manifest.json" "${PM[step]:-P0a}" "$EXPH" || {#'
+mut rt-panic-no-confirm $R 's#\[\[ ",\${PANIC_CONFIRM:-}," == \*",\$c,"\* \]\] || {#true || {#'
+mut rt-panic-no-artifacts $R 's#^  pt_check_artifacts "\$PT_DAILY" || {#  true || {#'
+mut rt-panic-no-bootpin $R 's#^  RTJ_BOOTPIN=\$PT_DAILY\t.*$#  :#'
+mut rt-panic-no-pack-check $R 's#^  \[ "\$ckrc" = 0 \] || {#  true || {#'
+mut rt-panic-no-reserve $R 's#^  pt_reserve "\$PT_NONCE" "\$EXPH" "\$PSTEP" || {.*$#  :#'
+mut rt-panic-no-postflash-boot $R 's#^\[ -z "\$PSTEP" \] || \[ "\$BH" = "\$PT_DAILY" \] || {#true || {#'
+mut rt-panic-no-a93 $R 's#^  pt_a93_pre || {#  true || {#'
+mut rt-panic-param-e0-unchecked $R 's#\[ "\$((16\#\$PT_E0))" = 0 \] \&\& \[ "\$((16\#\$PT_E2))"#[ "$((16\#$PT_E2))"#'
+mut rt-panic-c0-unchecked $R 's#^  c0=\$(perl "\$TOOLS/panic-e7.pl" baseline "\$D/panic/last_kmsg-before.bin") \&\& \[\[ \$c0 =~ ^c0=(\[0-9\]+)\$ \]\] ||$#  c0=c0=42; [[ $c0 =~ ^c0=([0-9]+)$ ]] ||#'
+mut rt-panic-no-digests $R 's#write \${PSTEP:+"\$H" "\$PT_DAILY"}; RRC=\$?#write; RRC=$?#'
+mut rt-panic-withdrawn-definite $R 's#^  1:cancelled|1:withdrawn|1:rejected-\*) PT_REQ=request;#  1:cancelledX) PT_REQ=request;#'
+mut rt-panic-no-follow-indet $R 's#^    \[ -n "\$PSTEP" \] \&\& pt_follow_6min$#    :#'
+mut rt-panic-no-follow-refused $R 's#^  \[ -n "\$PSTEP" \] \&\& \[ "\$PT_REQ" = request \] \&\& pt_follow_6min$#  :#'
+mut rt-panic-no-wait-extension $R 's#^if \[ -n "\$PSTEP" \]; then PDL=#if false; then PDL=#'
+mut rt-panic-back0-unrecorded $R 's#^\[ "\$back" = 1 \] || { \[ -n "\$PSTEP" \] \&\& pt_fact "\$PF" back 0; #[ "$back" = 1 ] || { #'
+mut rt-panic-no-lastkmsg $R 's#^\[ -n "\$PSTEP" \] \&\& ab 120 shell "su -c .cat /proc/last_kmsg." > "\$D/panic/last_kmsg-after.bin" 2>/dev/null$#:#'
+mut rt-panic-e7-wrong-id $R 's#window "\$D/panic/last_kmsg-after.bin" "\$NR"#window "$D/panic/last_kmsg-after.bin" "$NF"#'
+mut rt-panic-no-score $R 's#^      perl "\$TOOLS/panic-score.pl" "\$D" > "\$RTJ_TMPD/score" 2>\&1$#      :#'
+mut rt-panic-score-after-verdict $R 's#^    cat "\$vf" >\&5$#    cat "$vf" >\&5; [ -s "${RTJ_TMPD:-/nonexistent}/score" ] \&\& cat "$RTJ_TMPD/score" >\&5#'
+mut rt-panic-verified-always $R 's#if \[ "\$vr" = 0 \]; then pt_fact "\$PF" recovery_verified 1; else pt_fact "\$PF" recovery_verified 0; fi#pt_fact "$PF" recovery_verified 1#'
+mut rt-panic-after-boot-unchecked $R 's#if rtj_hashv /dev/block/by-name/BOOT \&\& \[ "\$RTJ_HV" = "\$PT_DAILY" \]; then pt_fact "\$PF" boot_after ok#if true; then pt_fact "$PF" boot_after ok#'
+mut rt-panic-e6-unrecorded $R 's#pt_fact "\$af" e6 "\$v"; pt_fact "\$PF" e6 "\$v"#pt_fact "$af" e6 "$v"#'
+mut rt-panic-no-archive $R 's# supervisor.log panic press.flag; do# supervisor.log; do#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
-	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout "$3" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
+	d="$1/$2"; env $4 RT_STOP_AT_FAIL=1 timeout "$3" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?
 	if [ "$rc" = 0 ]; then c=SURVIVED
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then c=KILLED-WATCHDOG
 	elif grep -q "^FAIL \[" "$d/test.log"; then c=KILLED-ASSERT
 	else c=HARNESS; fi
-	echo "$c" > "$d/class"; [ "$c" = KILLED-ASSERT ] || echo "$c $2 (rc $rc): $(tail -2 "$d/test.log" | tr "\n" " " | cut -c1-200)"' _ "$W" {} "$MUT_WATCHDOG"
+	echo "$c" > "$d/class"; [ "$c" = KILLED-ASSERT ] || echo "$c $2 (rc $rc): $(tail -2 "$d/test.log" | tr "\n" " " | cut -c1-200)"' _ "$W" {} "$MUT_WATCHDOG" "$MUT_TEST_ENV"
 total=$(wc -l < "$W/list"); ka=0; kw=0; sv=0; hn=0; br=0
 while read -r n rest; do
 	[ "$rest" = broken ] && { br=$((br + 1)); continue; }

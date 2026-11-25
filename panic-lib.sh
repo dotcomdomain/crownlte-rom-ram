@@ -1,0 +1,405 @@
+# panic-lib.sh: the PC side of the panic-restart series (design r8; sourced, bash). Used by
+# run-trial.sh in panic mode (--panic-step <S>) and by panic-trial.sh (the in-trial half). The
+# caller defines log(). Nothing here talks to the phone by itself except through the caller's adb
+# function; the pack check talks to gekko over ssh (read-only there, a private temp dir).
+#
+# What lives here (design sections in brackets):
+#   pt_manifest / pt_check_manifest   the pack's manifest.json, bound to the step [A6 S4, A10.2]
+#   pt_check_artifacts                ODIN-ALLOWLIST.txt (pinned by sha256) and both tars it lists,
+#                                     incl. the boot.img -> BOOT mapping state [A3.4 item 4, A10]
+#   pt_check_pack                     check-panic-pack.sh on gekko, pinned by commit and sha256,
+#                                     on a private copy of exactly this pack, with --step [A6]
+#   pt_reserve / pt_ledger            the reservation ledger (panic-ledger.ps1: CreateNew, append
+#                                     with flush) [A8.4]
+#   pt_arm_script / pt_fire_script    the device-side commands, as A3.5 / A8.4 write them
+#   pt_classify_arm / pt_classify_fire  outcomes from the output alone [A8.4]
+#   pt_partitions_ok / pt_usb_ok / pt_mounts_ok / pt_param_parse   the read-only checks [A9.3]
+# PANIC_* variables exist for the host tests (panic-harness-test.sh, run-trial-test.sh) and for
+# a ledger or rollback directory elsewhere; leave them unset on the PC.
+
+PT_STEPS="P0a P0x P0b P8 N1 N2 P1 P4"
+# ODIN-ALLOWLIST.txt is pinned: a change to it (e.g. the boot.img -> BOOT mapping established) is a
+# deliberate, reviewed change of this digest.
+PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-5564f05968276a09956906da14309c588ec71292e90c486e268e1871e0f7e326}	# the draft: daily-boot.tar mapping pending
+# check-panic-pack.sh as reviewed (Sol R10): gekko /mnt/ssd/r13-opus at 6f42e71f7
+PT_CHECKER_COMMIT=6f42e71f7dc6a3c52122fbf2b02c9197181dba9c
+PT_CHECKER_SHA256=7b7c08f030770a830641fb0ac81fb47032a45a56b96519bb94cf88ae3d06a476
+PT_CHECKER_SRC=${PANIC_CHECKER_SRC:-/mnt/ssd/r13-opus}
+# the reviewed S1 waivers the series' packs are built with (pack-panic.py --waive): the cpuidle C2
+# record's INT_MAX restart notifier (lead decision 2026-11-25: it writes only the reserved-RAM C2
+# record and skips on panic). Passed to every check; a change is a reviewed change of this list.
+PT_CHECKER_WAIVE="drivers/cpuidle/cpuidle-exynos9810.c:e9810_restart_nb"
+PT_GEKKO=${PANIC_GEKKO:-root@10.0.1.7}
+PT_SSH=${PANIC_SSH:-ssh}
+PT_ROLLBACK=${PANIC_ROLLBACK:-/c/Users/Patrick/tools/rollback}
+PT_LEDGER=${PANIC_LEDGER_DIR:-/c/Users/Patrick/tools/panic-test-ledger}
+PT_RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
+PT_BRIGHT_MEMBER=${PANIC_BRIGHT_MEMBER_SHA256:-$PT_RESTORE}	# bright-recovery.tar's member (the host test's stand-in)
+# A10.3's 6 min after T_disp (the host test shortens it)
+PT_T6=${PANIC_T6:-360}
+# the phone's UFS LUNs (backup-full 2026-11-05: sda..sde); anything else in /proc/partitions but
+# loop, ram, zram and dm devices refuses (A9.3: no mmcblk, no extra sd*)
+PT_UFS_DISKS="sda sdb sdc sdd sde"
+PT_HEX64='^[0-9a-f]{64}$'
+PT_HEX16='^[0-9a-f]{16}$'
+
+pt_is_step() { [[ " $PT_STEPS " == *" $1 "* ]] && [ -n "$1" ]; }
+# pt_shape <step>: "<dtb_variant> <panic_reset>" the step needs (A10.2 Pack column)
+pt_shape() {
+	case "$1" in
+	P0a|P0x|P8) echo "no-sleep off" ;;
+	P0b|N1|N2|P1) echo "no-sleep on" ;;
+	P4) echo "s2i on" ;;
+	*) return 1 ;;
+	esac
+}
+# pt_planned <step>: the planned writes, one token (the ledger's reservation line, A8.4)
+pt_planned() {
+	case "$1" in
+	P0a) echo "arm" ;;
+	P0x) echo "none" ;;
+	P0b) echo "arm" ;;
+	P8) echo "arm,fire:p1-after-refusal" ;;
+	N1) echo "arm,fire:px,fire:p1" ;;
+	N2) echo "arm,fire:other-nonce-p1" ;;
+	P1) echo "arm,fire:p1" ;;
+	P4) echo "arm,fire:p4" ;;
+	*) return 1 ;;
+	esac
+}
+# pt_other_nonce <nonce>: N2's 16 hex that differ from the nonce in every digit (15 - digit)
+pt_other_nonce() {
+	local n=$1 o= i c
+	for ((i = 0; i < 16; i++)); do c=$((16#${n:i:1})); o+=$(printf '%x' $((15 - c))); done
+	echo "$o"
+}
+
+# ---- the manifest -------------------------------------------------------------------------------
+# pt_manifest <manifest.json>: PM[<key>] for every top-level scalar (string or number) whose value
+# is printable ASCII without tabs; 1 if the file is not one JSON object
+declare -A PM
+pt_manifest() {
+	local k v out
+	PM=()
+	out=$(perl -MJSON::PP -e '
+		local $/; open(my $f, "<:raw", $ARGV[0]) or exit 2; my $t = <$f>;
+		my $j = eval { JSON::PP->new->decode($t) }; ref($j) eq "HASH" or exit 3;
+		for my $k (sort keys %$j) { my $v = $j->{$k}; next if ref $v;
+			next unless defined $v && $k =~ /^[a-z_0-9A-Z]+$/ && $v =~ /^[\x20-\x7e]*$/;
+			print "$k\t$v\n"; }' "$1" 2>/dev/null) || return 1
+	while IFS=$'\t' read -r k v; do PM[$k]=$v; done <<< "$out"
+	return 0
+}
+# pt_check_manifest <manifest.json> <step> <recovery sha256 (this script's own)>: PT_WHY on refusal.
+# Sets PT_NONCE, PT_DAILY, PT_RESET, PT_VARIANT, PT_BANNER, PT_RELEASE, PT_COMMIT, PT_BUILD, PT_SRC,
+# PT_DTBSHA, PT_IMGSHA.
+pt_check_manifest() {
+	local m=$1 st=$2 h=$3 shape ks
+	pt_is_step "$st" || { PT_WHY="'$st' is not a step of this series ($PT_STEPS)"; return 1; }
+	[ -f "$m" ] || { PT_WHY="the pack has no manifest.json"; return 1; }
+	pt_manifest "$m" || { PT_WHY="manifest.json is not one JSON object"; return 1; }
+	# (A6 S4) run-trial.sh refuses a pack without daily_boot_sha256
+	[[ ${PM[daily_boot_sha256]:-} =~ $PT_HEX64 ]] || { PT_WHY="the pack's manifest has no daily_boot_sha256 (64 lowercase hex)"; return 1; }
+	[ "${PM[step]:-}" = "$st" ] || { PT_WHY="the pack was built for step '${PM[step]:-none}', not $st"; return 1; }
+	[ "${PM[recovery_sha256]:-}" = "$h" ] || { PT_WHY="manifest recovery_sha256 '${PM[recovery_sha256]:-none}' is not recovery.img's $h"; return 1; }
+	[[ ${PM[panic_test_nonce]:-} =~ $PT_HEX16 ]] || { PT_WHY="manifest panic_test_nonce is not 16 lowercase hex"; return 1; }
+	[ "${PM[panic_test]:-}" = on ] || { PT_WHY="manifest panic_test is not on"; return 1; }
+	shape=$(pt_shape "$st")
+	[ "${PM[dtb_variant]:-} ${PM[panic_reset]:-}" = "$shape" ] ||
+		{ PT_WHY="manifest dtb_variant/panic_reset '${PM[dtb_variant]:-} ${PM[panic_reset]:-}' is not step $st's '$shape'"; return 1; }
+	[ "${PM[restore_recovery_sha256]:-}" = "$PT_RESTORE" ] || { PT_WHY="manifest restore_recovery_sha256 is not the bright image"; return 1; }
+	for ks in kernel_commit:'^[0-9a-f]{40}$' Image_sha256:"$PT_HEX64" dtb_sha256:"$PT_HEX64" \
+		kernel_build_dir:'^/mnt/ssd/[A-Za-z0-9._/-]+$' kernel_release:'^[A-Za-z0-9._+-]+$' kernel_banner:'^Linux version .+'; do
+		[[ ${PM[${ks%%:*}]:-} =~ ${ks#*:} ]] || { PT_WHY="manifest ${ks%%:*} is missing or malformed"; return 1; }
+	done
+	[[ ${PM[kernel_source]:-} =~ ^(/mnt/ssd/[A-Za-z0-9._/-]+)\ at\ ([0-9a-f]{40})$ ]] && [ "${BASH_REMATCH[2]}" = "${PM[kernel_commit]:-}" ] ||
+		{ PT_WHY="manifest kernel_source is not '<gekko path> at <kernel_commit>'"; return 1; }
+	PT_SRC=${BASH_REMATCH[1]}
+	PT_NONCE=${PM[panic_test_nonce]:-}; PT_DAILY=${PM[daily_boot_sha256]:-}; PT_RESET=${PM[panic_reset]:-}
+	PT_VARIANT=${PM[dtb_variant]:-}; PT_BANNER=${PM[kernel_banner]:-}; PT_RELEASE=${PM[kernel_release]:-}
+	PT_COMMIT=${PM[kernel_commit]:-}; PT_BUILD=${PM[kernel_build_dir]:-}; PT_DTBSHA=${PM[dtb_sha256]:-}; PT_IMGSHA=${PM[Image_sha256]:-}
+	return 0
+}
+
+# ---- ODIN-ALLOWLIST.txt and the two tars (A3.4 item 4, A10 preflight) ----------------------------
+# Format (one archive per line, '#' comments): <name> <tar sha256> <member> <member bytes>
+# <member sha256> <partition> <mapping established|pending>. Exactly bright-recovery.tar
+# (recovery.img -> RECOVERY, the bright image) and daily-boot.tar (boot.img -> BOOT).
+# pt_allow_line <file> <name>: AL_* fields of that entry (exactly one line)
+pt_allow_line() {
+	local f=$1 want=$2 n=0 a b c d e g h x
+	AL_TAR=; AL_MEMBER=; AL_BYTES=; AL_MSHA=; AL_PART=; AL_MAP=
+	while read -r a b c d e g h x; do
+		case "$a" in ''|'#'*) continue ;; esac
+		[ "$a" = "$want" ] || continue
+		n=$((n + 1)); [ -z "$x" ] || return 1
+		AL_TAR=$b; AL_MEMBER=$c; AL_BYTES=$d; AL_MSHA=$e; AL_PART=$g; AL_MAP=$h
+	done < "$f"
+	[ "$n" = 1 ] && [[ $AL_TAR =~ $PT_HEX64 ]] && [[ $AL_MSHA =~ $PT_HEX64 ]] && [[ $AL_BYTES =~ ^[1-9][0-9]*$ ]] &&
+		[[ $AL_MEMBER =~ ^[a-z0-9._-]+$ ]] && { [ "$AL_MAP" = established ] || [ "$AL_MAP" = pending ]; }
+}
+# pt_tar_ok <tar> : the tar's sha256 is AL_TAR, it holds exactly one member, AL_MEMBER, a regular
+# file of AL_BYTES bytes whose sha256 is AL_MSHA
+pt_tar_ok() {
+	local t=$1 h l n=0 nm sz
+	h=$(sha256sum < "$t" 2>/dev/null | cut -c1-64); [ "$h" = "$AL_TAR" ] || { PT_WHY="$t has sha256 '${h:-unreadable}', not the allowlisted $AL_TAR"; return 1; }
+	l=$(tar -tvf "$t" 2>/dev/null) || { PT_WHY="$t cannot be listed"; return 1; }
+	while read -r perm own sz rest; do
+		n=$((n + 1)); nm=${rest##* }
+		[ "${perm:0:1}" = - ] && [ "$nm" = "$AL_MEMBER" ] && [ "$sz" = "$AL_BYTES" ] || { PT_WHY="$t member '$nm' ($perm, $sz bytes) is not $AL_MEMBER ($AL_BYTES bytes)"; return 1; }
+	done <<< "$l"
+	[ "$n" = 1 ] || { PT_WHY="$t holds $n members, not exactly one"; return 1; }
+	h=$(tar -xOf "$t" "$AL_MEMBER" 2>/dev/null | sha256sum | cut -c1-64)
+	[ "$h" = "$AL_MSHA" ] || { PT_WHY="$t member $AL_MEMBER has sha256 '$h', not $AL_MSHA"; return 1; }
+}
+# pt_check_artifacts <daily boot sha256>: refuses while ODIN-ALLOWLIST.txt or either tar is
+# missing or fails its hash, or while the boot.img -> BOOT mapping is not established
+pt_check_artifacts() {
+	local daily=$1 al=$PT_ROLLBACK/ODIN-ALLOWLIST.txt h
+	[ -f "$al" ] || { PT_WHY="$al is missing (A10 preflight)"; return 1; }
+	h=$(sha256sum < "$al" | cut -c1-64)
+	[ "$h" = "$PT_ALLOWLIST_SHA256" ] || { PT_WHY="$al has sha256 $h, not the pinned $PT_ALLOWLIST_SHA256"; return 1; }
+	pt_allow_line "$al" bright-recovery.tar || { PT_WHY="$al has no single well-formed bright-recovery.tar line"; return 1; }
+	[ "$AL_MEMBER $AL_PART $AL_MSHA $AL_MAP" = "recovery.img RECOVERY $PT_BRIGHT_MEMBER established" ] ||
+		{ PT_WHY="$al: bright-recovery.tar is not recovery.img -> RECOVERY (the bright image, mapping established)"; return 1; }
+	[ -f "$PT_ROLLBACK/bright-recovery.tar" ] || { PT_WHY="$PT_ROLLBACK/bright-recovery.tar is missing"; return 1; }
+	pt_tar_ok "$PT_ROLLBACK/bright-recovery.tar" || return 1
+	pt_allow_line "$al" daily-boot.tar || { PT_WHY="$al has no single well-formed daily-boot.tar line"; return 1; }
+	[ "$AL_MEMBER $AL_PART $AL_MSHA" = "boot.img BOOT $daily" ] ||
+		{ PT_WHY="$al: daily-boot.tar is not boot.img -> BOOT with the pack's daily_boot_sha256 $daily"; return 1; }
+	[ -f "$PT_ROLLBACK/daily-boot.tar" ] || { PT_WHY="$PT_ROLLBACK/daily-boot.tar is missing (A10 preflight)"; return 1; }
+	pt_tar_ok "$PT_ROLLBACK/daily-boot.tar" || return 1
+	[ "$AL_MAP" = established ] || { PT_WHY="the boot.img -> BOOT mapping of daily-boot.tar is not established (A10 preflight: P0a does not start)"; return 1; }
+	return 0
+}
+
+# ---- check-panic-pack.sh on gekko (A6; --step = the step named on the command line) ---------------
+# The remote side: a private dir under /dev/shm, this pack's recovery.img and manifest.json (from the
+# PC: the bytes that will be flashed), an empty-file copy of the PC ledger, the DTB taken from the
+# loader by the manifest's dtb_sha256 (exactly one match), the checker from git at the pinned commit
+# and checked by sha256. Removed on every exit.
+PT_REMOTE='set -u
+step=$1; exp=$2; build=$3; src=$4; commit=$5; dtbsha=$6; ccommit=$7; csha=$8; csrc=$9; wa=()
+for x in ${10:-}; do case "$x" in *[!A-Za-z0-9._/:-]*|*..*) echo "ERROR waiver $x"; exit 2 ;; esac; wa+=(--waive "$x"); done
+for x in "$build" "$src" "$csrc"; do case "$x" in /mnt/ssd/*) ;; *) echo "ERROR path $x"; exit 2 ;; esac
+	case "$x" in *[!A-Za-z0-9._/-]*|*..*) echo "ERROR path $x"; exit 2 ;; esac; done
+umask 077
+d=$(mktemp -d /dev/shm/panic-check.XXXXXXXX) || { echo "ERROR no private dir"; exit 2; }
+case "$d" in /dev/shm/panic-check.????????) ;; *) echo "ERROR private dir $d"; exit 2 ;; esac
+trap "rm -rf -- \"$d\"" EXIT
+mkdir "$d/in" "$d/pack" || exit 2
+tar -xf - -C "$d/in" --no-same-owner || { echo "ERROR input"; exit 2; }
+[ -f "$d/in/pack/recovery.img" ] && [ -f "$d/in/pack/manifest.json" ] && [ -d "$d/in/ledger" ] || { echo "ERROR input layout"; exit 2; }
+mv "$d/in/pack/recovery.img" "$d/in/pack/manifest.json" "$d/pack/" && mv "$d/in/ledger" "$d/ledger" || exit 2
+python3 -I - "$d/pack/recovery.img" "$dtbsha" "$d/dtb.dtb" <<"PY" || { echo "ERROR no single DTB with the manifest dtb_sha256 in recovery.img"; exit 2; }
+import hashlib, struct, sys
+b = open(sys.argv[1], "rb").read(); hit = []; i = b.find(b"\xd0\x0d\xfe\xed")
+while i >= 0:
+    if i + 8 <= len(b):
+        n = struct.unpack(">I", b[i + 4:i + 8])[0]
+        if 40 <= n <= len(b) - i and hashlib.sha256(b[i:i + n]).hexdigest() == sys.argv[2]:
+            hit.append(b[i:i + n])
+    i = b.find(b"\xd0\x0d\xfe\xed", i + 1)
+if len(hit) != 1: sys.exit(1)
+open(sys.argv[3], "xb").write(hit[0])
+PY
+git -C "$csrc" show "$ccommit:Documentation/crownlte/check-panic-pack.sh" > "$d/check-panic-pack.sh" || { echo "ERROR checker"; exit 2; }
+h=$(sha256sum < "$d/check-panic-pack.sh" | cut -c1-64)
+[ "$h" = "$csha" ] || { echo "ERROR checker sha256 $h"; exit 2; }
+sh "$d/check-panic-pack.sh" --mode trial --image "$build/arch/arm64/boot/Image" --dtb "$d/dtb.dtb" \
+	--src "$src" --commit "$commit" --vmlinux "$build/vmlinux" --ledger-dir "$d/ledger" \
+	--pack "$d/pack" --expect-recovery-sha256 "$exp" --step "$step" "${wa[@]}"
+rc=$?
+echo "@checker-rc $rc"
+exit $rc'
+# pt_check_pack <trial dir> <step> <recovery sha256> <log file>: 0 only for the checker's exit 0
+# with a "RESULT" line and no FAIL line. The ledger's file names go as empty files.
+pt_check_pack() {
+	local d=$1 st=$2 exp=$3 lf=$4 s rc f
+	s=$(mktemp -d "${TMPDIR:-/tmp}/pt-pack.XXXXXXXX") || { PT_WHY="no private temp directory"; return 1; }
+	mkdir "$s/pack" "$s/ledger" && cp "$d/recovery.img" "$d/manifest.json" "$s/pack/" ||
+		{ rm -rf "$s"; PT_WHY="the pack could not be staged for the check"; return 1; }
+	for f in "$PT_LEDGER"/*; do [ -f "$f" ] && : > "$s/ledger/${f##*/}"; done
+	tar -cf "$s/in.tar" -C "$s" pack ledger || { rm -rf "$s"; PT_WHY="the check input could not be packed"; return 1; }
+	timeout -k 10 1200 "$PT_SSH" -o BatchMode=yes "$PT_GEKKO" "bash -c \"\$(echo $(printf %s "$PT_REMOTE" | base64 -w0) | base64 -d)\" panic-check $(printf '%q ' \
+		"$st" "$exp" "$PT_BUILD" "$PT_SRC" "$PT_COMMIT" "$PT_DTBSHA" "$PT_CHECKER_COMMIT" "$PT_CHECKER_SHA256" "$PT_CHECKER_SRC" "$PT_CHECKER_WAIVE")" \
+		< "$s/in.tar" > "$lf" 2>&1 7>&-
+	rc=$?
+	rm -rf "$s"
+	tr -d '\r' < "$lf" > "$lf.n" 2>/dev/null && mv "$lf.n" "$lf"
+	if [ "$rc" = 0 ] && grep -q '^@checker-rc 0$' "$lf" && grep -q '^RESULT' "$lf" && ! grep -q '^FAIL' "$lf"; then return 0; fi
+	PT_WHY="check-panic-pack.sh --step $st on gekko did not pass (exit $rc; $(grep -c '^FAIL' "$lf") FAIL lines; $(grep -m1 '^ERROR' "$lf")): see $lf"
+	return 1
+}
+
+# ---- the reservation ledger (A8.4) -------------------------------------------------------------
+# panic-ledger.ps1 (beside this file) does the file work: reserve = [IO.File]::Open(<dir>\<nonce>,
+# CreateNew), append = an existing file only; each write flushed to disk and read back. The PC
+# ledger directory is never created here.
+pt_ps_ledger() { # <reserve|append> <nonce> <line>
+	local o rc
+	o=$("$PT_PSH" -NoProfile -ExecutionPolicy Bypass -File "$("$PT_CYG" -w "$PT_TOOLS/panic-ledger.ps1")" -Action "$1" \
+		-Dir "$("$PT_CYG" -w "$PT_LEDGER")" -Nonce "$2" -Line "$3" 2>&1 7>&-); rc=$?
+	o=${o//$'\r'/}
+	[ "$rc" = 0 ] && [ "${o##*$'\n'}" = ok ] || { PT_WHY="panic-ledger.ps1 $1 failed (rc $rc: ${o##*$'\n'})"; return 1; }
+	# read back from here too: the file holds the line as its last line
+	[ "$(tail -n 1 "$PT_LEDGER/$2" 2>/dev/null | tr -d '\r')" = "$3" ] || { PT_WHY="the ledger line for $2 does not read back"; return 1; }
+}
+pt_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+# pt_reserve <nonce> <pack sha256> <step>: the reservation, before any write for the pack
+pt_reserve() {
+	[ -d "$PT_LEDGER" ] || { PT_WHY="the ledger directory $PT_LEDGER does not exist (it is created once by hand, INSTALL.md)"; return 1; }
+	[ -e "$PT_LEDGER/$1" ] && { PT_WHY="nonce $1 is already reserved in $PT_LEDGER: a new attempt needs a new pack"; return 1; }
+	pt_ps_ledger reserve "$1" "$(pt_utc) $2 $1 $3 $(pt_planned "$3")"
+}
+# pt_ledger <nonce> <words...>: one more line, "<UTC> <words>"
+pt_ledger() { local n=$1; shift; pt_ps_ledger append "$n" "$(pt_utc) $*"; }
+
+# ---- device-side commands (A3.5, A8.4); PT_ROOT prefixes the device paths for the host tests ------
+PT_ROOT=${PANIC_DEVROOT:-}
+PT_PSH=${PT_PSH:-${PSH:-powershell.exe}}; PT_CYG=${PT_CYG:-${CYG:-cygpath}}; PT_TOOLS=${PT_TOOLS:-${TOOLS:-.}}
+# slot_sha <PARTNAME>: the sha256 of the whole partition named so in exactly one
+# /sys/class/block/*/uevent; O_DIRECT if dd takes it; non-zero unless the byte count dd reports is
+# the partition size and every stage succeeded. dd's statistics (stderr) and the digest are captured
+# in a fixed order: the inner substitution holds only sha256sum's output and ends after the whole
+# pipeline (dd's statistics are already written to the outer capture by then), the digest follows as
+# "H <sha256>" (one shared pipe interleaved them: seen on Git Bash, possible on the phone)
+pt_slot_sha_fn() {
+	cat <<EOF
+slot_sha() { n=0; dn=; sd=; for u in $PT_ROOT/sys/class/block/*/uevent; do grep -qx "PARTNAME=\$1" "\$u" 2>/dev/null || continue; n=\$((n + 1)); dn=\$(grep '^DEVNAME=' "\$u"); dn=\${dn#DEVNAME=}; sd=\${u%/uevent}; done; [ "\$n" = 1 ] && [ -n "\$dn" ] || return 1; case "\$dn" in *[!a-z0-9]*) return 1 ;; esac; dev=$PT_ROOT/dev/block/\$dn; [ -e "\$dev" ] || return 1; sz=\$(cat "\$sd/size") || return 1; case "\$sz" in ''|*[!0-9]*) return 1 ;; esac; want=\$((sz * 512)); fl=; dd if="\$dev" of=/dev/null bs=4096 count=1 iflag=direct 2>/dev/null && fl=iflag=direct; o=\$( { hs=\$(dd if="\$dev" bs=1048576 \$fl 2>&3 | sha256sum) || exit 1; printf 'H %s\n' "\$hs"; } 3>&1 ) || return 1; h=\$(printf '%s\n' "\$o" | grep -E '^H [0-9a-f]{64}( |\$)'); c=\$(printf '%s\n' "\$o" | grep -E '^[0-9]+ bytes'); [ "\$(printf '%s\n' "\$h" | grep -c .)" = 1 ] && [ "\$(printf '%s\n' "\$c" | grep -c .)" = 1 ] || return 1; c=\${c%% *}; [ "\$c" = "\$want" ] || return 1; h=\${h#H }; echo "\${h%% *}"; }
+EOF
+}
+# pt_arm_script <boot_id> <setup line> <token> <daily_boot_sha256> <recovery_sha256>: the A3.5 arm
+# command, verbatim but for the values and slot_sha
+pt_arm_script() {
+	local b=$1 sl=$2 t=$3 db=$4 rs=$5
+	printf '%s; ' '(set -o pipefail) 2>/dev/null && set -o pipefail'	# mksh has it; a shell without it must not exit here
+	pt_slot_sha_fn | tr '\n' ' '
+	printf '; '
+	cat <<EOF | tr '\n' ' '
+b=\$(cat $PT_ROOT/proc/sys/kernel/random/boot_id);
+[ "\$b" = "$b" ] || { echo "arm: boot mismatch"; exit 90; };
+d=\$(dmesg);
+n=\$(printf '%s\n' "\$d" | grep -cE 'trial panic reset: (standby|not ready: .*) token [0-9a-f]{16}\$');
+m=\$(printf '%s\n' "\$d" | grep -cE 'trial panic reset: $sl token $t\$');
+[ "\$n" = 1 ] && [ "\$m" = 1 ] || { echo "arm: token mismatch \$n \$m"; exit 91; };
+hb=\$(slot_sha BOOT) || { echo "arm: BOOT read failed"; exit 94; };
+hr=\$(slot_sha RECOVERY) || { echo "arm: RECOVERY read failed"; exit 94; };
+[ "\$hb" = "$db" ] || { echo "arm: BOOT mismatch"; exit 92; };
+[ "\$hr" = "$rs" ] || { echo "arm: RECOVERY mismatch"; exit 93; };
+echo "arm: writing";
+printf '%s' "$t" > $PT_ROOT/sys/kernel/crownlte_trial_panic_reset/arm; echo "arm: rc=\$?";
+dmesg | grep 'trial panic reset: ' | tail -n 3
+EOF
+}
+# pt_fire_script <boot_id> <payload>: one write (A8.4)
+pt_fire_script() {
+	cat <<EOF | tr '\n' ' '
+b=\$(cat $PT_ROOT/proc/sys/kernel/random/boot_id);
+[ "\$b" = "$1" ] || { echo "pt: boot mismatch"; exit 90; };
+printf '%s' "$2" > $PT_ROOT/sys/kernel/crownlte_panic_test/fire; echo "pt: rc=\$?";
+dmesg | grep 'panic-test: ' | tail -n 3
+EOF
+}
+# the fixed errno table (A8.4): the shell's error text that must match the kernel's returned value
+pt_errno_text() {
+	case "$1" in
+	22) echo "Invalid argument" ;; 13) echo "Permission denied" ;; 114) echo "Operation already in progress" ;;
+	19) echo "No such device" ;; 125) echo "Operation canceled" ;; 16) echo "Device or resource busy" ;;
+	11) echo "Try again" ;; 5) echo "I/O error" ;; 1) echo "Operation not permitted" ;;
+	*) return 1 ;;
+	esac
+}
+# _pt_lines <file>: its lines, CR removed
+_pt_lines() { tr -d '\r' < "$1" 2>/dev/null; }
+# pt_classify_arm <stdout file> <stderr file> <token>: PT_OUT = armed | refused | unknown |
+# not-sent; PT_ERRNO (refused), PT_WHYK (the kernel's reason), PT_CODE (not-sent: 90-94)
+pt_classify_arm() {
+	local o e t=$3 l rc= k= kw= code= wr=0 ar=0 text
+	PT_OUT=unknown; PT_ERRNO=; PT_WHYK=; PT_CODE=
+	o=$(_pt_lines "$1"); e=$(_pt_lines "$2")
+	while IFS= read -r l; do
+		case "$l" in
+		"arm: boot mismatch") code=90 ;;
+		"arm: token mismatch "*) code=91 ;;
+		"arm: BOOT read failed"|"arm: RECOVERY read failed") code=94 ;;
+		"arm: BOOT mismatch") code=92 ;;
+		"arm: RECOVERY mismatch") code=93 ;;
+		"arm: writing") wr=1 ;;
+		"arm: rc="*) rc=${l#arm: rc=} ;;
+		esac
+		[[ $l =~ trial\ panic\ reset:\ armed\ token\ ([0-9a-f]{16})$ ]] && [ "${BASH_REMATCH[1]}" = "$t" ] && ar=1
+		[[ $l =~ trial\ panic\ reset:\ arm\ refused:\ (.+)\ \((-[0-9]+)\)$ ]] && { kw=${BASH_REMATCH[1]}; k=${BASH_REMATCH[2]#-}; }
+	done <<< "$o"
+	if [ -n "$code" ] && [ "$wr" = 0 ] && [ -z "$rc" ]; then PT_OUT=not-sent; PT_CODE=$code; return 0; fi
+	[ "$wr" = 1 ] && [ -z "$code" ] || return 0
+	if [ "$rc" = 0 ] && [ "$ar" = 1 ] && [ -z "$k" ]; then PT_OUT=armed; return 0; fi
+	if [[ $rc =~ ^[1-9][0-9]*$ ]] && [ -n "$k" ] && [ "$ar" = 0 ] && text=$(pt_errno_text "$k") && [[ $e == *"$text"* ]]; then
+		PT_OUT=refused; PT_ERRNO=$k; PT_WHYK=$kw
+	fi
+	return 0
+}
+# pt_classify_fire <stdout file> <stderr file>: PT_OUT = errno | not-sent | none (no confirmation:
+# no rc line, e.g. the transport was lost) | unknown (an rc line but no matching kernel value and
+# shell text); PT_ERRNO, PT_WHYK (the kernel's reason, or "p4 store returns")
+pt_classify_fire() {
+	local o e l rc= k= kw= nb=0 text
+	PT_OUT=none; PT_ERRNO=; PT_WHYK=; PT_CODE=
+	o=$(_pt_lines "$1"); e=$(_pt_lines "$2")
+	while IFS= read -r l; do
+		case "$l" in "pt: boot mismatch") nb=1 ;; "pt: rc="*) rc=${l#pt: rc=} ;; esac
+		[[ $l =~ panic-test:\ refused:\ (.+)\ \((-[0-9]+)\)$ ]] && { kw=${BASH_REMATCH[1]}; k=${BASH_REMATCH[2]#-}; }
+		[[ $l =~ panic-test:\ p4\ store\ returns\ \((-[0-9]+)\)$ ]] && { kw="p4 store returns"; k=${BASH_REMATCH[1]#-}; }
+	done <<< "$o"
+	if [ "$nb" = 1 ] && [ -z "$rc" ]; then PT_OUT=not-sent; PT_CODE=90; return 0; fi
+	[ -n "$rc" ] || return 0
+	PT_OUT=unknown
+	if [[ $rc =~ ^[1-9][0-9]*$ ]] && [ "$nb" = 0 ] && [ -n "$k" ] && text=$(pt_errno_text "$k") && [[ $e == *"$text"* ]]; then
+		PT_OUT=errno; PT_ERRNO=$k; PT_WHYK=$kw
+	fi
+	return 0
+}
+
+# ---- read-only checks (A9.3) ----------------------------------------------------------------------
+# pt_partitions_ok <file with /proc/partitions>: only the UFS LUNs (and their partitions), loop,
+# ram, zram and dm devices; at least sda
+pt_partitions_ok() {
+	local maj min blk name seen=0 dsk
+	while read -r maj min blk name; do
+		[[ $maj =~ ^[0-9]+$ ]] || continue
+		case "$name" in
+		loop[0-9]*|ram[0-9]*|zram[0-9]*|dm-[0-9]*) continue ;;
+		sd[a-z]|sd[a-z][0-9]*) dsk=${name:0:3}; [[ " $PT_UFS_DISKS " == *" $dsk "* ]] || { PT_WHY="/proc/partitions shows $name (not a UFS LUN of this phone)"; return 1; }; seen=1 ;;
+		*) PT_WHY="/proc/partitions shows $name (only the UFS LUNs may be present)"; return 1 ;;
+		esac
+	done < "$1"
+	[ "$seen" = 1 ] || { PT_WHY="/proc/partitions shows no UFS LUN (unreadable?)"; return 1; }
+}
+# pt_usb_ok <file with the listing of the usb-storage and uas driver directories>: no interface bound
+pt_usb_ok() {
+	local l
+	while IFS= read -r l; do l=${l%$'\r'}; [[ $l =~ (^|[[:space:]])[0-9]+-[0-9.]+:[0-9]+\.[0-9]+($|[[:space:]]) ]] && { PT_WHY="a USB interface is bound to usb-storage or uas ($l)"; return 1; }; done < "$1"
+	return 0
+}
+# pt_mounts_ok <file with /proc/mounts>: no block device mounted read-write
+pt_mounts_ok() {
+	local dev mp fs opt rest
+	while read -r dev mp fs opt rest; do
+		case "$dev" in /dev/block/*|/dev/sd*|/dev/mmcblk*|/dev/dm-*|/dev/mapper/*) ;; *) continue ;; esac
+		case ",$opt," in *,rw,*) PT_WHY="$dev is mounted read-write on $mp"; return 1 ;; esac
+	done < "$1"
+	return 0
+}
+# pt_param_parse <od output (29 words, hex)>: PT_E0 PT_E2 PT_E4 PT_E28 (as hex words); 1 unless
+# exactly 29 8-digit hex words
+pt_param_parse() {
+	local -a w
+	read -r -a w <<< "$(tr -d '\r' <<< "$1" | tr '\n' ' ')"
+	[ "${#w[@]}" = 29 ] || return 1
+	local x; for x in "${w[@]}"; do [[ $x =~ ^[0-9a-f]{8}$ ]] || return 1; done
+	PT_E0=${w[0]:-}; PT_E2=${w[2]:-}; PT_E4=${w[4]:-}; PT_E28=${w[28]:-}
+}
+# PT_PARAM_CMD: on 4.9 (root), PARAM's adv-env.img int array at offset 0x400, words 0..28 only
+PT_PARAM_CMD="tar -xOf /dev/block/by-name/PARAM adv-env.img | od -An -tx4 -v -j 1024 -N 116"
+# pt_fact <file> <key> <value>: one fact line (the scorer takes the last line of a key)
+pt_fact() { printf '%s=%s\n' "$2" "$3" >> "$1"; }

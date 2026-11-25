@@ -35,6 +35,28 @@
 # persist.vendor.recovery_update=true), is checked off in the preflight (read only), and the run
 # refuses while it is enabled.
 #
+# PANIC MODE (design r8, panic-restart series): run-trial.sh --panic-step <S> <trial-dir> <secs>
+# <capture> <expected recovery.img sha256>, S one of P0a P0x P0b P8 N1 N2 P1 P4 (panic-lib.sh holds
+# the series' rules). Everything above still holds; in addition, before anything touches the phone:
+# the expected digest is required and must be the manifest's recovery_sha256; the manifest must be
+# step S's (shape, nonce) and carry daily_boot_sha256 (A6 S4); ODIN-ALLOWLIST.txt (pinned) and both
+# tars must be present and match it, with the boot.img -> BOOT mapping established (A10
+# preflight); PANIC_CONFIRM must name A0-accepted, owner-present and nothing-attached (the operator
+# asked the owner: A0, A9.3); the ledger directory must exist. After the owner lock:
+# check-panic-pack.sh runs on gekko on this very pack with --step S (pinned commit and digest) and
+# must pass; BOOT is pinned to daily_boot_sha256 in every fenced verification (rtj_verify: the
+# preflight, the flash's own verification, the final verdict) and checked again after the flash;
+# the nonce is reserved (panic-ledger.ps1, CreateNew) before the push; right before the reboot
+# request the A9.3 checks run on 4.9 (partitions, usb-storage/uas, PARAM env[0,2,4,0x1c], E7
+# baseline C0 from /proc/last_kmsg); T_disp is taken; rt-op.sh exec reboot-recovery carries both
+# digests (the slot check and the E7 boundary under its lock). The in-trial half (binding, arm,
+# writes) is panic-trial.sh, started by the operator at "capture ... + reboot recovery". The
+# return wait covers T_disp + 6 min (P0x: + 21 min). After the return: last_kmsg (E7) is saved
+# first beside the pmsg (E2), then the A9.3 after-checks (battery, RTC, PARAM env[0] = E6, BOOT);
+# panic-e7.pl evaluates the window and panic-score.pl prints RETURNED and CAUSE before the final
+# verdict (still last). A reboot request that stays on boot BOOT0 is followed until T_disp + 6 min
+# (A10.3 row 1a) before the usual exit 3. Facts: <trial-dir>/panic/facts.txt.
+#
 # Exit status (the run sheets and modem-m1-run.sh rely on these):
 #   0  the trial ran (a confirmed new 4.9 boot after the reboot, launch evidence in this attempt's
 #      capture) AND the final verdict verified RECOVERY
@@ -101,6 +123,12 @@ LAUNCHER_SHA=5b9b0ca8ce499e08f2493125bb3b43b46d5f03d581f742919b26071468d2d638	# 
 # The phone by its USB serial: another adb device (an emulator, the NCM link of a trial) must never
 # receive these commands or make them fail with "more than one device".
 export ANDROID_SERIAL=${ANDROID_SERIAL:-PHONE_SERIAL}
+# (panic r8) --panic-step <S>: one run of the panic-restart series (A10.2 step S); see PANIC MODE
+PSTEP=
+if [ "${1:-}" = --panic-step ]; then
+  [ "$#" -ge 3 ] || { echo "refused: --panic-step <step> <trial-dir> ..."; exit 1; }
+  PSTEP=$2; shift 2
+fi
 D=$1; SECS=${2:-180}; CAP=${3:-$D/ready-capture.ps1}
 RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 # (R18) log() writes to fd 5, this script's own stdout saved at its start: a message from a signal
@@ -130,6 +158,25 @@ if [ -n "$EXPH" ]; then
   [[ $EXPH =~ ^[0-9a-f]{64}$ ]] || { log "refused: the expected recovery.img sha256 '$EXPH' is not 64 hex digits"; exit 1; }
   [ "$H" = "$EXPH" ] || { log "refused: recovery.img has sha256 '$H', not the expected $EXPH"; exit 1; }
   log "recovery.img is the expected image ($EXPH)"
+fi
+# (panic r8) PANIC MODE preflight on the PC, before anything touches the phone
+PT_RESERVED=0; PF=; T_DISP=; PT_REQ=
+if [ -n "$PSTEP" ]; then
+  [ -f "$TOOLS/panic-lib.sh" ] && [ -f "$TOOLS/panic-e7.pl" ] && [ -f "$TOOLS/panic-score.pl" ] && [ -f "$TOOLS/panic-ledger.ps1" ] ||
+    { log "refused: panic-lib.sh / panic-e7.pl / panic-score.pl / panic-ledger.ps1 missing in $TOOLS"; exit 1; }
+  PT_PSH=$PSH; PT_CYG=$CYG; PT_TOOLS=$TOOLS
+  . "$TOOLS/panic-lib.sh"
+  [ -n "$EXPH" ] || { log "refused: panic mode needs the expected recovery.img sha256 (4th argument or EXPECT_IMG_SHA256): the manifest's recovery_sha256 (A6 S4)"; exit 1; }
+  pt_check_manifest "$D/manifest.json" "$PSTEP" "$EXPH" || { log "refused: $PT_WHY"; exit 1; }
+  log "panic step $PSTEP: pack nonce $PT_NONCE, $PT_VARIANT, panic_reset $PT_RESET, daily BOOT $PT_DAILY"
+  for c in A0-accepted owner-present nothing-attached; do
+    [[ ",${PANIC_CONFIRM:-}," == *",$c,"* ]] || { log "refused: PANIC_CONFIRM does not name $c (ask the owner: A0 statement accepted, present, no USB stick or card attached)"; exit 1; }
+  done
+  pt_check_artifacts "$PT_DAILY" || { log "refused: $PT_WHY"; exit 1; }
+  log "panic preflight: ODIN-ALLOWLIST.txt pinned, bright-recovery.tar and daily-boot.tar match it, boot.img -> BOOT mapping established"
+  [ -d "$PT_LEDGER" ] || { log "refused: the ledger directory $PT_LEDGER does not exist (created once by hand: INSTALL.md)"; exit 1; }
+  [ -e "$PT_LEDGER/$PT_NONCE" ] && { log "refused: nonce $PT_NONCE is already reserved: a new attempt needs a new pack"; exit 1; }
+  RTJ_BOOTPIN=$PT_DAILY	# every fenced verification pins BOOT too (rt-journal.sh rtj_verify)
 fi
 EXPC=${EXPECT_CAP_SHA256:-}; EXPC=${EXPC,,}
 [ -z "$EXPC" ] || [[ $EXPC =~ ^[0-9a-f]{64}$ ]] || { log "refused: EXPECT_CAP_SHA256 '$EXPC' is not 64 hex digits"; exit 1; }
@@ -365,6 +412,12 @@ on_exit() {
     _rtj_tmp; vf=$RTJ_TMPD/verdict; : > "$vf"
     if [ "$REQ" = 1 ]; then LOGF=$vf rtj_verdict "$(handoff)"; else LOGF=$vf rtj_verdict; fi
     vr=$?
+    if [ -n "$PSTEP" ] && [ "$PT_RESERVED" = 1 ]; then
+      # (panic r8 A10.2, A10.3) RETURNED and CAUSE, before the final verdict (which stays last)
+      if [ "$vr" = 0 ]; then pt_fact "$PF" recovery_verified 1; else pt_fact "$PF" recovery_verified 0; fi
+      perl "$TOOLS/panic-score.pl" "$D" > "$RTJ_TMPD/score" 2>&1
+      while IFS= read -r l; do log "$l"; done < "$RTJ_TMPD/score"
+    fi
     if [ "$vr" != 0 ]; then
       [ "$rc" = 3 ] || log "exit status 3: RECOVERY is not verified (the run itself would have ended with $rc)"
       rc=3
@@ -396,7 +449,7 @@ stop_if_asked
 # stale done.flag would end a new capture early, and a return timeout leaves the old pmsg and
 # reset-reason in place. Move any earlier attempt's files into attempt-<time>/ (never deleted).
 OLD=""
-for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt serial-ready.at-stop.bin capture.at-stop.log supervisor.log; do
+for f in serial-ready.bin first-return-pmsg.bin reset-reason.txt capture.log done.flag helper.out trial-progress.log journal-tail.txt serial-ready.at-stop.bin capture.at-stop.log supervisor.log panic press.flag; do
   [ -e "$D/$f" ] && OLD="$OLD $f"
 done
 if [ -n "$OLD" ]; then
@@ -404,6 +457,20 @@ if [ -n "$OLD" ]; then
   mkdir "$ARCH" || { log "cannot create $ARCH"; exit 1; }
   for f in $OLD; do mv "$D/$f" "$ARCH/" || { log "cannot move $f to $ARCH (a capture still running holds it?)"; exit 1; }; done
   log "earlier attempt's files moved to $ARCH:$OLD"
+fi
+if [ -n "$PSTEP" ]; then
+  # (panic r8) the run's own record, and the pack check on gekko with --step (A6)
+  mkdir "$D/panic" || { log "refused: cannot create $D/panic"; exit 1; }
+  PF=$D/panic/facts.txt
+  { echo "step=$PSTEP"; echo "nonce=$PT_NONCE"; echo "reset=$PT_RESET"; echo "recovery=$EXPH"; echo "daily=$PT_DAILY"
+    echo "banner=$PT_BANNER"; echo "release=$PT_RELEASE"; echo "ledger=$PT_LEDGER"; } > "$D/panic/run.txt"
+  pt_fact "$PF" step "$PSTEP"; pt_fact "$PF" nonce "$PT_NONCE"; pt_fact "$PF" reset "$PT_RESET"
+  [ -n "${PANIC_P0A_DIR:-}" ] && pt_fact "$PF" p0a_dir "$PANIC_P0A_DIR"
+  log "panic preflight: check-panic-pack.sh --step $PSTEP on gekko (pinned ${PT_CHECKER_COMMIT:0:9}, this pack's bytes)"
+  pt_check_pack "$D" "$PSTEP" "$EXPH" "$D/panic/check-pack.log"; ckrc=$?
+  [ "$ckrc" = 0 ] || { log "refused: $PT_WHY"; exit 1; }
+  log "panic preflight: check-panic-pack.sh PASS"
+  stop_if_asked
 fi
 log "preflight: 4.9 phone, normal RECOVERY, verified restore source"
 kernel
@@ -425,6 +492,14 @@ rtj_ready "$BOOT0" || { log "refused: $RTJ_WHY (resolve it first: run sheet, res
 rtj_verify "$BOOT0" "$RESTORE" "${RID}v" || { log "refused: RECOVERY is not the normal image before the trial (not verified: $RTJ_WHY); restore it first"; exit 1; }
 bright_ok || { log "refused: $BRIGHT on the phone is missing or not the normal image; re-stage it first"; exit 1; }
 stop_if_asked
+if [ -n "$PSTEP" ]; then
+  # (panic r8 A6 S4) the fenced verification above pinned BOOT (RTJ_BOOTPIN); (A8.4) the
+  # reservation, before any write for the pack
+  log "panic preflight: BOOT is the daily image $PT_DAILY (fenced)"
+  pt_reserve "$PT_NONCE" "$EXPH" "$PSTEP" || { log "refused: the reservation failed: $PT_WHY"; exit 1; }
+  PT_RESERVED=1
+  log "panic: nonce $PT_NONCE reserved in $PT_LEDGER ($(pt_planned "$PSTEP"))"
+fi
 
 log "push"
 PUSHED=1
@@ -467,6 +542,9 @@ RH=$RTJ_SHA	# the journal's hash, verified fenced with this script's own read-ba
 rtj_hashv /dev/block/by-name/BOOT; BH=$RTJ_HV
 [ "$RH" = "$H" ] || { log "RECOVERY readback mismatch $RH"; exit 1; }
 log "RECOVERY=$RH BOOT=${BH:-unreadable}"
+# (panic r8 A3.4 item 3) BOOT pinned after the flash, too (the flash's fenced verification pinned
+# it under the phone's lock; this is this side's own read)
+[ -z "$PSTEP" ] || [ "$BH" = "$PT_DAILY" ] || { log "BOOT is '${BH:-unreadable}' after the flash, not the daily image $PT_DAILY: no trial boot"; exit 1; }
 
 # exact transport state of the pinned phone: device | offline | unauthorized | none | unknown
 tstate() {
@@ -482,6 +560,65 @@ tstate() {
 }
 
 TRIAL_RC=0
+# (panic r8 A9.3) before every trial boot, on 4.9, right before the reboot request: only the UFS
+# LUNs, no usb-storage/uas interface, PARAM env[0] 0, env[2] 0x4f4c, env[4] 0, env[0x1c] 0, and the
+# E7 baseline C0 (the last sboot pass's check_rcnt CURRENT in this session's /proc/last_kmsg); only
+# those values are printed. Any failure: no trial boot.
+pt_a93_pre() {
+  local pf=$D/panic/pre-partitions.txt uf=$D/panic/pre-usb.txt c0
+  rtj_q 30 shell "su -c 'cat /proc/partitions'" && [ -n "$RTJ_Q" ] || { PT_WHY="/proc/partitions could not be read"; return 1; }
+  printf '%s\n' "$RTJ_Q" > "$pf"; pt_partitions_ok "$pf" || return 1
+  rtj_q 30 shell "su -c 'ls /sys/bus/usb/drivers/usb-storage /sys/bus/usb/drivers/uas 2>/dev/null; echo @end'" && [[ $RTJ_Q == *@end ]] || { PT_WHY="the usb-storage/uas drivers could not be listed"; return 1; }
+  printf '%s\n' "$RTJ_Q" > "$uf"; pt_usb_ok "$uf" || return 1
+  rtj_q 30 shell "su -c '$PT_PARAM_CMD'" && pt_param_parse "$RTJ_Q" || { PT_WHY="PARAM's adv-env.img could not be read"; return 1; }
+  log "A9.3: PARAM env[0]=$((16#$PT_E0)) env[2]=$(printf '%#x' $((16#$PT_E2))) env[4]=$((16#$PT_E4)) env[0x1c]=$((16#$PT_E28))"
+  [ "$((16#$PT_E0))" = 0 ] && [ "$((16#$PT_E2))" = $((0x4f4c)) ] && [ "$((16#$PT_E4))" = 0 ] && [ "$((16#$PT_E28))" = 0 ] ||
+    { PT_WHY="PARAM env[0,2,4,0x1c] is not 0, 0x4f4c, 0, 0 (A1.4)"; return 1; }
+  ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$D/panic/last_kmsg-before.bin" 2>/dev/null && [ -s "$D/panic/last_kmsg-before.bin" ] ||
+    { PT_WHY="/proc/last_kmsg could not be saved"; return 1; }
+  c0=$(perl "$TOOLS/panic-e7.pl" baseline "$D/panic/last_kmsg-before.bin") && [[ $c0 =~ ^c0=([0-9]+)$ ]] ||
+    { PT_WHY="the E7 baseline C0 is not readable from /proc/last_kmsg"; return 1; }
+  C0=${BASH_REMATCH[1]}
+  log "A9.3: E7 baseline C0=$C0"
+  pt_fact "$PF" c0 "$C0"
+}
+# (panic r8 A10.3 row 1a) a request that may still be pending: is 4.9 still on BOOT0 at T_disp + 6 min?
+pt_follow_6min() {
+  local dl=$((T_DISP + PT_T6))
+  log "panic: following boot $BOOT0 until T_disp + 6 min (A10.3 row 1a; no force restart)"
+  while [ "$(date -u +%s)" -lt "$dl" ] && [ -z "$STOPSIG" ]; do sleep 2 & wait $!; done
+  if [ -n "$STOPSIG" ]; then pt_fact "$PF" back unknown; return 0; fi
+  rtj_bootv
+  if [ "$RTJ_BOOT" = "$BOOT0" ]; then
+    pt_fact "$PF" still_boot0 1
+    rtj_state "$BOOT0" "$NR" && pt_fact "$PF" req_state "${RTJ_ID:-none}"
+    log "panic: 4.9 still answers with boot $BOOT0 at T_disp + 6 min (A10.3 row 1a: no trial boot so far; unresolved until the handoff and its E7 window: run sheet)"
+  else
+    pt_fact "$PF" still_boot0 0; pt_fact "$PF" back unknown
+    log "panic: the 4.9 boot id is '${RTJ_BOOT:-unreadable}' at T_disp + 6 min, not $BOOT0: the run is unresolved (collect the return evidence: run sheet)"
+  fi
+}
+# (panic r8 A9.3) after every return to 4.9 (last_kmsg and pmsg are already saved): battery status,
+# the RTC alarm state, RTC alarm lines in 4.9's dmesg, PARAM env[0] (E6), BOOT; recorded in
+# panic/after-checks.txt (compared with P0a's by panic-score.pl)
+pt_after() {
+  local af=$D/panic/after-checks.txt v n
+  : > "$af"
+  rtj_q 20 shell "su -c 'cat /sys/class/power_supply/battery/status'"; pt_fact "$af" battery "${RTJ_Q:-unreadable}"
+  rtj_q 20 shell "su -c 'cat /proc/driver/rtc'"; v=unreadable
+  while IFS= read -r n; do [[ $n =~ ^alarm_IRQ[[:space:]]*:[[:space:]]*([a-z]+)$ ]] && v=${BASH_REMATCH[1]}; done <<< "$RTJ_Q"
+  pt_fact "$af" rtc_alarm_irq "$v"
+  rtj_q 30 shell "su -c 'dmesg | grep -i rtc | grep -c -i alarm'"; pt_fact "$af" rtc_dmesg "${RTJ_Q:-unreadable}"
+  if rtj_q 30 shell "su -c '$PT_PARAM_CMD'" && pt_param_parse "$RTJ_Q"; then v=$((16#$PT_E0)); else v=unreadable; fi
+  pt_fact "$af" e6 "$v"; pt_fact "$PF" e6 "$v"
+  if rtj_hashv /dev/block/by-name/BOOT && [ "$RTJ_HV" = "$PT_DAILY" ]; then pt_fact "$PF" boot_after ok; else pt_fact "$PF" boot_after bad; fi
+  log "A9.3 after the return: battery '$(tail -n +1 "$af" | grep '^battery=' | cut -d= -f2-)', alarm_IRQ $(grep '^rtc_alarm_irq=' "$af" | cut -d= -f2), E6 env[0]=$v, BOOT $(grep '^boot_after=' "$PF" | tail -1 | cut -d= -f2)"
+}
+C0=
+if [ -n "$PSTEP" ]; then
+  pt_a93_pre || { log "refused (A9.3, no trial boot): $PT_WHY"; exit 1; }
+  pt_fact "$PF" a93_pre ok
+fi
 log "capture ${SECS}s + reboot recovery"
 : > "$SUPF"
 cap_start
@@ -494,7 +631,23 @@ CRIT=reboot; progress "reboot-start"
 NR=$(rtj_nonce "${RID}b")
 REQ=1	# from here the reboot op may be launched (a second signal escalates)
 REQ_T0=$SECONDS
-rtj_reboot reboot-recovery "$NR" "$BOOT0" write; RRC=$?
+if [ -n "$PSTEP" ]; then
+  # (A10.3) T_disp: the run's clock, taken immediately before the dispatch
+  T_DISP=$(date -u +%s)
+  echo "t_disp=$T_DISP" >> "$D/panic/run.txt"; pt_fact "$PF" t_disp "$T_DISP"; pt_fact "$PF" boot0 "$BOOT0"; pt_fact "$PF" reboot_id "$NR"
+fi
+rtj_reboot reboot-recovery "$NR" "$BOOT0" write ${PSTEP:+"$H" "$PT_DAILY"}; RRC=$?
+if [ -n "$PSTEP" ]; then
+  # (A10.3) a definite refusal: rt-op.sh journaled "<id> failed <reason>" for this dispatch id, read
+  # on the same boot (rtj_reboot's rtj_state); anything else counts as a request at T_disp
+  case "$RRC:$RTJ_FAIL" in
+  1:cancelled|1:withdrawn|1:rejected-*) PT_REQ=request; pt_fact "$PF" rtj_fail "$RTJ_FAIL" ;;
+  1:*) PT_REQ=refused; pt_fact "$PF" rtj_fail "$RTJ_FAIL" ;;
+  2:*) PT_REQ=not-launched ;;
+  *) PT_REQ=request ;;
+  esac
+  pt_fact "$PF" request "$PT_REQ"
+fi
 [ "$RTJ_LAUNCHED" = 1 ] || [ "$RRC" = 0 ] || REQ=0	# never launched: no reboot can come from it
 case $RRC in 1|2) REQ=0 ;; esac	# refused definitely: no reboot can come from it
 progress "reboot-done rc=$RRC${RTJ_REQ:+ ($RTJ_REQ)}"
@@ -505,6 +658,8 @@ case $RRC in
 esac
 refused_reboot() { # $1 why: definite, nothing was or will be issued
   log "TRIAL FAILED: reboot request refused ($1)"
+  # (panic r8 A10.3) not a definite refusal by A10.3's rule (no "failed <reason>"): row 1a
+  [ -n "$PSTEP" ] && [ "$PT_REQ" = request ] && pt_follow_6min
   cap_stop
   log "capture stopped; restoring RECOVERY now"
   restore_recovery || exit 3
@@ -520,6 +675,7 @@ case $RRC in
    UNCERTAIN=1
    log "TRIAL INDETERMINATE: $RTJ_WHY"
    cap_stop
+   [ -n "$PSTEP" ] && pt_follow_6min
    log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
    exit 3 ;;
 esac
@@ -545,6 +701,7 @@ if [ "$gone" = 0 ]; then
     UNCERTAIN=1
     log "TRIAL INDETERMINATE: the reboot request may have been accepted, but the 4.9 boot $BOOT0 is still there after ${GRACE}s"
     cap_stop
+    [ -n "$PSTEP" ] && pt_follow_6min
     log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
     exit 3
   fi
@@ -617,14 +774,16 @@ DL=$((SECONDS + ${RETURN_SECS:-420}))
 # (R18f) The capture can end while the trial image is still running.
 RDL=$((REQ_T0 + SECS + CAP_MARGIN + ${RETURN_SECS:-420}))
 [ "$RDL" -le "$DL" ] || DL=$RDL
-back=0
+# (panic r8 A10.3) the wait covers the run's deadline: T_disp + 6 min (P0x: + 21 min), + 60 s
+if [ -n "$PSTEP" ]; then PDL=$((REQ_T0 + PT_T6 + 60)); [ "$PSTEP" = P0x ] && PDL=$((PDL + 900)); [ "$PDL" -le "$DL" ] || DL=$PDL; fi
+back=0; T_BACK=
 while :; do
   rem=$((DL - SECONDS)); [ "$rem" -le 0 ] && break
   [ "$rem" -gt 10 ] && rem=10
-  online "$rem" && { back=1; break; }
+  online "$rem" && { back=1; T_BACK=$(date -u +%s); break; }
   sleep 1 & wait $!
 done
-[ "$back" = 1 ] || { log "PHONE DID NOT RETURN (hang?)"; exit 3; }
+[ "$back" = 1 ] || { [ -n "$PSTEP" ] && pt_fact "$PF" back 0; log "PHONE DID NOT RETURN (hang?)"; exit 3; }
 DL=$((SECONDS + 600))
 while [ "$SECONDS" -lt "$DL" ]; do
   rtj_q 20 shell getprop sys.boot_completed; [ "$RTJ_Q" = 1 ] && break; sleep 5 & wait $!
@@ -633,9 +792,12 @@ kernel; K1=$KERNEL
 log "kernel $K1"
 
 ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$D/first-return-pmsg.bin"
+# (panic r8 A9.3, A10.1) E7 next to E2, before anything else that could reboot
+[ -n "$PSTEP" ] && ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$D/panic/last_kmsg-after.bin" 2>/dev/null
 ab 30 shell "su -c 'cat /proc/reset_reason 2>/dev/null; tr \" \" \"\\n\" < /proc/cmdline | grep -i rst_stat'" > "$D/reset-reason.txt"
 BOOT1=
 for try in 1 2 3; do rtj_bootv; BOOT1=$RTJ_BOOT; [[ $BOOT1 =~ $BOOTID_RE ]] && break; sleep 5 & wait $!; done
+[ -n "$PSTEP" ] && pt_fact "$PF" back unknown	# until a new 4.9 boot is confirmed below
 if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable ('$BOOT1'): whether the trial ran is unknown"
   log "RECOVERY STILL ARMED: a new boot cannot be confirmed, so RECOVERY is not restored from here (run sheet)"
@@ -649,6 +811,14 @@ elif [ "$BOOT0" = "$BOOT1" ]; then
 fi
 case "$K1" in 4.9.*) ;; *) log "RECOVERY STILL ARMED: back on '$K1', not on 4.9"; UNCERTAIN=1; exit 3 ;; esac
 [ -n "$CAPFAIL" ] && TRIAL_RC=5
+if [ -n "$PSTEP" ]; then
+  # (panic r8) back on Lineage: a new 4.9 boot; then the A9.3 after-checks and the E7 window
+  pt_fact "$PF" back 1; pt_fact "$PF" t_back "$T_BACK"; pt_fact "$PF" boot1 "$BOOT1"
+  pt_after
+  perl "$TOOLS/panic-e7.pl" window "$D/panic/last_kmsg-after.bin" "$NR" "${C0:--}" > "$D/panic/e7.txt" 2>/dev/null
+  log "E7: $(grep -E '^(w[1-5]|passes|pattern)=' "$D/panic/e7.txt" | tr '
+' ' ')"
+fi
 # the restore confirms the reboot (a request of an earlier boot) through rt-op.sh first
 restore_recovery || exit 3
 log "serial bytes $(stat -c %s "$CAPBIN" 2>/dev/null)"

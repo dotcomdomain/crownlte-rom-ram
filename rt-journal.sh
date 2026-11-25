@@ -251,9 +251,9 @@ rtj_ensure_op() {
 # 0 verified (RTJ_VGEN: the journal's generation); 1 answered, not verified (RTJ_WHY; RTJ_STATE:
 # the journal's state; RTJ_VREC: RECOVERY as rt-op.sh read it); 2 no complete answer.
 _rtj_vcall() {
-	local l st= gen= rec= res= dl
+	local l st= gen= rec= res= dl vb=
 	_rtj_dl "$RTJ_ADMINWAIT"; dl=$_RTJ_DL
-	RTJ_VGEN=; RTJ_VREC=; RTJ_UNRES=0
+	RTJ_VGEN=; RTJ_VREC=; RTJ_UNRES=0; RTJ_VBOOT=
 	while :; do
 		rtj_call 90 verify "$1" "$2" ${3:+"$3"} || { RTJ_STATE=unreadable; RTJ_WHY="no complete answer from rt-op.sh verify"; return 2; }
 		[[ $RTJ_OUT == *$'\n'busy$'\n'* || $RTJ_OUT == busy$'\n'* ]] || break
@@ -265,12 +265,13 @@ _rtj_vcall() {
 		"state "*) st=${l#state } ;;
 		"gen "*) gen=${l#gen } ;;
 		"recovery "*) rec=${l#recovery } ;;
+		"boot "*) vb=${l#boot } ;;	# (panic r8 A3.4 item 2) BOOT as rt-op.sh read it under the lock
 		"slot unresolved "*) RTJ_UNRES=1 ;;
 		"resolved "*) RTJ_UNRES=0; log "journal: the unresolved slot was verified as the original (${l#resolved })" ;;
 		ok|mismatch|busy|"refused: "*) res=$l ;;
 		esac
 	done <<< "$RTJ_OUT"
-	RTJ_STATE=${st:-unreadable}; RTJ_VREC=$rec
+	RTJ_STATE=${st:-unreadable}; RTJ_VREC=$rec; RTJ_VBOOT=$vb
 	case "$res" in
 	ok) [ "$RTJ_RC" = 0 ] && [ "$st" = clear ] && [ -n "$gen" ] && [[ $rec =~ ^[0-9a-f]{64}$ ]] && [ "$rec" = "$2" ] && { RTJ_VGEN=$gen; return 0; }
 	    RTJ_WHY="rt-op.sh verify gave an inconsistent answer"; return 2 ;;
@@ -289,17 +290,26 @@ _rtj_vcall() {
 # dispatched, started or ended around this side's read); RTJ_HASH = the verified hash.
 # 1: answered, not verified (RTJ_WHY, RTJ_STATE); 2: no complete or checked answer.
 # A journal that changed in between is checked again (3 times at most).
+# (panic r8 A3.4 item 2, A6 S4) RTJ_BOOTPIN (set by run-trial.sh in panic mode: the pack's
+# daily_boot_sha256): then BOOT, as both rt-op.sh verify calls read it under the lock ("boot"
+# line), must be that digest too, checked after RECOVERY; otherwise 1 with RTJ_BOOTBAD=1 (RECOVERY
+# itself was verified: RTJ_VREC is its hash).
 rtj_verify() {
-	local cb=$1 want=$2 pfx=${3:-} g1 rh i rc
-	RTJ_HASH=
+	local cb=$1 want=$2 pfx=${3:-} g1 rh i rc vb1
+	RTJ_HASH=; RTJ_BOOTBAD=0
 	for i in 1 2 3; do
 		_rtj_vcall "$cb" "$want" ${pfx:+"$(rtj_nonce "$pfx")"}; rc=$?; [ "$rc" = 0 ] || return "$rc"
-		g1=$RTJ_VGEN
+		g1=$RTJ_VGEN; vb1=$RTJ_VBOOT
 		rtj_hashv "$RTJ_SLOT"; rh=$RTJ_HV
 		_rtj_vcall "$cb" "$want" ${pfx:+"$(rtj_nonce "$pfx")"}; rc=$?; [ "$rc" = 0 ] || return "$rc"
 		if [ "$g1" != "$RTJ_VGEN" ]; then RTJ_WHY="the phone journal changed during the verification"; continue; fi
 		[ -n "$rh" ] || { RTJ_WHY="this side's own RECOVERY read-back gave no checked answer"; return 2; }
 		[ "$rh" = "$want" ] || { RTJ_VREC=$rh; RTJ_WHY="RECOVERY reads back '$rh' (not $want)"; return 1; }
+		if [ -n "${RTJ_BOOTPIN:-}" ] && { [ "$vb1" != "$RTJ_BOOTPIN" ] || [ "$RTJ_VBOOT" != "$RTJ_BOOTPIN" ]; }; then
+			RTJ_BOOTBAD=1; RTJ_VREC=$rh
+			RTJ_WHY="BOOT reads '${RTJ_VBOOT:-unreadable}' on the phone under its lock, not the daily image $RTJ_BOOTPIN"
+			return 1
+		fi
 		RTJ_HASH=$rh; return 0
 	done
 	return 1
@@ -469,8 +479,11 @@ _rtj_withdraw_late() {
 # worker refused while only dispatched: rejected-<reason>). (R17b e) Once "requested", never 1:
 # the command may have queued the reboot whatever its exit status;
 # 2 not launched (RTJ_WHY); 3 no request within RTJ_OPWAIT (RTJ_STARTED=1 if it started).
+# (panic r8 A3.4 item 2) <rsha> <bsha>: reboot-recovery with the slot check and the E7 boundary
+# (rt-op.sh refuses before "start" with "failed slot-check" or "failed boundary": 1, RTJ_FAIL)
 rtj_reboot() {
-	local op=$1 id=$2 cb=$3 mode=$4 dl s rest
+	local op=$1 id=$2 cb=$3 mode=$4 dl s rest xa=
+	[ -n "${5:-}" ] && xa="$5 ${6:-}"
 	RTJ_FAIL=; RTJ_STARTED=0; RTJ_REQ=; RTJ_LAUNCHED=0; _RTJ_SEEN=0; _RTJ_RL=0
 	rtj_owner_ok || return 2
 	rtj_ready "$cb" "$mode" || return 2
@@ -478,7 +491,7 @@ rtj_reboot() {
 	rtj_admin dispatch "$id" "$op" "$cb" || { RTJ_WHY="the dispatch of $id $op could not be journaled ($(tr '\n' ' ' <<< "$RTJ_OUT")); not launched"; return 2; }
 	_rtj_stopped "after the dispatch of $id $op, before its launch (the dispatch stays open: a restore cancels it)" && return 2
 	RTJ_LAUNCHED=1
-	_rtj_launch "$op $id $cb"
+	_rtj_launch "$op $id $cb${xa:+ $xa}"
 	_rtj_dl "$RTJ_OPWAIT"; dl=$_RTJ_DL
 	while :; do
 		if rtj_state "$cb" "$id"; then
@@ -492,7 +505,7 @@ rtj_reboot() {
 			cancelled) RTJ_FAIL=cancelled; return 1 ;;
 			withdrawn) RTJ_FAIL=withdrawn; return 1 ;;
 			started) RTJ_STARTED=1 ;;
-			dispatched) _rtj_refused "$op" "$id" "$cb" "" "$rest" && return 1 ;;
+			dispatched) _rtj_refused "$op" "$id" "$cb" "$xa" "$rest" && return 1 ;;
 			esac
 		elif rtj_q 10 get-state; [ "$RTJ_Q" != device ]; then
 			RTJ_REQ=no-answer; return 4	# transport loss is unconfirmed; watch for a new boot
@@ -518,6 +531,8 @@ rtj_restore() {
 		_rtj_late && { RTJ_WHY="the deadline passed before restore attempt $try"; return 3; }
 		rtj_ready "$cb" restore || return 3
 		if { [ "$RTJ_STATE" = clear ] || [ "$RTJ_STATE" = unresolved ]; } && rtj_final "$cb"; then RTJ_WHY="RECOVERY is the normal image"; return 0; fi
+		# (panic r8) RECOVERY verified as the normal image, BOOT not the daily one: nothing to write
+		[ "${RTJ_BOOTBAD:-0}" = 1 ] && [ "${RTJ_VREC:-}" = "$RTJ_RESTORE" ] && return 3
 		[ "$RTJ_STATE" = dispatched ] && log "journal: $(tr '\n' ' ' <<< "${RTJ_ITEMS%$'\n'}") open on this boot: a restore cancels it"
 		rtj_hashv "$RTJ_BRIGHT" && [ "$RTJ_HV" = "$RTJ_RESTORE" ] || { RTJ_WHY="$RTJ_BRIGHT is missing or not the normal image; not writing it (restore by hand: Odin bright-recovery.tar)"; return 3; }
 		rtj_dispatch restore "$(rtj_nonce "${pfx}r$try")" "$cb" restore "$RTJ_BRIGHT" "$RTJ_RESTORE"; rc=$?
@@ -559,6 +574,12 @@ rtj_verdict() {
 	fi
 	trap '' HUP INT TERM	# (R18c PB2) decided
 	RTJ_VERDICT_WHY=${why:-$RTJ_WHY}
+	if [ -z "$why" ] && [ "${RTJ_BOOTBAD:-0}" = 1 ]; then
+		# (panic r8 A10.4) RECOVERY reads the normal image; BOOT is not the daily image
+		if [ "${RTJ_INHERITED:-0}" = 1 ]; then log "check before handing back: BOOT not verified: $RTJ_VERDICT_WHY (RECOVERY reads the normal image)"
+		else log "BOOT IS NOT THE DAILY IMAGE: $RTJ_VERDICT_WHY (RECOVERY reads the normal image ${RTJ_VREC:-}; not verified: Download Mode and Odin daily-boot.tar, run sheet A10.4)"; fi
+		return 3
+	fi
 	if [ "${RTJ_INHERITED:-0}" = 1 ]; then log "check before handing back: RECOVERY not verified: $RTJ_VERDICT_WHY (${1:-the final verdict of the owner follows})"
 	else log "RECOVERY MAY BE ARMED: $RTJ_VERDICT_WHY (not verified; ${1:-run sheet \"M1: restore RECOVERY by hand\": restore-after-hang.sh once this tool has exited})"; fi
 	return 3

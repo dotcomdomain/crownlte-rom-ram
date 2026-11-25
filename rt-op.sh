@@ -16,6 +16,8 @@
 #   verify <boot> <sha256> [<id>]  the fenced verification (see below)
 #   exec <op> <id> <boot> [<src> <sha256>]   run one dispatched op (started detached:
 #        su -c 'setsid sh /data/local/tmp/rt-op.sh exec ... </dev/null >/dev/null 2>&1 &')
+#   exec reboot-recovery <id> <boot> [<recovery_sha256> <daily_boot_sha256>]   (panic r8 A3.4
+#        item 2) with both digests: the slot check and the E7 boundary marker before "start"
 # <op>: flash | restore (RECOVERY from <src>, which must have <sha256>; a restore only from the
 # pinned original ORIG) | reboot-recovery | reboot-system. <id>: a nonce from the PC, never reused.
 #
@@ -69,12 +71,16 @@
 #
 # verify <boot> <sha256> [<id>]: under the lock; refused unless the journal is valid and nothing is
 # dispatched or open. RECOVERY is read and compared ("recovery <sha256>", "ok" or "mismatch");
+# (panic r8 A3.4 item 2) BOOT is read too and reported ("boot <sha256>" or "boot unreadable"),
+# never compared here: the PC pins it (run-trial.sh panic mode);
 # "gen <lines> <last line>" is the journal's generation. On an unresolved slot only ORIG can be
 # verified, and only with an <id>: then "<id> verified ORIG <boot>" is journaled (it resolves it).
 D=/data/local/tmp
 J=/data/local/tmp/rt-journal2
 M=/data/local/tmp/rt-journal2.init
 T=/dev/block/by-name/RECOVERY
+TB=/dev/block/by-name/BOOT
+KMSG=/dev/kmsg
 BF=/proc/sys/kernel/random/boot_id
 PRIV=/data/local/tmp/rt-priv
 RB=reboot
@@ -85,7 +91,7 @@ DIAG=/data/local/tmp/rt-diag.log
 ORIG=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 SNAP=$D/rt-snap.$$
 JREC=$D/rt-rec.$$
-trap 'rm -f "$SNAP" "$SNAP.z" "$SNAP.l" "$SNAP.n" "$JREC" "$JREC.b"' EXIT
+trap 'rm -f "$SNAP" "$SNAP.z" "$SNAP.l" "$SNAP.n" "$SNAP.k" "$JREC" "$JREC.b"' EXIT
 # (R18b D8) a pipeline fails when any of its commands fails (mksh, bash); every status that a
 # decision needs is also taken from single commands, not from pipelines
 set -o pipefail 2>/dev/null
@@ -120,6 +126,15 @@ set -o pipefail 2>/dev/null
 # (R18c B1) init takes the lock, checks that fd 9 is the file at LF, creates the journal and then
 # the marker exclusively (noclobber: O_EXCL; it never replaces a file another init created), and
 # checks the lock's identity again before its "ok".
+# (panic r8 A3.4 item 2, A10.1) THE SLOT CHECK AND THE E7 BOUNDARY. exec reboot-recovery with two
+# digests, under the lock, after admission and the restart-command check and before "start": both
+# slots are read in full with O_DIRECT after their caches are dropped (RECOVERY as slothash, BOOT
+# the same way), both before either is compared; a read failure or a mismatch journals
+# "<id> failed reboot-recovery slot-check" and nothing is requested. Then "<5>rt-boundary <id>" is
+# written to /dev/kmsg and dmesg must hold exactly one line ending in "rt-boundary <id>" (4.9
+# returns the full count even when it drops a rate-limited write); otherwise "<id> failed
+# reboot-recovery boundary". The digests read go to the diagnostics log only. Without digests the
+# op is today's reboot-recovery (no slot check, no marker).
 # (R18c B2) A reboot op is refused before "start" unless its restart command is present and
 # executable. After "requested", "launched" reports an unconfirmed launch. Exit 126/127 seen in
 # the short watch means launch failed or helper exited 126/127. Only a new boot proves a reboot.
@@ -136,6 +151,8 @@ hashof() { HO=; ho=$(sha256sum "$1" 2>/dev/null) || return 1; HO=${ho%% *}; is_s
 # slothash: HO = the slot's sha256 read with O_DIRECT (R18c S1), from both commands' status
 # (pipefail) and an exact 64-hex answer
 slothash() { HO=; ho=$(dd if="$T" iflag=direct bs=1048576 2>/dev/null | sha256sum 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
+# bootslothash: HO = BOOT's sha256, read as slothash reads RECOVERY (panic r8 A3.4 item 2)
+bootslothash() { HO=; ho=$(dd if="$TB" iflag=direct bs=1048576 2>/dev/null | sha256sum 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
 # diag <line>: the non-authoritative log (refused workers, the reboot command's status)
 diag() { printf '%s\n' "$*" >> "$DIAG" 2>/dev/null; return 0; }
 # the lock file must be a regular file (or not exist yet): never a directory or a symlink
@@ -448,6 +465,8 @@ c_verify() {
 		echo "resolved $NONCE"; echo "state $JSTATE"
 	fi
 	echo "gen $JGEN"; echo "recovery $got"
+	# (panic r8 A3.4 item 2) BOOT under the same lock, reported for the PC's pin
+	if blockdev --flushbufs "$TB" 2>/dev/null && bootslothash; then echo "boot $HO"; else echo "boot unreadable"; fi
 	if [ "$JSTATE" = clear ] && [ "$got" = "$want" ]; then echo ok; end 0; fi
 	echo mismatch; end 3
 }
@@ -487,6 +506,20 @@ c_exec() {
 	reboot-*)
 		# (R18c B2) the restart command must be there and executable, before anything is recorded
 		rbp=$(command -v "$RB" 2>/dev/null) && [ -f "$rbp" ] && [ -x "$rbp" ] || fail no-reboot-cmd
+		if [ "$OP" = reboot-recovery ] && [ -n "$wantr" ]; then
+			# (panic r8 A3.4 item 2) both slots read in full before either is compared
+			hr=; hb=
+			blockdev --flushbufs "$T" 2>/dev/null && slothash && hr=$HO
+			blockdev --flushbufs "$TB" 2>/dev/null && bootslothash && hb=$HO
+			diag "$NONCE slots $OP $$ recovery=${hr:-unreadable} boot=${hb:-unreadable}"
+			[ -n "$hr" ] && [ -n "$hb" ] || fail slot-check
+			[ "$hr" = "$wantr" ] && [ "$hb" = "$wantb" ] || fail slot-check
+			# (A10.1) the E7 boundary marker, read back from dmesg before anything is requested
+			printf '<5>rt-boundary %s\n' "$NONCE" > "$KMSG" 2>/dev/null || fail boundary
+			rm -f "$SNAP.k"; dmesg > "$SNAP.k" 2>/dev/null || fail boundary
+			nb=$(grep -c "rt-boundary $NONCE\$" "$SNAP.k" 2>/dev/null)
+			[ "$nb" = 1 ] || fail boundary
+		fi
 		jput "$NONCE start $OP $$ $CB - -" || exit 4
 		jput "$NONCE requested $OP $CB" || exit 4	# not requested: the command is never issued
 		# from here the reboot may happen, whatever the command's exit status
@@ -541,9 +574,14 @@ verify) ab=${1:-}; want=${2:-}; NONCE=${3:-}
 	is_boot "$ab" && is_sha "$want" || exit 2
 	[ -z "$NONCE" ] || is_id "$NONCE" || exit 2
 	c_verify 9>>"$LF" ;;
-exec) OP=${1:-}; NONCE=${2:-}; ab=${3:-}; src=${4:-}; want=${5:-}
+exec) OP=${1:-}; NONCE=${2:-}; ab=${3:-}; src=${4:-}; want=${5:-}; wantr=; wantb=
 	is_op "$OP" && is_id "$NONCE" && is_boot "$ab" || exit 2
 	case "$OP" in flash|restore) is_sha "$want" && [ -n "$src" ] || exit 2 ;; esac
+	# (panic r8 A3.4 item 2) reboot-recovery: no digest (today's op) or both; nothing else
+	if [ "$OP" = reboot-recovery ] && [ "$#" -gt 3 ]; then
+		[ "$#" = 5 ] && is_sha "$4" && is_sha "$5" || exit 2
+		wantr=$4; wantb=$5
+	fi
 	c_exec 9>>"$LF"
 	exit 3 ;;	# the lock file could not be opened
 *) exit 2 ;;
