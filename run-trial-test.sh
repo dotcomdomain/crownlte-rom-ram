@@ -203,7 +203,11 @@ if [ -z "$o" ]; then	# (R18c S1) a read of the slot to stdout (the read-back), t
 	if [[ $i == */BOOT ]]; then
 		{ : >&9; } 2>/dev/null && echo "boot-read-holds-fd9" >> "$PHONE/events"
 		if [ -e "$PHONE/boot_hang_exec" ] && grep -q " dispatched reboot-recovery " "$PHONE/journal" 2>/dev/null; then
-			hs=$(cat "$PHONE/boot_hang_exec"); rm -f "$PHONE/boot_hang_exec"; echo "boot-read-hang" >> "$PHONE/events"; sleep "$hs"
+			hs=$(cat "$PHONE/boot_hang_exec"); rm -f "$PHONE/boot_hang_exec"; echo "boot-read-hang" >> "$PHONE/events"
+			# while it hangs: the lock is sampled 5 times (0.5 s apart); held every time = read under the lock
+			lk=0; for k in 1 2 3 4 5; do sleep 0.5; ( flock -x -n 8 ) 8>>"$PHONE/rt-lock" 2>/dev/null || lk=$((lk + 1)); done
+			[ "$lk" = 5 ] && echo "boot-read-under-lock" >> "$PHONE/events"
+			sleep "$hs"
 		fi
 	fi
 	# (panic fix1) BOOT reads after a completed flash: slow (boot_read_slow: seconds) or failing
@@ -2110,7 +2114,7 @@ T=panic-a93-usbfail; psetup panic-a93-usbfail; touch "$PHONE/usb_fail"; pgo; a93
 # finding 1: exec reboot-recovery's BOOT read hangs: bounded, without the lock; the restore stays automatic
 T=fix2-boot-hang; psetup fix2-boot-hang; echo 20 > "$PHONE/boot_hang_exec"; pgo
 check '[ $RC = 4 ] && jonly " failed reboot-recovery slot-check$" && grep -q " slots reboot-recovery .* boot=timeout$" "$PHONE/rt-diag.log" && ! jonly " start reboot-recovery " && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ]' "a hung BOOT read in exec reboot-recovery: slot-check after BOOTWAIT, nothing requested (rc $RC): $(tr "\n" "|" < "$PHONE/journal") / $(tr "\n" "|" < "$PHONE/rt-diag.log")"
-check 'grep -q "^boot-read-hang$" "$PHONE/events" && ! grep -q "^boot-read-holds-fd9$" "$PHONE/events" && [ "$(nrestore)" = 1 ] && [ "$(rec)" = $RESTORE ] && lastv ok && ! has "TRIAL INDETERMINATE" && ! has "RECOVERY STILL ARMED"' "the hung BOOT reader never held the lock: RECOVERY restored automatically and verified: $(grep -E "INDETERMINATE|STILL|refused" "$PHONE/out" | head -3 | tr "\n" " ")"
+check 'grep -q "^boot-read-hang$" "$PHONE/events" && ! grep -q "^boot-read-holds-fd9$" "$PHONE/events" && ! grep -q "^boot-read-under-lock$" "$PHONE/events" && [ "$(nrestore)" = 1 ] && [ "$(rec)" = $RESTORE ] && lastv ok && ! has "TRIAL INDETERMINATE" && ! has "RECOVERY STILL ARMED"' "the hung BOOT reader never held the lock: RECOVERY restored automatically and verified: $(grep -E "INDETERMINATE|STILL|refused" "$PHONE/out" | head -3 | tr "\n" " ")"
 check 'has "BOOT UNVERIFIED" && pf request=refused && pf rtj_fail=slot-check && has "RETURNED INCONCLUSIVE (row 1)" && pf boot_final=ok' "the operator is told: BOOT unverified, no trial; row 1; BOOT pinned again at the end"
 # finding 2: 4.9 still on BOOT0 at the deadline during a long capture: row 1a, no force restart
 T=fix2-boot0-capture; psetup fix2-boot0-capture; echo sameboot > "$PHONE/reboot_mode"; echo 8 > "$PHONE/return_delay"; echo 40 > "$PHONE/cap_secs"; PT6=14 GOSECS=40 pgo
