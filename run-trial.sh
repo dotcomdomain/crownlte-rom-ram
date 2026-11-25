@@ -65,6 +65,13 @@
 # verdict (still last); (fix1) the verdict is recorded once in the ledger (<nonce>.verdict). A
 # reboot request that stays on boot BOOT0 is followed until T_disp + 6 min (A10.3 row 1a) before
 # the usual exit 3; the fenced closure is restore-after-hang.sh --status --panic <trial-dir>.
+# (fix2) The deadline decision is made from the first-seen return time against the deadline, after a
+# fresh poll, never from the order of the polls; 4.9 still on BOOT0 at the deadline is A10.3 row 1a
+# (no force restart: the capture is stopped, the fenced handoff follows); T_back only from a poll
+# that saw the new boot id, sys.boot_completed 1 and 4.9. The final RECOVERY verification and BOOT
+# pin are one pair bound to one boot id (pt_final_pair), and the PASS needs the return evidence
+# from that same boot. P1/P4 take the A9.3 baseline only from the verdict record of the P0a PASS
+# that opened the gate (its dir and sha256; copied as panic/p0a-after-checks.txt; no override).
 # Facts: <trial-dir>/panic/facts.txt. Without --panic-step a run is harness 18f's, unchanged.
 #
 # Exit status (the run sheets and modem-m1-run.sh rely on these):
@@ -181,6 +188,9 @@ if [ -n "$PSTEP" ]; then
   . "$TOOLS/panic-lib.sh"
   [ -n "$EXPH" ] || { log "refused: panic mode needs the expected recovery.img sha256 (4th argument or EXPECT_IMG_SHA256): the manifest's recovery_sha256 (A6 S4)"; exit 1; }
   pt_check_manifest "$D/manifest.json" "$PSTEP" "$EXPH" || { log "refused: $PT_WHY"; exit 1; }
+  # (fix2, finding 4) the trial dir goes into the verdict record (P0a's is P1/P4's A9.3 baseline)
+  PT_DIRABS=$(cd "$D" 2>/dev/null && pwd -P) && [[ $PT_DIRABS =~ ^/[A-Za-z0-9._/+@-]+$ ]] ||
+    { log "refused: the trial dir '$D' has no absolute path of letters, digits and ._/+@- (it is recorded in the ledger)"; exit 1; }
   log "panic step $PSTEP: pack nonce $PT_NONCE, $PT_VARIANT, panic_reset $PT_RESET, daily BOOT $PT_DAILY"
   for c in A0-accepted owner-present nothing-attached; do
     [[ ",${PANIC_CONFIRM:-}," == *",$c,"* ]] || { log "refused: PANIC_CONFIRM does not name $c (ask the owner: A0 statement accepted, present, no USB stick or card attached)"; exit 1; }
@@ -430,14 +440,13 @@ on_exit() {
     pbad=0
     if [ -n "$PSTEP" ] && [ "$PT_RESERVED" = 1 ]; then
       # (panic r8 A10.2, A10.3) RETURNED and CAUSE, before the final verdict (which stays last)
-      if [ "$vr" = 0 ]; then pt_fact "$PF" recovery_verified 1; else pt_fact "$PF" recovery_verified 0; fi
-      # (fix1, findings 2, 5) BOOT at the end, in its own call and time budget after the RECOVERY
-      # verdict: on a 4.9 phone with a readable boot id; anything else is unreadable
-      pv=unreadable
-      if online && kernel && [[ $KERNEL == 4.9.* ]] && rtj_bootv; then
-        if pt_bootpin "$RTJ_BOOT"; then pv=ok; elif [ "$PT_BOOTV" != unreadable ]; then pv=bad; fi
-      else PT_WHY="the phone is not on its 4.9 system with a readable boot id"; fi
-      pt_fact "$PF" boot_final "$pv"
+      # (fix2, finding 5) the scorer's final RECOVERY verification and BOOT pin: one fenced pair bound
+      # to one boot id (read before and after both; a change or an unreadable id: read once more,
+      # then unbound = not verified); the 18f verdict above stays the exit's verdict on RECOVERY.
+      # (fix1) BOOT in its own call and time budget (rt-op.sh bootsha)
+      pt_final_pair; pv=$PT_PAIR_BOOTV
+      pt_fact "$PF" final_pair "$PT_PAIR"; pt_fact "$PF" final_boot "${PT_PAIR_BOOT:--}"
+      pt_fact "$PF" recovery_verified "$PT_PAIR_REC"; pt_fact "$PF" boot_final "$pv"
       if [ "$pv" = ok ]; then log "panic: BOOT is the daily image $PT_DAILY (final, rt-op.sh bootsha)"
       else pbad=1; log "BOOT IS NOT VERIFIED AS THE DAILY IMAGE ($pv: $PT_WHY): SERIES STOP; Download Mode and Odin daily-boot.tar (A10.4), after RECOVERY by the verdict below"; fi
       perl "$TOOLS/panic-score.pl" "$D" > "$RTJ_TMPD/score" 2>&1
@@ -445,7 +454,9 @@ on_exit() {
       # (fix1, finding 1) the scored verdict, recorded once beside the reservation (the series gate)
       prt=$(sed -n 's/^RETURNED \(PASS\|FAIL\|INCONCLUSIVE\) .*/\1/p' "$RTJ_TMPD/score" | head -1); prc=$(sed -n 's/^CAUSE \(FAIL\|INCONCLUSIVE\):.*/\1/p' "$RTJ_TMPD/score" | head -1)
       [ -n "$prt" ] && [ -n "$prc" ] || { prt=INCONCLUSIVE; prc=INCONCLUSIVE; log "the scorer gave no verdict: recorded as INCONCLUSIVE"; }
-      if pt_record "$PT_NONCE" "$PSTEP" "$EXPH" "$prt" "$prc"; then log "panic: verdict recorded in $PT_LEDGER/$PT_NONCE.verdict (RETURNED $prt)"
+      # (fix2, finding 4) with the trial dir and the sha256 of its A9.3 after-checks (P0a's: the baseline)
+      pah=-; [ -f "$D/panic/after-checks.txt" ] && pah=$(sha256sum < "$D/panic/after-checks.txt" | cut -c1-64)
+      if pt_record "$PT_NONCE" "$PSTEP" "$EXPH" "$prt" "$prc" "$pah" "$PT_DIRABS"; then log "panic: verdict recorded in $PT_LEDGER/$PT_NONCE.verdict (RETURNED $prt)"
       else log "panic: the verdict could not be recorded ($PT_WHY): the series gate counts this run as INCONCLUSIVE"; fi
     fi
     if [ "$vr" != 0 ]; then
@@ -496,7 +507,14 @@ if [ -n "$PSTEP" ]; then
   { echo "step=$PSTEP"; echo "nonce=$PT_NONCE"; echo "reset=$PT_RESET"; echo "recovery=$EXPH"; echo "daily=$PT_DAILY"
     echo "banner=$PT_BANNER"; echo "release=$PT_RELEASE"; echo "ledger=$PT_LEDGER"; } > "$D/panic/run.txt"
   pt_fact "$PF" step "$PSTEP"; pt_fact "$PF" nonce "$PT_NONCE"; pt_fact "$PF" reset "$PT_RESET"
-  [ -n "${PANIC_P0A_DIR:-}" ] && pt_fact "$PF" p0a_dir "$PANIC_P0A_DIR"
+  # (fix2, finding 4) P1/P4: the A9.3 baseline of the P0a PASS that opened the gate (pt_gate), kept
+  # with this run and pinned by its sha256; no other source
+  case "$PSTEP" in P1|P4)
+    cp "$PT_P0A_DIR/panic/after-checks.txt" "$D/panic/p0a-after-checks.txt" 2>/dev/null && pt_baseline_ok "$D/panic/p0a-after-checks.txt" "$PT_P0A_AFTER" ||
+      { log "refused: the A9.3 baseline of the P0a PASS $PT_P0A_NONCE could not be kept with this run (${PT_WHY:-copy failed})"; exit 1; }
+    P0A_KEPT=$PT_P0A_AFTER; pt_fact "$PF" p0a_after "$PT_P0A_AFTER"; pt_fact "$PF" p0a_nonce "$PT_P0A_NONCE"
+    log "panic preflight: the A9.3 baseline of the P0a PASS $PT_P0A_NONCE (sha256 ${PT_P0A_AFTER:0:8}) kept as panic/p0a-after-checks.txt" ;;
+  esac
   log "panic preflight: check-panic-pack.sh --step $PSTEP on gekko (pinned ${PT_CHECKER_COMMIT:0:9}, this pack's bytes)"
   pt_check_pack "$D" "$PSTEP" "$EXPH" "$D/panic/check-pack.log"; ckrc=$?
   [ "$ckrc" = 0 ] || { log "refused: $PT_WHY"; exit 1; }
@@ -529,6 +547,7 @@ if [ -n "$PSTEP" ]; then
   pt_bootpin "$BOOT0" || { log "refused: BOOT is not verified as the daily image before the trial ($PT_WHY): no write; if BOOT is wrong, Download Mode and Odin daily-boot.tar (A10.4)"; exit 1; }
   log "panic preflight: BOOT is the daily image $PT_DAILY (rt-op.sh bootsha)"
   pt_gate "$PSTEP" || { log "refused (series gate): $PT_WHY"; exit 1; }
+  case "$PSTEP" in P1|P4) [ "$PT_P0A_AFTER" = "$P0A_KEPT" ] || { log "refused (series gate): the P0a PASS that opens the gate changed since the preflight"; exit 1; } ;; esac
   pt_reserve "$PT_NONCE" "$EXPH" "$PSTEP" || { log "refused: the reservation failed: $PT_WHY"; exit 1; }
   PT_RESERVED=1
   log "panic: nonce $PT_NONCE reserved in $PT_LEDGER ($(pt_planned "$PSTEP"))"
@@ -641,11 +660,13 @@ pt_follow_6min() {
 }
 # (fix1, finding 4) pt_seen_back: the 4.9 return, first sighting: the transport online, a readable
 # boot id other than BOOT0, sys.boot_completed 1 and kernel 4.9.*; T_BACK = the PC UTC when all of
-# them were seen (once). PT_NEWBOOT=1 once a new 4.9 boot id answered at all; PT_SAME=1 when BOOT0
-# answers again (the transport only dropped: the 18f checks below decide).
-T_BACK=; T_BACK_BOOT=; PT_NEWBOOT=0; PT_SAME=0; PT_NOTED=
+# them were seen (once). PT_NEWBOOT=1 once a new 4.9 boot id answered at all; (fix2) PT_SAME=1 when
+# the LATEST poll saw BOOT0 answering (the transport only dropped: the 18f checks below decide).
+# (fix2, finding 3) T_BACK comes only from here: a poll that saw all of them.
+T_BACK=; T_BACK_BOOT=; PT_NEWBOOT=0; PT_SAME=0; PT_NOTED=; PT_ROW1A=0
 pt_seen_back() {
   [ -z "$T_BACK" ] || return 0
+  PT_SAME=0
   online 5 || return 1
   rtj_bootv || return 1
   [ "$RTJ_BOOT" = "$BOOT0" ] && { PT_SAME=1; return 1; }
@@ -676,21 +697,38 @@ pt_a103_dl() {
   if [ -n "$tw" ] && [ "$cancel" = 0 ]; then PT_DL=$((tw + PT_T3)); PT_DLWHAT="T_write + 3 min"
   elif [ "$PSTEP" = P0x ] && [ -n "$tp" ]; then PT_DL=$((tp + PT_T15)); PT_DLWHAT="T_press + 15 min"; fi
 }
-# pt_dl_note: once the run's deadline has passed without a return, the A10.4 step, at once
+# pt_dl_note: (fix2, findings 2, 3) the deadline decision, made once the run's deadline has passed,
+# from a fresh poll and the first-seen return time against the deadline (never from the order of
+# the polls): back by then (T_back <= deadline): nothing; first seen after it: the late return, at
+# once; 4.9 still answering with BOOT0 at the latest poll: A10.3 row 1a, NO force restart
+# (PT_ROW1A=1: the capture is stopped and the run goes to the fenced handoff); otherwise the A10.4
+# force-restart step. Said once.
 pt_dl_note() {
-  [ -z "$T_BACK" ] && [ -z "$PT_NOTED" ] || return 0
+  [ -z "$PT_NOTED" ] || return 0
   pt_a103_dl
   [ "$(date -u +%s)" -gt "$PT_DL" ] || return 0
+  pt_seen_back
+  [ -n "$T_BACK" ] && [ "$T_BACK" -le "$PT_DL" ] && return 0
   PT_NOTED=1
+  if [ -n "$T_BACK" ]; then
+    log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)): first seen back at $(date -u -d "@$T_BACK" +%H:%M:%SZ), after it (scored as not back by the deadline). No force restart: the phone is back; this tool restores RECOVERY"
+    return 0
+  fi
+  if [ "$PT_SAME" = 1 ]; then
+    PT_ROW1A=1
+    log "A10.3 row 1a: 4.9 still answers with boot $BOOT0 (the boot before the request) at $PT_DLWHAT: NO force restart; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
+    return 0
+  fi
   log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go (Power + Volume Down, 7-10 s); this tool keeps waiting for the return and restores RECOVERY after it (else restore-after-hang.sh; Download Mode per the run sheet)"
 }
 # (panic r8 A9.3) after every return to 4.9 (last_kmsg and pmsg are already saved): battery status,
-# the RTC alarm state (/proc/driver/rtc alarm_IRQ, alrm_pending), RTC alarm lines in 4.9's dmesg,
+# the RTC alarm state (/proc/driver/rtc alarm_IRQ, alrm_pending; (fix2) the alarm's time and date),
+# RTC alarm lines in 4.9's dmesg,
 # PARAM env[0] (E6), BOOT; recorded in panic/after-checks.txt (compared with P0a's by
 # panic-score.pl). (fix1, finding 10) A value is recorded only from a complete read; anything else
 # is "unreadable", which the scorer never counts as equal.
 pt_after() {
-  local af=$D/panic/after-checks.txt v n a= p= t=
+  local af=$D/panic/after-checks.txt v n a= p= t= dt=
   : > "$af"
   v=unreadable; rtj_q 20 shell "su -c 'cat /sys/class/power_supply/battery/status'" && [[ $RTJ_Q =~ ^[A-Za-z][A-Za-z\ ]*$ ]] && v=$RTJ_Q
   pt_fact "$af" battery "$v"
@@ -698,10 +736,11 @@ pt_after() {
     while IFS= read -r n; do n=${n%$'\r'}
       [[ $n =~ ^alarm_IRQ[[:space:]]*:[[:space:]]*(yes|no)$ ]] && a=${BASH_REMATCH[1]}
       [[ $n =~ ^alrm_pending[[:space:]]*:[[:space:]]*(yes|no)$ ]] && p=${BASH_REMATCH[1]}
-      [[ $n =~ ^alrm_time[[:space:]]*:[[:space:]]*([0-9:*]+)$ ]] && t=${BASH_REMATCH[1]}
+      [[ $n =~ ^alrm_time[[:space:]]*:[[:space:]]*([0-9*]{2}:[0-9*]{2}:[0-9*]{2})$ ]] && t=${BASH_REMATCH[1]}
+      [[ $n =~ ^alrm_date[[:space:]]*:[[:space:]]*([0-9*]{4}-[0-9*]{2}-[0-9*]{2})$ ]] && dt=${BASH_REMATCH[1]}
     done <<< "$RTJ_Q"
   fi
-  pt_fact "$af" rtc_alarm_irq "${a:-unreadable}"; pt_fact "$af" rtc_alrm_pending "${p:-unreadable}"; pt_fact "$af" rtc_alrm_time "${t:-unreadable}"
+  pt_fact "$af" rtc_alarm_irq "${a:-unreadable}"; pt_fact "$af" rtc_alrm_pending "${p:-unreadable}"; pt_fact "$af" rtc_alrm_time "${t:-unreadable}"; pt_fact "$af" rtc_alrm_date "${dt:-unreadable}"
   v=unreadable
   if rtj_q 30 shell "su -c 'd=\$(dmesg) || exit 1; printf \"%s\\n\" \"\$d\" | grep -i rtc | grep -ci alarm; echo @end'"; then
     [[ ${RTJ_Q//$'\r'/} =~ ^([0-9]+)$'\n'@end$ ]] && v=${BASH_REMATCH[1]}
@@ -712,7 +751,7 @@ pt_after() {
   # (fix1, finding 5) BOOT in its own call (rt-op.sh bootsha)
   if pt_bootpin "$BOOT1"; then pt_fact "$PF" boot_after ok
   else pt_fact "$PF" boot_after "$([ "$PT_BOOTV" = unreadable ] && echo unreadable || echo bad)"; log "SERIES STOP: BOOT after the return: $PT_WHY"; fi
-  log "A9.3 after the return: battery '$(grep '^battery=' "$af" | cut -d= -f2-)', alarm_IRQ ${a:-unreadable}, alrm_pending ${p:-unreadable}, RTC alarm lines in dmesg $(grep '^rtc_dmesg=' "$af" | cut -d= -f2), E6 env[0]=$v, BOOT $(grep '^boot_after=' "$PF" | tail -1 | cut -d= -f2)"
+  log "A9.3 after the return: battery '$(grep '^battery=' "$af" | cut -d= -f2-)', alarm_IRQ ${a:-unreadable}, alrm_pending ${p:-unreadable}, alarm ${dt:-unreadable} ${t:-unreadable}, RTC alarm lines in dmesg $(grep '^rtc_dmesg=' "$af" | cut -d= -f2), E6 env[0]=$v, BOOT $(grep '^boot_after=' "$PF" | tail -1 | cut -d= -f2)"
 }
 C0=
 if [ -n "$PSTEP" ]; then
@@ -758,6 +797,8 @@ case $RRC in
 esac
 refused_reboot() { # $1 why: definite, nothing was or will be issued
   log "TRIAL FAILED: reboot request refused ($1)"
+  # (fix2, finding 1) the slot check reads BOOT bounded and without the lock: a hung BOOT read ends here
+  [ -n "$PSTEP" ] && [ "$RRC:$RTJ_FAIL" = 1:slot-check ] && log "panic: BOOT UNVERIFIED (or not the daily image) or RECOVERY not this pack in rt-op.sh's slot check: do not start the trial; RECOVERY is restored now, BOOT is pinned again at the end"
   # (panic r8 A10.3) not a definite refusal by A10.3's rule (no "failed <reason>"): row 1a
   [ -n "$PSTEP" ] && [ "$PT_REQ" = request ] && pt_follow_6min
   cap_stop
@@ -816,8 +857,13 @@ if [ -n "$PSTEP" ]; then
   PNEXT=0
   while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$SDL" ] && [ -z "$STOPSIG" ]; do
     if [ "$SECONDS" -ge "$PNEXT" ]; then PNEXT=$((SECONDS + 10)); pt_seen_back; pt_dl_note; fi
+    [ "$PT_ROW1A" = 1 ] && break
     sleep 0.2 & wait $!
   done
+  # (fix2, finding 2) A10.3 row 1a at the deadline: the capture ends now, the fenced handoff follows
+  if [ "$PT_ROW1A" = 1 ] && [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then
+    log "panic: stopping the capture now (A10.3 row 1a: 4.9 still on boot $BOOT0)"; progress "capture-stop row-1a"; cap_stop
+  fi
 fi
 while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$SDL" ] && [ -z "$STOPSIG" ]; do sleep 0.2 & wait $!; done
 if [ -n "$STOPSIG" ] && [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null; then
@@ -892,9 +938,9 @@ if [ -n "$PSTEP" ]; then
   while :; do
     pt_a103_dl; PDL=$((SECONDS + PT_DL + 60 - $(date -u +%s))); [ "$PDL" -le "$DL" ] || DL=$PDL
     [ "$SECONDS" -lt "$DL" ] || break
-    pt_seen_back && { back=1; break; }
+    pt_seen_back; pt_dl_note	# (fix2) the deadline decision from the first-seen time, whichever came first
+    [ -n "$T_BACK" ] && { back=1; break; }
     [ "$PT_SAME" = 1 ] && { back=1; break; }
-    pt_dl_note
     sleep 1 & wait $!
   done
   [ "$back" = 1 ] || [ "$PT_NEWBOOT" = 0 ] || back=1
@@ -907,19 +953,21 @@ while :; do
   sleep 1 & wait $!
 done
 fi
-[ "$back" = 1 ] || { [ -n "$PSTEP" ] && pt_fact "$PF" back 0; log "PHONE DID NOT RETURN (hang?)"; exit 3; }
+[ "$back" = 1 ] || { [ -n "$PSTEP" ] && { pt_fact "$PF" back 0; pt_fact "$PF" t_unseen "$(date -u +%s)"; }; log "PHONE DID NOT RETURN (hang?)"; exit 3; }
 DL=$((SECONDS + 600))
+[ -n "$PSTEP" ] && DL=$((SECONDS + PT_BOOTC))	# (fix2) 600 s; the host test shortens it (PANIC_BOOTC_SECS)
 while [ "$SECONDS" -lt "$DL" ]; do
   rtj_q 20 shell getprop sys.boot_completed; [ "$RTJ_Q" = 1 ] && break; sleep 5 & wait $!
 done
 kernel; K1=$KERNEL
 log "kernel $K1"
 
-ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$D/first-return-pmsg.bin"
+ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$D/first-return-pmsg.bin"; E2RC=$?
 # (panic r8 A9.3, A10.1) E7 next to E2, before anything else that could reboot; (fix1, finding 10)
 # each checked whole against the phone's own sha256 (a failed or partial transfer: not evidence)
 if [ -n "$PSTEP" ]; then
-  if pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$D/first-return-pmsg.bin"; then pt_fact "$PF" e2_xfer ok; else pt_fact "$PF" e2_xfer fail; log "E2: the pmsg transfer is not whole (INCONCLUSIVE evidence)"; fi
+  # (fix2, finding 8) a transfer command that failed disqualifies its output, whatever its hash
+  if [ "$E2RC" = 0 ] && pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$D/first-return-pmsg.bin"; then pt_fact "$PF" e2_xfer ok; else pt_fact "$PF" e2_xfer fail; log "E2: the pmsg transfer is not whole (INCONCLUSIVE evidence)"; fi
   if ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$D/panic/last_kmsg-after.bin" 2>/dev/null && pt_xcheck /proc/last_kmsg "$D/panic/last_kmsg-after.bin"; then pt_fact "$PF" e7_xfer ok
   else pt_fact "$PF" e7_xfer fail; log "E7: the last_kmsg transfer is not whole (INCONCLUSIVE evidence)"; fi
 fi
@@ -946,11 +994,18 @@ if [ -n "$PSTEP" ]; then
   # (fix1, finding 4) T_back is the first sighting of the booted new 4.9 (pt_seen_back, during or
   # after the capture); a boot that completed only after the polling ended is seen now (late); a
   # sighting of another boot than this one leaves the return time unresolved
-  if [ -z "$T_BACK" ]; then T_BACK=$(date -u +%s); T_BACK_BOOT=$BOOT1; log "panic: the return is seen only now (after the deadline's polling): T_back $(date -u -d "@$T_BACK" +%H:%M:%SZ)"; fi
-  if [ "$T_BACK_BOOT" = "$BOOT1" ]; then pt_fact "$PF" back 1; pt_fact "$PF" t_back "$T_BACK"
+  # (fix2, finding 3) T_back only from a poll that saw the new boot id, sys.boot_completed 1 and 4.9:
+  # a fresh one now if none did (never the time of this line); none at all: not back on Lineage
+  if [ -z "$T_BACK" ]; then pt_seen_back; pt_dl_note; fi
+  if [ -z "$T_BACK" ]; then
+    pt_fact "$PF" back 0; pt_fact "$PF" t_unseen "$(date -u +%s)"
+    log "panic: boot $BOOT1 was never seen with sys.boot_completed 1 on 4.9: not back on Lineage (A10.3: no return time)"
+  elif [ "$T_BACK_BOOT" = "$BOOT1" ]; then pt_fact "$PF" back 1; pt_fact "$PF" t_back "$T_BACK"
   else log "panic: T_back was seen on boot $T_BACK_BOOT, not $BOOT1: the return time is unresolved"; fi
   pt_fact "$PF" boot1 "$BOOT1"
   pt_after
+  # (fix2, finding 5) the return evidence ends on this boot id (the final pair must be on it too)
+  if rtj_bootv; then pt_fact "$PF" boot_evid_end "$RTJ_BOOT"; else pt_fact "$PF" boot_evid_end unreadable; fi
   perl "$TOOLS/panic-e7.pl" window "$D/panic/last_kmsg-after.bin" "$NR" "${C0:--}" > "$D/panic/e7.txt" 2>/dev/null
   log "E7: $(grep -E '^(w[1-5]|passes|pattern)=' "$D/panic/e7.txt" | tr '\n' ' ')"
 fi

@@ -6,7 +6,8 @@
 #   -Action verdict : (fix1) the run's scored verdict beside an existing reservation:
 #                     [IO.File]::Open(<Dir>\<Nonce>.verdict, CreateNew), written once; refused if it
 #                     exists or the reservation does not ("<UTC> verdict <step> <nonce> <pack sha256>
-#                     RETURNED <v> CAUSE <c>", read by run-trial.sh's series gate)
+#                     RETURNED <v> CAUSE <c> after <sha256|-> dir <trial dir>", (fix2) the trial dir
+#                     and its A9.3 after-checks' sha256; read by run-trial.sh's series gate)
 # Each write is flushed to disk (FileStream.Flush($true)) and the file is read back: its last line
 # must be <Line>. Prints "ok" last and exits 0 only then; any refusal or failure exits 3.
 param(

@@ -90,12 +90,13 @@ PRIV=/data/local/tmp/rt-priv
 RB=reboot
 HOLD=120
 TAKEWAIT=10
+BOOTWAIT=60	# (panic fix2) the BOOT read of exec reboot-recovery, at most (57 MB: about a second)
 LF=/data/local/tmp/rt-lock
 DIAG=/data/local/tmp/rt-diag.log
 ORIG=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 SNAP=$D/rt-snap.$$
 JREC=$D/rt-rec.$$
-trap 'rm -f "$SNAP" "$SNAP.z" "$SNAP.l" "$SNAP.n" "$SNAP.k" "$JREC" "$JREC.b"' EXIT
+trap 'rm -f "$SNAP" "$SNAP.z" "$SNAP.l" "$SNAP.n" "$SNAP.k" "$SNAP.b" "$JREC" "$JREC.b"' EXIT
 # (R18b D8) a pipeline fails when any of its commands fails (mksh, bash); every status that a
 # decision needs is also taken from single commands, not from pipelines
 set -o pipefail 2>/dev/null
@@ -131,10 +132,15 @@ set -o pipefail 2>/dev/null
 # the marker exclusively (noclobber: O_EXCL; it never replaces a file another init created), and
 # checks the lock's identity again before its "ok".
 # (panic r8 A3.4 item 2, A10.1) THE SLOT CHECK AND THE E7 BOUNDARY. exec reboot-recovery with two
-# digests, under the lock, after admission and the restart-command check and before "start": both
-# slots are read in full with O_DIRECT after their caches are dropped (RECOVERY as slothash, BOOT
-# the same way), both before either is compared; a read failure or a mismatch journals
-# "<id> failed reboot-recovery slot-check" and nothing is requested. Then "<5>rt-boundary <id>" is
+# digests, before "start": both slots are read in full with O_DIRECT after their caches are dropped
+# (RECOVERY as slothash, BOOT the same way), both before either is compared; a read failure or a
+# mismatch journals "<id> failed reboot-recovery slot-check" and nothing is requested. (panic fix2,
+# finding 1) BOOT is read FIRST, before the lock is taken, by a child that does not hold the lock's
+# fd 9, and waited for at most BOOTWAIT s (bootread): a BOOT read that hangs can never hold the lock
+# that the PC's automatic RECOVERY restore needs; the worker then takes the lock and journals the
+# slot-check failure as for any unreadable BOOT ("boot=timeout" in the diagnostics). No op writes
+# BOOT (A3.4 trust boundary), so the lock never fenced BOOT; RECOVERY is still read under the lock,
+# after admission and the restart-command check. Then "<5>rt-boundary <id>" is
 # written to /dev/kmsg and dmesg must hold exactly one line ending in "rt-boundary <id>" (4.9
 # returns the full count even when it drops a rate-limited write); otherwise "<id> failed
 # reboot-recovery boundary". The digests read go to the diagnostics log only. Without digests the
@@ -157,6 +163,20 @@ hashof() { HO=; ho=$(sha256sum "$1" 2>/dev/null) || return 1; HO=${ho%% *}; is_s
 slothash() { HO=; ho=$(dd if="$T" iflag=direct bs=1048576 2>/dev/null | sha256sum 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
 # bootslothash: HO = BOOT's sha256, read as slothash reads RECOVERY (panic r8 A3.4 item 2)
 bootslothash() { HO=; ho=$(dd if="$TB" iflag=direct bs=1048576 2>/dev/null | sha256sum 2>/dev/null) || return 1; HO=${ho%% *}; is_sha "$HO"; }
+# (panic fix2, finding 1) bootread: HB = BOOT's sha256 (bootslothash after its cache is dropped),
+# read by a child with fd 9 (the lock) closed, waited for at most BOOTWAIT s; else HB empty and
+# HBWHY = timeout | unreadable. A hung child is signalled and left behind: it holds no lock.
+bootread() {
+	HB=; HBWHY=unreadable; rm -f "$SNAP.b"
+	( trap - EXIT; blockdev --flushbufs "$TB" 2>/dev/null && bootslothash && printf '%s\n' "$HO" > "$SNAP.b" ) 9>&- < /dev/null > /dev/null 2>&1 &
+	bp=$!; bi=0
+	while kill -0 "$bp" 2>/dev/null; do
+		[ "$bi" -ge $((BOOTWAIT * 2)) ] && { kill "$bp" 2>/dev/null; HBWHY=timeout; return 1; }
+		sleep 0.5; bi=$((bi + 1))
+	done
+	wait "$bp" || return 1
+	IFS= read -r HB < "$SNAP.b" 2>/dev/null && is_sha "$HB" || { HB=; return 1; }
+}
 # diag <line>: the non-authoritative log (refused workers, the reboot command's status)
 diag() { printf '%s\n' "$*" >> "$DIAG" 2>/dev/null; return 0; }
 # the lock file must be a regular file (or not exist yet): never a directory or a symlink
@@ -480,6 +500,8 @@ c_bootsha() {
 	echo "boot $HO"; end 0
 }
 c_exec() {
+	# (panic fix2, finding 1) BOOT first, bounded, without the lock (bootread)
+	HB=; HBWHY=; if [ "$OP" = reboot-recovery ] && [ -n "$wantr" ]; then bootread; fi
 	lock || { diag "$NONCE rejected $OP $$ $LKWHY"; exit 3; }
 	curboot || { diag "$NONCE rejected $OP $$ boot-unreadable"; exit 3; }
 	LOCKED=1; jscan "$CB" || { diag "$NONCE rejected $OP $$ damaged"; exit 3; }	# nothing may be appended
@@ -516,11 +538,11 @@ c_exec() {
 		# (R18c B2) the restart command must be there and executable, before anything is recorded
 		rbp=$(command -v "$RB" 2>/dev/null) && [ -f "$rbp" ] && [ -x "$rbp" ] || fail no-reboot-cmd
 		if [ "$OP" = reboot-recovery ] && [ -n "$wantr" ]; then
-			# (panic r8 A3.4 item 2) both slots read in full before either is compared
-			hr=; hb=
+			# (panic r8 A3.4 item 2) both slots read in full before either is compared; (fix2) BOOT
+			# was read before the lock (bootread), RECOVERY is read now, under it
+			hr=; hb=$HB
 			blockdev --flushbufs "$T" 2>/dev/null && slothash && hr=$HO
-			blockdev --flushbufs "$TB" 2>/dev/null && bootslothash && hb=$HO
-			diag "$NONCE slots $OP $$ recovery=${hr:-unreadable} boot=${hb:-unreadable}"
+			diag "$NONCE slots $OP $$ recovery=${hr:-unreadable} boot=${hb:-${HBWHY:-unreadable}}"
 			[ -n "$hr" ] && [ -n "$hb" ] || fail slot-check
 			[ "$hr" = "$wantr" ] && [ "$hb" = "$wantb" ] || fail slot-check
 			# (A10.1) the E7 boundary marker, read back from dmesg before anything is requested

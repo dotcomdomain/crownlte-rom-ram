@@ -198,6 +198,14 @@ export PATH=/usr/bin:/bin:$PATH	# the mock's own machinery (rt-op.sh runs with a
 o=; dir=; for a; do case "$a" in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; iflag=direct) dir=1 ;; esac; done
 if [ -z "$o" ]; then	# (R18c S1) a read of the slot to stdout (the read-back), the RECOVERY hooks here
 	echo "dd-read${dir:+-direct} $i" >> "$PHONE/events"
+	# (panic fix2) a BOOT read by a process holding fd 9 (rt-op.sh's lock) is recorded; boot_hang_exec
+	# <secs>: the next BOOT read after a reboot-recovery dispatch (exec's slot check) hangs, once
+	if [[ $i == */BOOT ]]; then
+		{ : >&9; } 2>/dev/null && echo "boot-read-holds-fd9" >> "$PHONE/events"
+		if [ -e "$PHONE/boot_hang_exec" ] && grep -q " dispatched reboot-recovery " "$PHONE/journal" 2>/dev/null; then
+			hs=$(cat "$PHONE/boot_hang_exec"); rm -f "$PHONE/boot_hang_exec"; echo "boot-read-hang" >> "$PHONE/events"; sleep "$hs"
+		fi
+	fi
 	# (panic fix1) BOOT reads after a completed flash: slow (boot_read_slow: seconds) or failing
 	if [[ $i == */BOOT ]] && grep -q " done flash " "$PHONE/journal" 2>/dev/null; then
 		[ -e "$PHONE/boot_read_slow" ] && sleep "$(cat "$PHONE/boot_read_slow")"
@@ -357,7 +365,9 @@ shell)
 	path=$W_FBIN:$W_TOOLBIN; [ -e "$P/journal_nosync" ] && path=$W_FBIN/nosync:$path
 	case "$c" in
 	"uname -r") rd kernel 4.9.337-lineage ;;
-	"getprop sys.boot_completed") echo 1 ;;
+	# (panic fix2) bc_after <n>: sys.boot_completed is 1 only after the run's T_disp + n (panic/facts.txt)
+	"getprop sys.boot_completed") if [ -e "$P/bc_after" ]; then td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1)
+			if [ -n "$td" ] && [ "$(date -u +%s)" -gt $((td + $(rd bc_after 0))) ]; then echo 1; else echo 0; fi; else echo 1; fi ;;
 	"getprop persist.vendor.recovery_update") [ -e "$P/getprop_slow" ] && { touch "$P/getprop_inflight"; sleep 6; }	# (R18c PB2)
 		rd recovery_update "" ;;	# (R18b P2) Lineage's recovery updater
 	"sleep5") sleep 5; echo done ;;	# (R18b P5) a call that outlives its deadline
@@ -390,6 +400,9 @@ shell)
 		case "$a" in
 		"state "*) [ -e "$P/state_slow" ] && { sleep 20; echo late-client >> "$P/events"; } ;;	# (R18b P5) it writes after its wait
 		"dispatch "*) [ -e "$P/slow_dispatch" ] && { rm -f "$P/slow_dispatch"; touch "$P/dispatching"; sleep 2; } ;;
+		# (panic fix2) flip_bootsha: at the bootsha calls it lists (1, 2, ...) the phone has rebooted first
+		"bootsha "*) n=$(( $(rd nbootsha 0) + 1 )); echo $n > "$P/nbootsha"
+			[ -e "$P/flip_bootsha" ] && grep -qx "$n" "$P/flip_bootsha" && { echo "2222aaaa-2222-3333-4444-$(printf %012d $n)" > "$P/boot"; echo "boot-flip $n" >> "$P/events"; } ;;
 		"abandon "*) [ -e "$P/abandon_noop" ] && { printf 'ok\n@rtj-end\n'; exit 0; } ;;
 		"verify "*)
 			if [ -e "$P/watch_final_verify" ] && grep -q "TRIAL INDETERMINATE:" "$P/out"; then
@@ -430,7 +443,7 @@ shell)
 	# (panic r8) the A9.3 reads on 4.9 and the E7 save
 	"su -c 'cat /proc/partitions'") if [ -e "$P/partitions" ]; then cat "$P/partitions"; else printf 'major minor  #blocks  name\n\n   8        0  1 sda\n   8       11  1 sda11\n   8       16  1 sdb\n'; fi ;;
 	# (panic fix1) panic-lib.sh pt_usb_sh: usb_fail: the usb-storage directory cannot be listed
-	*"for d in usb-storage uas; do p=/sys/bus/usb/drivers/"*)
+	*"; b=/sys/bus; if bl="*)
 		if [ -e "$P/usb_fail" ]; then echo "@usbfail usb-storage"; else echo "@usbdrv usb-storage"; [ -e "$P/usbls" ] && cat "$P/usbls"; fi
 		echo "@usbabsent uas"; [ -e "$P/usb_fail" ] || echo "@usbok" ;;
 	# (panic fix1) the phone's own sha256 of a saved file (pt_xcheck); lk_xfer_bad / pmsg_xfer_bad: another digest
@@ -445,7 +458,9 @@ shell)
 		printf ' %08x' $w0 3 0x4f4c 0 0 0 0 0 0 0 0x55ff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0; echo ;;
 	"su -c 'cat /proc/last_kmsg'") "$W_FBIN/../lastkmsg" ;;
 	"su -c 'cat /sys/class/power_supply/battery/status'") echo Charging ;;
-	"su -c 'cat /proc/driver/rtc'") printf 'rtc_time\t: 10:00:00\nalrm_time\t: 00:00:00\nalarm_IRQ\t: no\nalrm_pending\t: no\n' ;;
+	# (panic fix2) rtc_alarm_after: the alarm time after the reboot
+	"su -c 'cat /proc/driver/rtc'") at=00:00:00; [ -e "$P/rtc_alarm_after" ] && [ -e "$P/rebooted_flag" ] && at=$(cat "$P/rtc_alarm_after")
+		printf 'rtc_time\t: 10:00:00\nalrm_time\t: %s\nalrm_date\t: 1970-01-01\nalarm_IRQ\t: no\nalrm_pending\t: no\n' "$at" ;;
 	*"grep -c -i alarm"*) echo 0 ;;
 	*"cat /data/local/tmp/rt-journal2"*) cat "$P/journal" ;;
 	*"grep ^boot="*) echo "boot=booted" ;;
@@ -457,7 +472,7 @@ shell)
 			"$W_FBIN/../launch" 0 flash cf $b "$P/racesrc" "$(rd racesrc "")"
 			for i in $(seq 1 150); do grep -q "^cf done " "$P/journal" && break; sleep 0.1; done
 		fi ;;
-	*pmsg-ramoops*) echo "[  602.284874] reboot: Restarting system" ;;
+	*pmsg-ramoops*) echo "[  602.284874] reboot: Restarting system"; [ ! -e "$P/pmsg_cat_fail" ] || exit 1 ;;	# (fix2) the content, then a failure
 	*reset_reason*) echo "reason" ;;
 	*) echo "UNEXPECTED shell $c" >> "$P/calls.log"; exit 1 ;;
 	esac ;;
@@ -506,7 +521,7 @@ setup() {
 	    -e "s#^BF=/proc/sys/kernel/random/boot_id\$#BF=$PHONE/boot#" -e "s#^PRIV=/data/local/tmp/rt-priv\$#PRIV=$PHONE/rt-priv#" \
 	    -e "s#^LF=/data/local/tmp/rt-lock\$#LF=$PHONE/rt-lock#" -e "s#^DIAG=/data/local/tmp/rt-diag.log\$#DIAG=$PHONE/rt-diag.log#" \
 	    -e "s#^TB=/dev/block/by-name/BOOT\$#TB=$PHONE/BOOT#" -e "s#^KMSG=/dev/kmsg\$#KMSG=$PHONE/kmsg#" \
-	    -e "s#^HOLD=120\$#HOLD=${SETUP_HOLD:-4}#" -e "s#^TAKEWAIT=10\$#TAKEWAIT=${SETUP_TAKEWAIT:-10}#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
+	    -e "s#^HOLD=120\$#HOLD=${SETUP_HOLD:-4}#" -e "s#^BOOTWAIT=60#BOOTWAIT=${SETUP_BOOTWAIT:-3}#" -e "s#^TAKEWAIT=10\$#TAKEWAIT=${SETUP_TAKEWAIT:-10}#" "$SRC/rt-op.sh" > "$PHONE/rt-op.sh"
 	echo $BOOTH > "$PHONE/BOOT"
 	# never the host's own reboot (the build host runs this as root): rt-op.sh's RB is the bare
 	# name, found only on its restricted PATH (fbin, toolbin)
@@ -1930,7 +1945,7 @@ pman() {
 }
 psetup() { setup "$1"; echo "$DBOOT" > "$PHONE/BOOT"; mkdir -p "$PHONE/ledger"; pman "${2:-P0a}"; PSTEP=${2:-P0a}; }
 penv() { echo PANIC_ROLLBACK=${PRB:-$W/prb} PANIC_LEDGER_DIR=${PLED:-$PHONE/ledger} PANIC_SSH=$W/pssh PANIC_ALLOWLIST_SHA256=${PALSHA:-$ALSHA} \
-	PANIC_BRIGHT_MEMBER_SHA256=$BRSHA PANIC_CONFIRM=${PCONF:-A0-accepted,owner-present,nothing-attached} PANIC_T6=${PT6:-5}; }
+	PANIC_BRIGHT_MEMBER_SHA256=$BRSHA PANIC_CONFIRM=${PCONF:-A0-accepted,owner-present,nothing-attached} PANIC_T6=${PT6:-20}; }	# (fix2) 20: the mock returns within it (the scorer takes the same deadlines)
 pgo() { local t0=$SECONDS; env $(renv) $(penv) ${GOENV:-} timeout 400 bash "$RT" --panic-step "$PSTEP" "$TD" ${GOSECS:-3} "$W/cap.ps1" ${PNOEXP:-$IMG} > "$PHONE/out" 2>&1; RC=$?; DUR=$((SECONDS - t0)); }
 pf() { grep -qx -- "$1" "$TD/panic/facts.txt"; }
 nothing_written() { ! grep -q " dispatched flash " "$PHONE/journal" && [ "$(rec)" = $RESTORE ] && [ ! -e "$PHONE/ledger/$NONCE" ]; }
@@ -1946,8 +1961,8 @@ check 'awk -v l="launch reboot-recovery $NRID" -v f="flushbufs $PHONE/BOOT" -v r
 check 'grep -q "launch reboot-recovery $NRID" "$PHONE/events" && grep -q "dispatch reboot-recovery $NRID" "$PHONE/events" && grep -q "rt-op.sh exec reboot-recovery $NRID $BOOT0 $IMG $DBOOT" "$PHONE/calls.log"' "exec reboot-recovery carried both digests"
 check 'pf a93_pre=ok && pf c0=42 && pf request=request && pf back=1 && pf e6=0 && pf boot_after=ok && grep -q "^t_disp=[0-9]*$" "$TD/panic/facts.txt" && grep -q "^t_disp=" "$TD/panic/run.txt"' "facts: $(tr "\n" " " < "$TD/panic/facts.txt")"
 check 'pf boot_final=ok && pf e2_xfer=ok && pf e7_xfer=ok && grep -q "^t_back=[0-9]*$" "$TD/panic/facts.txt" && has "panic: BOOT is the daily image $DBOOT (final, rt-op.sh bootsha)"' "(fix1) the final BOOT pin, the whole E2/E7 transfers, T_back"
-check 'grep -qE "^[0-9T:-]+Z verdict P0a $NONCE $IMG RETURNED (PASS|FAIL|INCONCLUSIVE) CAUSE (FAIL|INCONCLUSIVE)\$" "$PHONE/ledger/$NONCE.verdict" && has "verdict recorded in"' "(fix1, finding 1) the verdict recorded once beside the reservation: $(cat "$PHONE/ledger/$NONCE.verdict" 2>/dev/null)"
-check 'grep -q "^rtc_alarm_irq=no$" "$TD/panic/after-checks.txt" && grep -q "^rtc_alrm_pending=no$" "$TD/panic/after-checks.txt" && grep -q "^rtc_dmesg=0$" "$TD/panic/after-checks.txt" && grep -q "^battery=Charging$" "$TD/panic/after-checks.txt"' "(fix1, finding 10) the A9.3 after-checks with the RTC alarm state: $(tr "\n" " " < "$TD/panic/after-checks.txt")"
+check 'grep -qE "^[0-9T:-]+Z verdict P0a $NONCE $IMG RETURNED (PASS|FAIL|INCONCLUSIVE) CAUSE (FAIL|INCONCLUSIVE) after $(sha256sum < "$TD/panic/after-checks.txt" | cut -c1-64) dir $(cd "$TD" && pwd -P)\$" "$PHONE/ledger/$NONCE.verdict" && has "verdict recorded in"' "(fix1, finding 1) the verdict recorded once beside the reservation: $(cat "$PHONE/ledger/$NONCE.verdict" 2>/dev/null)"
+check 'grep -q "^rtc_alarm_irq=no$" "$TD/panic/after-checks.txt" && grep -q "^rtc_alrm_pending=no$" "$TD/panic/after-checks.txt" && grep -qx rtc_alrm_time=00:00:00 "$TD/panic/after-checks.txt" && grep -qx rtc_alrm_date=1970-01-01 "$TD/panic/after-checks.txt" && grep -q "^rtc_dmesg=0$" "$TD/panic/after-checks.txt" && grep -q "^battery=Charging$" "$TD/panic/after-checks.txt"' "(fix1, finding 10) the A9.3 after-checks with the RTC alarm state: $(tr "\n" " " < "$TD/panic/after-checks.txt")"
 check 'has "A9.3: PARAM env\[0\]=0 env\[2\]=0x4f4c env\[4\]=0 env\[0x1c\]=0" && has "A9.3: E7 baseline C0=42" && [ -s "$TD/panic/last_kmsg-before.bin" ] && [ -s "$TD/panic/last_kmsg-after.bin" ]' "A9.3 lines and the saved last_kmsg"
 check 'grep -qx w1=pass "$TD/panic/e7.txt" && grep -qx pattern=two-pass "$TD/panic/e7.txt" && grep -qx w5=pass "$TD/panic/e7.txt"' "E7 of the mock return: $(tr "\n" " " < "$TD/panic/e7.txt" 2>/dev/null)"
 check 'has "RETURNED " && has "CAUSE INCONCLUSIVE" && retbefore && [ -s "$TD/panic/verdict.txt" ]' "RETURNED/CAUSE printed before the final verdict"
@@ -1955,6 +1970,8 @@ check 'has "panic preflight: BOOT is the daily image $DBOOT (rt-op.sh bootsha" &
 check '[ "$(grep -c "rt-op.sh bootsha " "$PHONE/calls.log")" -ge 4 ] && ! grep -q "rt-op.sh verify .*boot" "$PHONE/calls.log"' "(fix1, finding 5) BOOT read in calls of its own (preflight, after the flash, after the return, final): $(grep -c "rt-op.sh bootsha " "$PHONE/calls.log")"
 check 'pinned && noadbreboot && ! grep -q UNEXPECTED "$PHONE/calls.log"' "unexpected call: $(grep UNEXPECTED "$PHONE/calls.log" | head -2)"
 check 'grep -q "^dd-read-direct $PHONE/BOOT$" "$PHONE/events" && ! grep -q "^dd-read $PHONE/BOOT$" "$PHONE/events" && before "flushbufs $PHONE/BOOT" "dd-read-direct $PHONE/BOOT" && pf recovery_verified=1' "BOOT read with O_DIRECT after its cache was dropped; recovery_verified"
+fv() { sed -n "s/^$1=//p" "$TD/panic/facts.txt" | tail -1; }
+check '! grep -q "^boot-read-holds-fd9$" "$PHONE/events" && pf final_pair=bound && [ -n "$(fv boot1)" ] && [ "$(fv final_boot)" = "$(fv boot1)" ] && [ "$(fv boot_evid_end)" = "$(fv boot1)" ] && [ "$(fv boot_seen)" = "$(fv boot1)" ]' "(fix2, findings 1, 5) no BOOT read held the lock's fd; the final pair and the return evidence on one boot: $(grep -E "^(boot|final_)" "$TD/panic/facts.txt" | tr "\n" " ")"
 T=panic-archive; psetup panic-archive; mkdir -p "$TD/panic"; echo old > "$TD/panic/facts.txt"; echo x > "$TD/press.flag"; pgo
 check '[ $RC = 0 ] && [ "$(cat "$TD"/attempt-*/panic/facts.txt)" = old ] && [ -e "$TD"/attempt-*/press.flag ] && pf step=P0a && [ ! -e "$TD/press.flag" ]' "an earlier attempt's panic dir and press flag are archived (rc $RC)"
 T=panic-relaunch; psetup panic-relaunch; echo reboot-recovery > "$PHONE/hold_lock"; echo 1 > "$PHONE/hold_until_busy"; pgo
@@ -2028,7 +2045,7 @@ check '! grep -q "rt-op.sh bootsha" "$PHONE/calls.log" && ! grep -q "^dd-read[a-
 
 # A10.3 row 1a, a withdrawn request, a phone that does not return
 T=panic-1a; psetup panic-1a; echo noop > "$PHONE/reboot_mode"; PT6=8 pgo
-check '[ $RC = 3 ] && pf still_boot0=1 && has "RETURNED INCONCLUSIVE (row 1a)" && retbefore && has "following boot $BOOT0 until T_disp + 6 min"' "a request that never left boot $BOOT0 (rc $RC): $(grep -E "RETURNED|following" "$PHONE/out" | tr "\n" " ")"
+check '[ $RC = 3 ] && pf still_boot0=1 && has "RETURNED INCONCLUSIVE (row 1a)" && retbefore && has "following boot $BOOT0 until T_disp + 6 min" && pf recovery_verified=0 && pf final_pair=bound' "a request that never left boot $BOOT0 (rc $RC): $(grep -E "RETURNED|following" "$PHONE/out" | tr "\n" " ")"
 check 'pf t_still=[0-9]* || grep -q "^t_still=[0-9]*$" "$TD/panic/facts.txt"' "(fix1) the moment 4.9 still answered with BOOT0 is recorded (t_still)"
 # (fix1, finding 3) the fenced closure of a row 1a run: restore-after-hang.sh --status --panic
 NR1A=$(grep -o "[^ ]* dispatched reboot-recovery" "$PHONE/journal" | cut -d" " -f1)
@@ -2040,6 +2057,12 @@ rah --status --panic "$TD"
 check '[ $RC = 0 ] && has "panic closure recorded" && grep -qx closure=ok "$TD/panic/closure.txt" && grep -qx "boot=$DBOOT" "$TD/panic/closure.txt" && grep -qx lk_xfer=ok "$TD/panic/closure.txt" && grep -qx pmsg_xfer=ok "$TD/panic/closure.txt" && grep -qx w1=pass "$TD/panic/e7-handoff.txt" && grep -qx handoff_only=1 "$TD/panic/e7-handoff.txt"' "--status --panic: BOOT pinned, the closure window saved whole (rc $RC): $(tr "\n" " " < "$TD/panic/closure.txt" 2>/dev/null) / $(tr "\n" " " < "$TD/panic/e7-handoff.txt" 2>/dev/null)"
 perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1
 check 'grep -q "^RETURNED INCONCLUSIVE (row 1a): no trial boot" "$PHONE/score" && grep -q "RETURNED INCONCLUSIVE " "$PHONE/ledger/$NONCE.verdict"' "rescored after the closure: no trial boot; the recorded verdict stays the run's own: $(head -1 "$PHONE/score")"
+# (fix2, findings 6, 8) the closure's pmsg command fails (its output matches the phone's hash): no E2,
+# so never "no trial boot"
+rm -f "$TD/panic/pmsg-handoff.bin"; touch "$PHONE/pmsg_cat_fail"; rah --status --panic "$TD"; rm -f "$PHONE/pmsg_cat_fail"
+check '[ $RC = 0 ] && [ "$(grep "^pmsg_xfer=" "$TD/panic/closure.txt" | tail -1)" = pmsg_xfer=fail ] && [ ! -e "$TD/panic/pmsg-handoff.bin" ]' "(fix2) a closure whose pmsg transfer command failed: pmsg_xfer=fail (rc $RC)"
+perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1
+check 'grep -q "^RETURNED INCONCLUSIVE (row 1a): unresolved: .*E2 (pmsg) is not available whole" "$PHONE/score"' "(fix2, finding 6) without a whole E2 the closure never gives 'no trial boot': $(head -1 "$PHONE/score")"
 rm -f "$TD/panic/last_kmsg-handoff.bin" "$TD/panic/pmsg-handoff.bin" "$TD/panic/e7-handoff.txt"; touch "$PHONE/lk_xfer_bad"; rah --status --panic "$TD"; rm -f "$PHONE/lk_xfer_bad"
 check '[ $RC = 0 ] && [ "$(grep "^lk_xfer=" "$TD/panic/closure.txt" | tail -1)" = lk_xfer=fail ] && [ ! -e "$TD/panic/last_kmsg-handoff.bin" ] && [ ! -e "$TD/panic/e7-handoff.txt" ]' "a closure window that is not saved whole is dropped, not evaluated (rc $RC)"
 perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1
@@ -2054,7 +2077,7 @@ check '[ $RC = 4 ] && pf request=request && pf rtj_fail=withdrawn && pf still_bo
 T=panic-noreturn; psetup panic-noreturn; echo noreturn > "$PHONE/reboot_mode"; PT6=3 TRET=5 pgo
 check '[ $RC = 3 ] && pf back=0 && has "RETURNED FAIL (row 9)" && has "CAUSE FAIL" && retbefore && [ "$DUR" -ge 60 ]' "not back: row 9 after the A10.3 deadline (rc $RC, ${DUR}s): $(grep -E "RETURNED|DID NOT" "$PHONE/out" | tr "\n" " ")"
 check 'has "A10.3: NOT BACK on Lineage by T_disp + 6 min" && [ "$(grep -c "A10.3: NOT BACK" "$PHONE/out")" = 1 ]' "(fix1, finding 4) the A10.4 step printed once at the deadline"
-check 'pf recovery_verified=0 && pf boot_final=unreadable && lastv armed' "(fix1, finding 2) a final verdict that did not verify RECOVERY is recorded as such; BOOT unreadable"
+check 'pf recovery_verified=0 && pf boot_final=unbound && pf final_pair=unbound && lastv armed' "(fix1, finding 2) a final verdict that did not verify RECOVERY is recorded as such; (fix2) the final pair unbound (no 4.9)"
 
 # (fix1, finding 4) the return is seen during a long capture; T_back is its first sighting
 lnum() { grep -n -- "$1" "$PHONE/out" | head -1 | cut -d: -f1; }
@@ -2077,10 +2100,55 @@ T=panic-gate; psetup panic-gate P0x; pgo
 check '[ $RC = 1 ] && has "refused (series gate): step P0x needs a RETURNED PASS of P0a first" && nothing_written' "P0x before any P0a: refused by the gate, nothing written (rc $RC)"
 T=panic-gate2; psetup panic-gate2 P0x
 printf '2026-11-26T01:00:00Z %s 1111111111111111 P0a arm\n' $IMG > "$PHONE/ledger/1111111111111111"
-printf '2026-11-26T02:00:00Z verdict P0a 1111111111111111 %s RETURNED INCONCLUSIVE CAUSE INCONCLUSIVE\n' $IMG > "$PHONE/ledger/1111111111111111.verdict"; pgo
+printf '2026-11-26T02:00:00Z verdict P0a 1111111111111111 %s RETURNED INCONCLUSIVE CAUSE INCONCLUSIVE after - dir -\n' $IMG > "$PHONE/ledger/1111111111111111.verdict"; pgo
 check '[ $RC = 1 ] && has "refused (series gate): step P0x needs P0a.s latest result to be RETURNED PASS, and it is INCONCLUSIVE" && ! grep -q " dispatched flash " "$PHONE/journal"' "P0x after an INCONCLUSIVE P0a: refused (rc $RC)"
 sed -i 's/RETURNED INCONCLUSIVE/RETURNED PASS/' "$PHONE/ledger/1111111111111111.verdict"; pgo
 check 'has "panic preflight: series gate open for P0x (latest results PASS: P0a)" && grep -q " dispatched flash " "$PHONE/journal" && [ -s "$PHONE/ledger/$NONCE.verdict" ]' "P0x after a P0a PASS: the gate opens; the run is recorded (rc $RC)"
 T=panic-a93-usbfail; psetup panic-a93-usbfail; touch "$PHONE/usb_fail"; pgo; a93 "the USB driver directories could not be listed" "(fix1, finding 7) a usb-storage directory that cannot be listed"
+
+# ---- (fix2) Sol harness R2 findings 1-8 ------------------------------------------------------------------
+# finding 1: exec reboot-recovery's BOOT read hangs: bounded, without the lock; the restore stays automatic
+T=fix2-boot-hang; psetup fix2-boot-hang; echo 20 > "$PHONE/boot_hang_exec"; pgo
+check '[ $RC = 4 ] && jonly " failed reboot-recovery slot-check$" && grep -q " slots reboot-recovery .* boot=timeout$" "$PHONE/rt-diag.log" && ! jonly " start reboot-recovery " && [ "$(grep -c "^reboot-cmd" "$PHONE/events")" = 0 ]' "a hung BOOT read in exec reboot-recovery: slot-check after BOOTWAIT, nothing requested (rc $RC): $(tr "\n" "|" < "$PHONE/journal") / $(tr "\n" "|" < "$PHONE/rt-diag.log")"
+check 'grep -q "^boot-read-hang$" "$PHONE/events" && ! grep -q "^boot-read-holds-fd9$" "$PHONE/events" && [ "$(nrestore)" = 1 ] && [ "$(rec)" = $RESTORE ] && lastv ok && ! has "TRIAL INDETERMINATE" && ! has "RECOVERY STILL ARMED"' "the hung BOOT reader never held the lock: RECOVERY restored automatically and verified: $(grep -E "INDETERMINATE|STILL|refused" "$PHONE/out" | head -3 | tr "\n" " ")"
+check 'has "BOOT UNVERIFIED" && pf request=refused && pf rtj_fail=slot-check && has "RETURNED INCONCLUSIVE (row 1)" && pf boot_final=ok' "the operator is told: BOOT unverified, no trial; row 1; BOOT pinned again at the end"
+# finding 2: 4.9 still on BOOT0 at the deadline during a long capture: row 1a, no force restart
+T=fix2-boot0-capture; psetup fix2-boot0-capture; echo sameboot > "$PHONE/reboot_mode"; echo 8 > "$PHONE/return_delay"; echo 40 > "$PHONE/cap_secs"; PT6=14 GOSECS=40 pgo
+check '[ $RC = 3 ] && has "A10.3 row 1a: 4.9 still answers with boot $BOOT0" && ! has "force-restarts" && has "stopping the capture now" && prog "capture-stop row-1a" && pf still_boot0=1 && has "RETURNED INCONCLUSIVE (row 1a)"' "BOOT0 seen at the deadline during a 40 s capture: row 1a, the capture stopped, no force restart (rc $RC, ${DUR}s): $(grep -E "A10.3|RETURNED|capture" "$PHONE/out" | tr "\n" " ")"
+# finding 3: a return first seen after the deadline; a boot that never completes
+T=fix2-late-seen; psetup fix2-late-seen; echo 5 > "$PHONE/bc_after"; PT6=5 pgo
+check '[ $RC = 0 ] && has "first seen back at" && ! has "force-restarts" && [ "$(grep -c "A10.3: NOT BACK" "$PHONE/out")" = 1 ] && pf back=1 && [ "$(fv t_back)" -gt "$(( $(fv t_disp) + 5 ))" ] && has "RETURNED FAIL (row 9)"' "a return first seen after the deadline: the late note, scored not back (rc $RC): $(grep -E "NOT BACK|RETURNED" "$PHONE/out" | tr "\n" " ")"
+T=fix2-bc-never; psetup fix2-bc-never; echo 100000 > "$PHONE/bc_after"; PT6=3 GOENV="PANIC_BOOTC_SECS=5" pgo; GOENV=
+check 'pf back=0 && grep -q "^t_unseen=[0-9]*$" "$TD/panic/facts.txt" && ! grep -q "^t_back=" "$TD/panic/facts.txt" && has "was never seen with sys.boot_completed 1" && has "RETURNED FAIL (row 9)"' "a new boot whose sys.boot_completed never reads 1: not back, no T_back (rc $RC): $(grep -E "never seen|RETURNED" "$PHONE/out" | tr "\n" " ")"
+# finding 4: P1's A9.3 baseline only from the record of the P0a PASS that opened the gate
+p1led() { # <after sha256|-> <dir|->: PASS records of P0a..N2 (P0a's with that baseline)
+	local i=1 st a d
+	for st in P0a P0x P0b P8 N1 N2; do
+		a=-; d=-; [ $st = P0a ] && { a=$1; d=$2; }
+		printf '2026-11-26T0%d:00:00Z %s 100000000000000%d %s arm\n' $i $IMG $i $st > "$PHONE/ledger/100000000000000$i"
+		printf '2026-11-26T0%d:30:00Z verdict %s 100000000000000%d %s RETURNED PASS CAUSE INCONCLUSIVE after %s dir %s\n' $i $st $i $IMG "$a" "$d" > "$PHONE/ledger/100000000000000$i.verdict"
+		i=$((i + 1))
+	done
+}
+T=fix2-p1-base; psetup fix2-p1-base P1; mkdir -p "$PHONE/p0a/panic" "$PHONE/other/panic"
+printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_alrm_time=00:00:00\nrtc_alrm_date=1970-01-01\nrtc_dmesg=0\ne6=0\n' > "$PHONE/p0a/panic/after-checks.txt"
+cp "$PHONE/p0a/panic/after-checks.txt" "$PHONE/other/panic/after-checks.txt"; P0AS=$(shaf "$PHONE/p0a/panic/after-checks.txt")
+gref() { PR1=$1; check '[ $RC = 1 ] && has "refused (series gate): $PR1" && nothing_written && ! has "RETURNED "' "$2 (rc $RC): $(grep refused "$PHONE/out" | head -1)"; }
+p1led - -; GOENV="PANIC_P0A_DIR=$PHONE/other" pgo; GOENV=
+gref "step P1 needs the A9.3 baseline of the P0a PASS 1000000000000001, and its verdict record names none" "P1 whose P0a record names no baseline (PANIC_P0A_DIR is no source)"
+p1led "$P0AS" "$PHONE/p0a"; echo "battery=Charging" >> "$PHONE/p0a/panic/after-checks.txt"; pgo
+gref "step P1: the P0a A9.3 baseline .* (a stale or changed attempt)" "P1 whose P0a baseline changed since its record (a stale attempt)"
+cp "$PHONE/other/panic/after-checks.txt" "$PHONE/p0a/panic/after-checks.txt"; pgo
+check '[ $RC = 0 ] && has "kept as panic/p0a-after-checks.txt" && cmp -s "$TD/panic/p0a-after-checks.txt" "$PHONE/p0a/panic/after-checks.txt" && pf p0a_after=$P0AS && pf p0a_nonce=1000000000000001' "P1 with the P0a PASS's baseline: kept with the run, pinned (rc $RC): $(grep -E "refused|baseline" "$PHONE/out" | head -2 | tr "\n" " ")"
+# finding 5: a reboot between the final RECOVERY verification and the BOOT pin
+T=fix2-pair-flip; psetup fix2-pair-flip; echo 4 > "$PHONE/flip_bootsha"; pgo
+check '[ $RC = 0 ] && grep -q "^boot-flip 4$" "$PHONE/events" && has "reading it again once" && pf final_pair=bound && [ -n "$(fv final_boot)" ] && [ "$(fv final_boot)" != "$(fv boot1)" ] && ! has "RETURNED PASS" && lastv ok' "the pair read again on one boot, which is not the return's boot (rc $RC): $(grep -E "^(boot1|final_)" "$TD/panic/facts.txt" | tr "\n" " ")"
+T=fix2-pair-unbound; psetup fix2-pair-unbound; printf '4\n5\n' > "$PHONE/flip_bootsha"; pgo
+check '[ $RC = 7 ] && pf final_pair=unbound && pf recovery_verified=0 && pf boot_final=unbound && has "SERIES STOP" && lastv ok' "a pair that never binds to one boot: unverified, exit 7 (rc $RC): $(grep -E "pair|exit status" "$PHONE/out" | tr "\n" " ")"
+# finding 8: a failed E2 transfer command (its output has the phone's hash); the RTC alarm time recorded
+T=fix2-pmsg-cmdfail; psetup fix2-pmsg-cmdfail; touch "$PHONE/pmsg_cat_fail"; pgo
+check '[ $RC = 0 ] && pf e2_xfer=fail && has "E2: the pmsg transfer is not whole"' "a pmsg transfer command that failed is not evidence, whatever its hash (rc $RC)"
+T=fix2-rtc-time; psetup fix2-rtc-time; echo 07:30:00 > "$PHONE/rtc_alarm_after"; pgo
+check '[ $RC = 0 ] && grep -qx rtc_alrm_time=07:30:00 "$TD/panic/after-checks.txt" && grep -qx rtc_alrm_date=1970-01-01 "$TD/panic/after-checks.txt" && has "alarm 1970-01-01 07:30:00"' "the RTC alarm's time and date in the A9.3 after-checks: $(tr "\n" " " < "$TD/panic/after-checks.txt")"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi

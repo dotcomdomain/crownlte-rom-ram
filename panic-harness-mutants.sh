@@ -77,8 +77,12 @@ mut l-param-count $L 's#^\t\[ "\${\#w\[@\]}" = 29 \] || return 1$#\t:#'
 # ---- (fix1) panic-lib.sh: findings 1, 6, 7 ----
 mut l-usb-ok-not-required $L 's#^\t\[ "\$ok" = 1 \] || { PT_WHY="the USB driver enumeration did not complete#\ttrue || { PT_WHY="the USB driver enumeration did not complete#'
 mut l-usb-fail-ignored $L 's#"@usbfail "\*) PT_WHY="the USB driver directories could not be listed (\${l\#@usbfail })"; return 1 ;;#"@usbfail "*) continue ;;#'
-mut l-usbsh-no-sysfs $L 's#\[ -d \$PT_ROOT/sys/bus \] || {#true || {#'
-mut l-usbsh-ls-unchecked $L 's#if o=\\\$(ls -1 \\"\\\$p\\"); then#if o=\\$(ls -1 \\"\\$p\\"); true; then#'
+# (fix2, finding 7) a positive, complete enumeration
+mut l-usbsh-drivers-unlisted $L 's#elif dl=\\\$(ls -1 \\\$b/usb/drivers); then#elif dl=\\$(ls -1 \\$b/usb/drivers 2>/dev/null; true); then#'
+mut l-usbsh-bus-unlisted $L 's#if bl=\\\$(ls -1 \\\$b); then#if bl=\\$(ls -1 \\$b 2>/dev/null; echo platform); then#'
+mut l-usbsh-driver-unlisted $L 's#elif o=\\\$(ls -1 \\\$b/usb/drivers/\\\$d); then#elif o=\\$(ls -1 \\$b/usb/drivers/\\$d; true); then#'
+mut l-usbsh-no-platform $L 's#if \[ \\\$hp = 0 \]; then echo#if false; then echo#'
+mut l-usbsh-glob $L 's#printf .%s. "set -f; f=0;#printf "%s" "f=0;#'
 mut l-mounts-empty-ok $L 's#^\t\[ "\$n" -gt 0 \] || { PT_WHY="/proc/mounts read as empty"#\ttrue || { PT_WHY="/proc/mounts read as empty"#'
 mut l-mounts-pbfail-ok $L 's#case "\$dev" in @pbfail\*) PT_WHY="/proc/mounts could not be read"; return 1 ;; esac#:#'
 mut l-partitions-pbfail-ok $L 's#case "\$maj" in @pbfail\*) PT_WHY="/proc/partitions could not be read"; return 1 ;; esac#:#'
@@ -94,6 +98,13 @@ mut l-gate-orphan-ok $L 's# \&\& \[ -f "\${f%.verdict}" \] || { PT_WHY="the ledg
 mut l-gate-not-pass-ok $L 's#^\t\t\[ "\${lv\[\$s\]}" = PASS \] || {#\t\ttrue || {#'
 mut l-gate-lines-unchecked $L 's#\[ "\$n" = 1 \] \&\& \[\[ \$vu =~#[[ $vu =~#'
 mut l-record-not-createnew $L 's#^pt_record() { pt_ps_ledger verdict "\$1"#pt_record() { pt_ps_ledger append "$1"#'
+# (fix2, finding 4) the P0a baseline in the record and the gate
+mut l-record-no-dir $L 's# after \$6 dir \$7"; }# after $6"; }#'
+mut l-gate-no-baseline $L 's#^\t\t\tcase "\$st" in P1|P4)$#\t\t\tcase "$st" in XX)#'
+mut l-gate-baseline-unpinned $L 's#^\t\[ "\$h" = "\$want" \] || { PT_WHY="the P0a A9.3 baseline#\ttrue || { PT_WHY="the P0a A9.3 baseline#'
+mut l-gate-baseline-unreadable-ok $L 's#pt_after_readable "\$k" "\$v" || { PT_WHY=#true || { PT_WHY=#'
+mut l-gate-p0a-any-record $L 's#^\t\tif \[ -z "\${lt\[\$sp\]:-}" \] || \[\[ \$u > \${lt\[\$sp\]} \]\]; then lt\[\$sp\]=\$u; lv\[\$sp\]=\$v$#\t\t[ "$sp" = P0a ] \&\& { PT_P0A_NONCE=$b; PT_P0A_AFTER=$vah; PT_P0A_DIR=$vdir; }; if [ -z "${lt[$sp]:-}" ] || [[ $u > ${lt[$sp]} ]]; then lt[$sp]=$u; lv[$sp]=$v#'
+mut l-gate-afterdir-unchecked $L 's#^\t\t\t\t\[ "\$va" = after \] \&\& .* ||$#\t\t\t\ttrue ||#'
 # ---- panic-e7.pl ----
 mut e-prio-any $E 's#\^<13>\\\[#^<[0-9]+>\\[#'
 mut e-w1-no-dup $E 's#if (\$nf != 1 || \$nany != 1) {#if ($nf != 1) {#'
@@ -127,8 +138,8 @@ mut s-row2-off $S 's#^elsif (\$e2acc \&\& !\$live \&\& e2has#elsif (0 \&\& e2has
 mut s-row3-off $S 's#^elsif (\$is_back \&\& \$e7bad \&\& !#elsif (0 \&\& !#'
 mut s-row3-p0x-w5 $S "s# \&\& defined \$tpress \&\& \$w15 \&\& (\$E{pattern} // '') eq 'entry-mrst-normal'))# \&\& defined \$tpress \&\& (\$E{pattern} // '') eq 'entry-mrst-normal'))#"
 mut s-row4-off $S 's#^elsif (@sent \&\& \$p4cancel) {#elsif (0) {#'
-mut s-row5-deadline $S 's#back_state(\$twrite + 180)#back_state($twrite + 360)#'
-mut s-row6-deadline $S '/^elsif (\$live) {$/,/^}$/s#back_state(\$tdisp + 360)#back_state($tdisp + 3600)#'
+mut s-row5-deadline $S 's#back_state(\$twrite + \$T3)#back_state($twrite + 2 * $T3)#'
+mut s-row6-deadline $S '/^elsif (\$live) {$/,/^}$/s#back_state(\$tdisp + \$T6)#back_state($tdisp + 10 * $T6)#'
 # (no mutant of row 6's "an unknown arm makes the step INCONCLUSIVE": no step can reach PASS with an
 # arm outcome other than armed or refused, so the rule is redundant in this series; kept as stated)
 mut s-row7a-off $S "s#^elsif (\$step eq 'P0x' \&\& !defined \$tpress) {#elsif (0) {#"
@@ -168,6 +179,16 @@ mut s-e7xfer-ignored $S 's#^%E = () unless \$e7xfer;#1;#'
 mut s-p0a-w5-ok $S "s#^\t\tpush @miss, 'E7 window passing W1-W5 (the P0x gate)' unless \$w15;#\t\t1;#"
 mut s-p4-first-firing $S 's#if (@ix \&\& \$e2a\[\$ix\[1\]\] =~ /panic-test#if (@ix \&\& (grep { /p4 firing/ } @e2a)[0] =~ /panic-test#'
 mut s-p4-first-commit $S 's#if (\$commit_last \&\& \$last_series =~ /disable#if ($commit_last \&\& (grep { /commit on CPU/ } @e2a)[0] =~ /disable#'
+# ---- (fix2) panic-score.pl: findings 3-6, 8 ----
+mut s-1a-e2-unavailable-ok $S 's#^\t} elsif (!\$e2avail) {#\t} elsif (0) {#'
+mut s-1a-nonce-e2-ignored $S 's# || (\$nonce ne .. \&\& grep { /\\Q\$nonce\\E/ } @e2);#;#'
+mut s-unseen-ignored $S 's#return (!defined \$tu || \$dl <= \$tu) ? .no. : .unknown.;#return "no";#'
+mut s-oneboot-off $S 's#unless (\$F{final_pair} // ..) eq .bound. \&\& \$b1 ne .. \&\&#unless 1 ||#'
+mut s-oneboot-evid-unchecked $S 's#(\$F{boot_evid_end} // ..) eq \$b1 \&\& ##'
+mut s-oneboot-seen-unchecked $S 's# \&\& (\$F{boot_seen} // ..) eq \$b1;#;#'
+mut s-p0a-sha-unchecked $S 's#return undef unless defined \$raw \&\& sha256_hex(\$raw) eq \$want;#return undef unless defined $raw;#'
+mut s-alarm-time-uncompared $S 's#qw(battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6)#qw(battery rtc_alarm_irq rtc_alrm_pending rtc_dmesg e6)#'
+mut s-alarm-time-any $S 's#return \$v =~ /^\[0-9\*\]{2}:\[0-9\*\]{2}:\[0-9\*\]{2}\$/ if \$k eq .rtc_alrm_time.;#return 1 if $k eq "rtc_alrm_time";#'
 mut s-p8-e6-required $S "s#^\t\tpush @miss, 'errno 19 refused: panic reset not ready' unless#\t\tpush @miss, 'E6 0' unless \$e6ok; push @miss, 'errno 19 refused: panic reset not ready' unless#"
 # ---- panic-trial.sh ----
 mut t-second-boot-ok $T "s#^if grep -q '^\[^ \]\* binding ' \"\\\$LEDF\"; then#if false; then#"

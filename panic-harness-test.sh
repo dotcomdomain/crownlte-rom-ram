@@ -6,7 +6,9 @@
 # and fire commands run for real by a shell on a fake device tree, and panic-trial.sh end to end
 # against a fake trial adb. Fixtures are synthetic (no device data). (fix1) Also: the series gate and
 # the verdict record, the odin-ui.ps1 pin comparison, the fail-closed USB/mounts/partitions reads,
-# whole-pass E7 classes, and the scorer's findings 2, 3, 8-11 (the fix1-* blocks).
+# whole-pass E7 classes, and the scorer's findings 2, 3, 8-11 (the fix1-* blocks). (fix2) The P0a
+# baseline only from the gate's record, the final pair on the return's boot, row 1a without a whole
+# E2, the RTC alarm time, t_unseen, and the USB enumeration on a fake sysfs (the fix2-* blocks).
 # usage: panic-harness-test.sh <dir with the scripts> <empty workdir>   (RT_STOP_AT_FAIL=1: stop at
 # the first failing check). Prints "panic-harness-test: PASS <n> checks".
 set -u
@@ -125,7 +127,8 @@ e7three=(w1=pass w2=pass w3=pass w4=pass w5=pass passes=3 classes=entry,mrst,nor
 base() { # <step>
 	local st=$1 reset=on setup="standby token $TOK"
 	case $st in P0a|P0x|P8) reset=off; setup="not ready: no gate token $TOK" ;; esac
-	SF=(step=$st nonce=$N reset=$reset t_disp=1000 boot0=b0 request=request back=1 t_back=1100 e6=0 boot_after=ok a93_pre=ok c0=42 recovery_verified=1 boot_final=ok e2_xfer=ok e7_xfer=ok)
+	SF=(step=$st nonce=$N reset=$reset t_disp=1000 boot0=b0 request=request back=1 t_back=1100 e6=0 boot_after=ok a93_pre=ok c0=42 recovery_verified=1 boot_final=ok e2_xfer=ok e7_xfer=ok
+		final_pair=bound final_boot=b1 boot1=b1 boot_seen=b1 boot_evid_end=b1)
 	STF=(binding=ok token=$TOK "e1_setup=$setup" e1_pack=1 e1_panic=0 t_arm=1040)
 	SE7=("${e7two[@]}"); SE2=("${okwit[@]}"); SE1=("[    1.0] panic-test: pack $N")
 	case $st in
@@ -135,9 +138,9 @@ base() { # <step>
 	P8) STF+=(arm=refused arm_errno=19 "arm_why=not set up" fire1=errno fire1_errno=19 "fire1_why=panic reset not ready" t_write1=1045) ;;
 	N1) STF+=(arm=armed fire1=errno fire1_errno=22 fire1_why=malformed t_write1=1045 fire2=errno fire2_errno=114 fire2_why=duplicate t_write2=1046) ;;
 	N2) STF+=(arm=armed fire1=errno fire1_errno=13 "fire1_why=wrong nonce" t_write1=1045) ;;
-	P1) STF+=(arm=armed fire1=none t_write1=1045); SF+=(p0a_dir=P0A)
+	P1) STF+=(arm=armed fire1=none t_write1=1045); SF+=(p0a_after=P0A)
 	    SE2=("[ 120.1] panic-test: firing p1 pack $N" "[ 120.2] Kernel panic - not syncing: crownlte panic-test p1" "[ 120.3] trial panic reset: panic on CPU3 token $TOK; restart in 1 s through the guard" "[ 120.4] Rebooting in 1 seconds.." "[ 121.4] trial panic reset: commit on CPU3: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0") ;;
-	P4) STF+=(arm=armed fire1=none t_write1=1045); SF+=(p0a_dir=P0A)
+	P4) STF+=(arm=armed fire1=none t_write1=1045); SF+=(p0a_after=P0A)
 	    SE2=("[ 120.0] panic-test: p4 pack $N: entering s2idle" "[ 120.1] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8018 WTDAT 0x4e20 WTCNT 0x1234" "[ 120.2] Kernel panic - not syncing: crownlte panic-test p4" "[ 120.3] trial panic reset: panic on CPU0 token $TOK; restart in 1 s through the guard" "[ 120.4] Rebooting in 1 seconds.." "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x1000000 mask 0x1000000 pend 0x0") ;;
 	esac
 }
@@ -145,14 +148,17 @@ setf() { local k=${1%%=*} i; for i in "${!SF[@]}"; do [[ ${SF[i]} == "$k="* ]] &
 sett() { local k=${1%%=*} i; for i in "${!STF[@]}"; do [[ ${STF[i]} == "$k="* ]] && unset 'STF[i]'; done; STF+=("$1"); }
 sete() { local k=${1%%=*} i; for i in "${!SE7[@]}"; do [[ ${SE7[i]} == "$k="* ]] && unset 'SE7[i]'; done; SE7+=("$1"); }
 SCN=0
+# the A9.3 after-checks of a good run (P0a's and this run's); (fix2) with the RTC alarm's time and date
+AF0=$'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_alrm_time=00:00:00\nrtc_alrm_date=1970-01-01\nrtc_dmesg=0\ne6=0'
 sc() { # runs the scorer on the current fixture: V (RETURNED line), C (CAUSE line), NOTE lines in SO
-	local d=$W/sc/$((++SCN))
-	mkdir -p "$d/panic/trial" "$W/sc/P0A/panic"
-	printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0\n' > "$W/sc/P0A/panic/after-checks.txt"
-	[ -n "${P0AFTER:-}" ] && printf '%s\n' "$P0AFTER" > "$W/sc/P0A/panic/after-checks.txt"
-	[ -e "$d/panic/after-checks.txt" ] || printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0\n' > "$d/panic/after-checks.txt"
-	[ -n "${AFTER:-}" ] && printf '%s\n' "$AFTER" > "$d/panic/after-checks.txt"
-	printf '%s\n' "${SF[@]/#p0a_dir=P0A/p0a_dir=$W/sc/P0A}" > "$d/panic/facts.txt"
+	local d=$W/sc/$((++SCN)) ps
+	mkdir -p "$d/panic/trial"
+	# (fix2, finding 4) P0a's after-checks as run-trial.sh keeps them (panic/p0a-after-checks.txt) and
+	# their sha256 (p0a_after=P0A; P0ASHA overrides it, NOP0A: no copy)
+	[ -n "${NOP0A:-}" ] || printf '%s\n' "${P0AFTER:-$AF0}" > "$d/panic/p0a-after-checks.txt"
+	ps=${P0ASHA:-$( { sha256sum < "$d/panic/p0a-after-checks.txt"; } 2>/dev/null | cut -c1-64)}
+	printf '%s\n' "${AFTER:-$AF0}" > "$d/panic/after-checks.txt"
+	printf '%s\n' "${SF[@]/#p0a_after=P0A/p0a_after=$ps}" > "$d/panic/facts.txt"
 	printf '%s\n' "${STF[@]}" > "$d/panic/trial-facts.txt"
 	[ "${#SE7[@]}" -gt 0 ] && printf '%s\n' "${SE7[@]}" > "$d/panic/e7.txt"
 	# (fix1) PMSGH: E2 is the closure's pmsg (row 1a); CLOS: the closure record; LEDGER: the run's
@@ -178,10 +184,11 @@ T=score-rows
 base P0a; SF=(step=P0a nonce=$N); sc; check 'is INCONCLUSIVE 0' "no dispatch: $V"
 base P0a; setf request=refused; setf rtj_fail=slot-check; sc; check 'is INCONCLUSIVE 1' "definite refusal: $V"
 base P0a; setf request=not-launched; sc; check 'is INCONCLUSIVE 1' "not launched: $V"
-# row 1a
+# row 1a; (fix2) the closure's E2 (4.9's own console after the handoff: no trial line) is needed too
+E2H=("[  602.284874] reboot: Restarting system")
 CLOS1="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
 base P0a; setf still_boot0=1; setf back=unknown; SE2=(); SE1=(); sc; check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a without the handoff window: unresolved: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
+base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1 PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window: no trial boot: $V"
 base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 entry=1 mode4_partial=0 handoff_only=0" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
 check '! [[ $V == *"(row 1a)"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "(fix1) 1a entry pass: confirmed trial entry, scored on by rows 2-9: $V"
@@ -278,8 +285,8 @@ base P1; SE2=("${SE2[@]:0:4}"); sc; check 'is INCONCLUSIVE 5' "P1 without commit
 base P1; SE2+=("[ 121.5] trial panic reset: ordinary restart token $TOK"); sc; check '! is PASS 5' "P1 commit not the last trial line"
 base P1; SE2=("${SE2[1]}" "${SE2[0]}" "${SE2[@]:2}"); sc; check 'is INCONCLUSIVE 5' "P1 lines out of order: $V"
 base P1; sett fire1=errno; sett fire1_errno=19; sett "fire1_why=panic reset not ready"; sc; check 'is FAIL 5' "P1 the write returned an errno: $V"
-base P1; AFTER=$'battery=Discharging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0'; sc; AFTER=; check 'is FAIL 5' "P1 after-checks differ from P0a: $V"
-base P1; setf p0a_dir=; sc; check 'is INCONCLUSIVE 5' "P1 without P0a's after-checks: $V"
+base P1; AFTER=${AF0/Charging/Discharging}; sc; AFTER=; check 'is FAIL 5' "P1 after-checks differ from P0a: $V"
+base P1; setf p0a_after=; sc; check 'is INCONCLUSIVE 5' "P1 without P0a's after-checks: $V"
 base P1; SE2+=("[ 121.5] trial panic reset: refused: changed after commit (boot selection 0x0/0x0)"); sc; check 'is FAIL 5' "P1 refused after commit: $V"
 base P4; SE2=("${SE2[0]}" "[ 120.1] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8038 WTDAT 0x4e20 WTCNT 0x1234" "${SE2[@]:2}"); sc; check 'is INCONCLUSIVE 5' "P4 WTCON ENABLE set: $V"
 base P4; SE2=("${SE2[0]}" "[ 120.1] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8018 WTDAT 0 WTCNT 0x1234" "${SE2[@]:2}"); sc; check 'is INCONCLUSIVE 5' "P4 WTDAT 0 (invalid read): $V"
@@ -311,15 +318,15 @@ CLOSE="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
 HOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=normal-swreset pattern=other entry=0 mode4_partial=0 handoff_only=1"
 r1a P0a; HANDOFF=$HOFF; sc; HANDOFF=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no verified fenced closure"* ]]' "1a handoff-only window without the closure record: unresolved: $V"
-r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window with the verified closure: no trial boot: $V"
-r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$A64 lk_xfer=ok"; sc; HANDOFF=; CLOS=
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$A64 lk_xfer=ok pmsg_xfer=ok" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure whose BOOT is not the run's daily image: unresolved: $V"
-r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=fail"; sc; HANDOFF=; CLOS=
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=fail pmsg_xfer=ok" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure window not saved whole: unresolved: $V"
-r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=other pattern=other entry=0 mode4_partial=0 handoff_only=0" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=other pattern=other entry=0 mode4_partial=0 handoff_only=0" CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a a window whose pass is not a handoff pass (and no entry): unresolved, not 'no trial boot': $V"
-r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 classes=incomplete,normal-swreset pattern=other entry=0 mode4_partial=1 handoff_only=0" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 classes=incomplete,normal-swreset pattern=other entry=0 mode4_partial=1 handoff_only=0" CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a an incomplete mode-4 pass: mixed, unresolved: $V"
 r1a P0a; HANDOFF="${e7two[*]}" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
 check 'is FAIL 9 && [[ $SO == *"row 1a: confirmed trial entry"* ]]' "1a entry pass: rows 2-9 against the original T_disp (still on BOOT0 at its deadline: not back): $V"
@@ -337,11 +344,11 @@ base P0b; setf e2_xfer=fail; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"ordinary
 base P0b; setf e7_xfer=fail; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"E7 two-pass"* ]]' "E7 not saved whole: no E7: $V"
 base P0b; SE7=("${e7three[@]}"); setf e7_xfer=fail; sc; check '! is FAIL 3' "a partial E7 never scores row 3: $V"
 base P0b; SF=("${SF[@]/e2_xfer=ok/}"); sc; check '! [[ $V == "RETURNED PASS"* ]]' "no E2 transfer record: no PASS: $V"
-base P1; UR=$'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=unreadable\ne6=0'; AFTER=$UR P0AFTER=$UR; sc; AFTER=; P0AFTER=
+base P1; UR=${AF0/rtc_dmesg=0/rtc_dmesg=unreadable}; AFTER=$UR P0AFTER=$UR; sc; AFTER=; P0AFTER=
 check 'is INCONCLUSIVE 5 && [[ $V == *"A9.3 after-checks (readable)"* ]]' "unreadable after-checks on both sides are not equal: $V"
-base P4; AFTER=$'battery=Charging\nrtc_alarm_irq=unreadable\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0'; sc; AFTER=
+base P4; AFTER=${AF0/rtc_alarm_irq=no/rtc_alarm_irq=unreadable}; sc; AFTER=
 check 'is INCONCLUSIVE 5' "P4 alarm_IRQ unreadable: $V"
-base P1; AFTER=$'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=yes\nrtc_dmesg=0\ne6=0'; sc; AFTER=
+base P1; AFTER=${AF0/rtc_alrm_pending=no/rtc_alrm_pending=yes}; sc; AFTER=
 check 'is FAIL 5' "P1 an RTC alarm pending (P0a none): a mismatch: $V"
 T=fix1-intent
 # finding 9: a durable intent without an outcome is outcome unknown (live exposure), with its deadline
@@ -369,6 +376,34 @@ base P4; SE2=("${SE2[@]:0:4}" "[ 121.0] trial panic reset: commit on CPU0: INFOR
 check 'is INCONCLUSIVE 5' "P4: an earlier commit with bit 24 set, the final commit without: $V"
 base P4; SE2=("${SE2[@]:0:4}" "[ 121.0] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0" "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x1000000 mask 0x1000000 pend 0x0"); sc
 check 'is PASS 5' "P4: the final commit's values count: $V"
+T=fix2-score
+# (fix2, finding 4) P0a's baseline only as run-trial.sh kept it, with the recorded sha256
+base P1; NOP0A=1; sc; NOP0A=; check 'is INCONCLUSIVE 5 && [[ $V == *"A9.3 after-checks (readable) equal to P0a"* ]]' "P1 without the kept baseline copy: $V"
+base P1; P0ASHA=$A64; sc; P0ASHA=; check 'is INCONCLUSIVE 5' "P1 whose baseline copy is not the recorded one (stale): $V"
+base P4; setf p0a_after=; setf p0a_dir=$W/sc/1/panic; sc; check 'is INCONCLUSIVE 5' "a p0a_dir fact (the old override) is no source: $V"
+# (fix2, finding 8) the RTC alarm's time and date are compared
+base P1; AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=07:30:00}; sc; AFTER=; check 'is FAIL 5' "P1 with another RTC alarm time than P0a: $V"
+base P4; AFTER=${AF0/rtc_alrm_date=1970-01-01/rtc_alrm_date=2026-11-26}; sc; AFTER=; check 'is FAIL 5' "P4 with another RTC alarm date than P0a: $V"
+base P1; AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=unreadable}; sc; AFTER=; check 'is INCONCLUSIVE 5' "P1 with an unreadable RTC alarm time: $V"
+base P1; AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=12:34} P0AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=12:34}; sc; AFTER=; P0AFTER=
+check 'is INCONCLUSIVE 5' "a malformed RTC alarm time (equal on both sides) is not a readable value: $V"
+base P1; AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=**:**:**} P0AFTER=${AF0/rtc_alrm_time=00:00:00/rtc_alrm_time=**:**:**}; sc; AFTER=; P0AFTER=
+check 'is PASS 5' "an unset alarm time (4.9 prints **) on both sides is equal: $V"
+# (fix2, finding 5) the final pair bound to one boot id, the boot of the return evidence
+for k in final_boot=b2 boot_evid_end=b2 boot_seen=b2 final_pair=unbound boot1=; do
+	base P0b; setf "$k"; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"on one boot"* ]]' "P0b with $k: not one boot: $V"
+done
+base N2; setf final_boot=; sc; check '! [[ $V == "RETURNED PASS"* ]]' "no final pair boot recorded: $V"
+# (fix2, finding 6) row 1a: "no trial boot" never without a whole E2; the pack's nonce in E2 is a trial line
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=fail" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"E2 (pmsg) is not available whole"* ]]' "1a handoff-only window, the closure's E2 transfer failed: unresolved: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a handoff-only window, no E2 file at all: unresolved: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("[    1.0] panic-test: pack $N"); sc; HANDOFF=; CLOS=; PMSGH=
+check '! [[ $V == *"(row 1a)"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "1a: the pack's nonce in E2 (no token known) is a trial line: $V"
+# (fix2, finding 3) never seen back: "no" only for deadlines up to the end of the polling
+base P0a; setf back=0; setf t_back=; setf t_unseen=1500; sc; check 'is FAIL 9' "never seen back, polled past the deadline: $V"
+base P0a; setf back=0; setf t_back=; setf t_unseen=1300; sc; check 'is INCONCLUSIVE 7' "never seen back, but the polling ended before the deadline: unresolved: $V"
 
 # ---- panic-lib.sh ------------------------------------------------------------------------------------
 PANIC_ROLLBACK=$W/rb; PANIC_LEDGER_DIR=$W/ledger; PANIC_SSH=$W/ssh; PSH=$W/ps; CYG=$W/cygpath; TOOLS=$SRC
@@ -544,15 +579,16 @@ check '! pt_ledger 1111111111111111 binding x' "append to an unreserved nonce: r
 rm -rf "$W/ledger2"; check '! PT_LEDGER=$W/ledger2 pt_reserve 2222222222222222 $A64 P0a && [ ! -e "$W/ledger2" ] && [[ $PT_WHY == *"does not exist"* ]]' "the ledger directory is never created"
 T=lib-record
 # (fix1, finding 1) the scored verdict, written once beside its reservation
-check 'pt_record $N P8 $A64 PASS INCONCLUSIVE && grep -qE "^[0-9T:-]+Z verdict P8 $N $A64 RETURNED PASS CAUSE INCONCLUSIVE\$" "$W/ledger/$N.verdict"' "the verdict record beside the reservation: $(cat "$W/ledger/$N.verdict" 2>/dev/null)"
-check '! pt_record $N P8 $A64 FAIL FAIL && grep -q "RETURNED PASS" "$W/ledger/$N.verdict" && [ "$(wc -l < "$W/ledger/$N.verdict")" = 1 ]' "written once: a second record is refused and changes nothing"
-check '! pt_record 3333333333333333 P0a $A64 PASS INCONCLUSIVE && [ ! -e "$W/ledger/3333333333333333.verdict" ]' "no record without a reservation"
+check 'pt_record $N P8 $A64 PASS INCONCLUSIVE $A64 /c/trial/p8 && grep -qE "^[0-9T:-]+Z verdict P8 $N $A64 RETURNED PASS CAUSE INCONCLUSIVE after $A64 dir /c/trial/p8\$" "$W/ledger/$N.verdict"' "the verdict record beside the reservation, (fix2) with the after-checks sha256 and the trial dir: $(cat "$W/ledger/$N.verdict" 2>/dev/null)"
+check '! pt_record $N P8 $A64 FAIL FAIL - /c/trial/p8 && grep -q "RETURNED PASS" "$W/ledger/$N.verdict" && [ "$(wc -l < "$W/ledger/$N.verdict")" = 1 ]' "written once: a second record is refused and changes nothing"
+check '! pt_record 3333333333333333 P0a $A64 PASS INCONCLUSIVE - /c/t && [ ! -e "$W/ledger/3333333333333333.verdict" ]' "no record without a reservation"
 T=lib-gate
 # (fix1, finding 1) the series gate from the ledger: the A10.2 order, latest result PASS, no override
 GL=$W/gl; rm -rf "$GL"; mkdir -p "$GL"
-gres() { # <nonce> <step> <utc> [RETURNED]: a reservation and, with a verdict, its record
+gres() { # <nonce> <step> <utc> [RETURNED]: a reservation and, with a verdict, its record ((fix2) after
+	# GAFTER, default -; dir GDIR, default -)
 	printf '%s %s %s %s arm\n' "$3" "$A64" "$1" "$2" > "$GL/$1"
-	[ -z "${4:-}" ] || printf '%s verdict %s %s %s RETURNED %s CAUSE %s\n' "$3" "$2" "$1" "$A64" "$4" "$([ "$4" = FAIL ] && echo FAIL || echo INCONCLUSIVE)" > "$GL/$1.verdict"
+	[ -z "${4:-}" ] || printf '%s verdict %s %s %s RETURNED %s CAUSE %s after %s dir %s\n' "$3" "$2" "$1" "$A64" "$4" "$([ "$4" = FAIL ] && echo FAIL || echo INCONCLUSIVE)" "${GAFTER:--}" "${GDIR:--}" > "$GL/$1.verdict"
 }
 gate() { PT_LEDGER=$GL pt_gate "$1"; }
 check 'gate P0a' "an empty ledger: P0a may run: ${PT_WHY:-}"
@@ -572,8 +608,28 @@ gres 1000000000000005 N1 2026-11-26T05:00:00Z PASS; gres 1000000000000006 N2 202
 check '! gate P1 && [[ $PT_WHY == *N2*INCONCLUSIVE* ]]' "P1 after an INCONCLUSIVE N2: refused"
 check 'gate N2' "N2 may run again"
 gres 1000000000000007 N2 2026-11-26T07:00:00Z PASS
-check 'gate P1 && gate P0a' "P1 after a later N2 PASS; an earlier step may run again: ${PT_WHY:-}"
+# (fix2, finding 4) P1 needs the A9.3 baseline of the P0a PASS that opened the gate (its record: none)
+check '! gate P1 && [[ $PT_WHY == *"A9.3 baseline of the P0a PASS 1000000000000011"* ]] && gate P0a' "P1 after a later N2 PASS, but the P0a record names no baseline: refused; an earlier step may run again: ${PT_WHY:-}"
+mkdir -p "$W/p0a/panic"; printf '%s\n' "$AF0" > "$W/p0a/panic/after-checks.txt"; P0AS=$(sha256sum < "$W/p0a/panic/after-checks.txt" | cut -c1-64)
+GAFTER=$P0AS GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check 'gate P1 && [ "$PT_P0A_NONCE $PT_P0A_AFTER $PT_P0A_DIR" = "1000000000000011 $P0AS $W/p0a" ]' "P1 with the P0a PASS's baseline: ${PT_WHY:-}"
 check '! gate P4 && [[ $PT_WHY == *P1* ]]' "P4 without a P1 PASS: refused"
+printf 'battery=Charging\n' >> "$W/p0a/panic/after-checks.txt"
+check '! gate P1 && [[ $PT_WHY == *"stale or changed"* ]]' "a baseline file changed since its record (a stale attempt): refused: ${PT_WHY:-}"
+printf '%s\n' "${AF0/rtc_dmesg=0/rtc_dmesg=unreadable}" > "$W/p0a/panic/after-checks.txt"; P0AU=$(sha256sum < "$W/p0a/panic/after-checks.txt" | cut -c1-64)
+GAFTER=$P0AU GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check '! gate P1 && [[ $PT_WHY == *"no readable rtc_dmesg"* ]]' "a baseline with an unreadable value (P1 could never PASS): refused: ${PT_WHY:-}"
+GAFTER=$P0AS GDIR=$W/p0a-gone gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check '! gate P1 && [[ $PT_WHY == *missing* ]]' "a baseline file that is gone: refused"
+printf '%s\n' "$AF0" > "$W/p0a/panic/after-checks.txt"; GAFTER=$P0AS GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+GAFTER=$A64 GDIR=$W/p0a gres 10000000000000ff P0a 2026-11-26T01:10:00Z INCONCLUSIVE
+check 'gate P1 && [ "$PT_P0A_NONCE" = 1000000000000011 ]' "the baseline is the latest P0a's (the PASS), not an earlier attempt's (listed after it)"
+rm -f "$GL/10000000000000ff" "$GL/10000000000000ff.verdict"
+sed -i 's/ dir .*$//' "$GL/1000000000000011.verdict"; check '! gate P0x && [[ $PT_WHY == *"not well formed"* ]]' "(fix2) a verdict record without after/dir (the old form) refuses"
+GAFTER=$P0AS GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+sed -i 's# dir .*$# dir C:\\x#' "$GL/1000000000000011.verdict"; check '! gate P0x' "a record dir that is not an absolute POSIX path refuses"
+GAFTER=$P0AS GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check 'gate P1' "restored: ${PT_WHY:-}"
 gres 1000000000000008 P0b 2026-11-26T08:00:00Z FAIL
 check '! gate P1 && [[ $PT_WHY == *P0b*FAIL* ]]' "a later FAIL of an earlier step (P0b) closes every later step"
 gres 1000000000000009 P0b 2026-11-26T09:00:00Z PASS
@@ -628,7 +684,7 @@ mkdev() { # a fresh device tree each time (Windows may still hold a deleted one)
 	DEVN=$((${DEVN:-0} + 1)); DEV=$W/dev.$DEVN; export DEV; PT_ROOT=$DEV
 	mkdir -p "$DEV/proc/sys/kernel/random" "$DEV/proc/device-tree/chosen" "$DEV/dev/block" "$DEV/sys/kernel/crownlte_trial_panic_reset" \
 		"$DEV/sys/kernel/crownlte_panic_test" "$DEV/sys/class/block/sda10" "$DEV/sys/class/block/sda11" "$DEV/sys/class/block/sda" "$DEV/sys/class/power_supply/battery" "$DEV/st" \
-		"$DEV/sys/bus"
+		"$DEV/sys/bus/platform"
 	echo 11111111-2222-3333-4444-555555555555 > "$DEV/proc/sys/kernel/random/boot_id"
 	printf '%s\0' $N > "$DEV/proc/device-tree/chosen/crownlte,panic-test-nonce"
 	printf 'Linux version 6.12.93-crownlte-diag-gf5c107e529a0 (root@gekko) # SMP PREEMPT_DYNAMIC \n' > "$DEV/proc/version"
@@ -658,8 +714,9 @@ exit 0
 EOF
 printf '#!/bin/bash\necho 6.12.93-crownlte-diag-gf5c107e529a0\n' > "$DB/uname"
 printf '#!/bin/bash\ncat "$DEV/st/uid"\n' > "$DB/id"
-# (fix1) ls fails while st/ls_fail exists (a driver directory that cannot be listed)
-printf '#!/bin/bash\n[ -e "$DEV/st/ls_fail" ] && exit 2\nexec %s "$@"\n' "$(command -v ls)" > "$DB/ls"
+# (fix1) ls fails while st/ls_fail exists (a driver directory that cannot be listed); (fix2) or, with
+# st/ls_fail_on, only for the directory it names (a subtree that cannot be traversed)
+printf '#!/bin/bash\n[ -e "$DEV/st/ls_fail" ] && exit 2\n[ -e "$DEV/st/ls_fail_on" ] && [ "${!#}" = "$(cat "$DEV/st/ls_fail_on")" ] && { echo "ls: ${!#}: Permission denied" >&2; exit 1; }\nexec %s "$@"\n' "$(command -v ls)" > "$DB/ls"
 # dd: O_DIRECT is refused (as on tmpfs) unless st/direct_ok, then taken as a plain read; every call is
 # logged (st/dd.log). The same on every host: Windows' own O_DIRECT is not the phone's.
 cat > "$DB/dd" <<'EOF'
@@ -718,6 +775,30 @@ mkdev; devrun "$(pt_fire_script $B1 "$N p1")"
 check '[ $DRC = 0 ] && grep -qx "pt: rc=0" "$W/d.out" && [ "$(cat "$DEV/sys/kernel/crownlte_panic_test/fire")" = "$N p1" ]' "a fire write: the payload exactly"
 mkdev; devrun "$(pt_fire_script 99999999-2222-3333-4444-555555555555 "$N p1")"
 check '[ $DRC = 90 ] && grep -qx "pt: boot mismatch" "$W/d.out" && [ ! -s "$DEV/sys/kernel/crownlte_panic_test/fire" ]' "fire boot mismatch: exit 90, nothing written"
+T=fix2-usb
+# (fix2, finding 7) pt_usb_sh on a fake sysfs: @usbok only from a positive, complete enumeration
+usbrun() { devrun "$(pt_usb_sh)"; cp "$W/d.out" "$W/u.txt"; }
+UD=sys/bus/usb/drivers
+mkdev; usbrun; check 'grep -qx "@usbabsent usb" "$W/u.txt" && grep -qx @usbok "$W/u.txt" && pt_usb_ok "$W/u.txt"' "no USB bus (a complete listing of /sys/bus): clean: $(tr '\n' '|' < "$W/u.txt")"
+mkdev; mkdir -p "$DEV/$UD/usb-storage" "$DEV/$UD/uas" "$DEV/$UD/hub"; : > "$DEV/$UD/usb-storage/bind"; usbrun
+check 'pt_usb_ok "$W/u.txt" && grep -qx "@usbdrv usb-storage" "$W/u.txt" && grep -qx "@usbdrv uas" "$W/u.txt"' "both drivers listed, nothing bound: clean: $(tr '\n' '|' < "$W/u.txt")"
+mkdev; mkdir -p "$DEV/$UD/hub"; usbrun; check 'pt_usb_ok "$W/u.txt" && grep -qx "@usbabsent usb-storage" "$W/u.txt"' "the drivers directory lists neither driver: clean"
+mkdev; mkdir -p "$DEV/$UD/usb-storage/1-1:1.0"; usbrun; check '! pt_usb_ok "$W/u.txt" && [[ $PT_WHY == *bound* ]]' "a bound usb-storage interface: refused"
+mkdev; mkdir -p "$DEV/sys/bus/usb"; usbrun
+check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail drivers" "$W/u.txt" && ! grep -q "@usbok\|@usbabsent" "$W/u.txt"' "a USB bus whose drivers directory cannot be traversed (absent to a stat) is a failure, never absent: $(tr '\n' '|' < "$W/u.txt")"
+mkdev; mkdir -p "$DEV/$UD/usb-storage"; echo "$DEV/$UD" > "$DEV/st/ls_fail_on"; usbrun
+check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail drivers" "$W/u.txt"' "the drivers directory cannot be listed (permission): refused: $(tr '\n' '|' < "$W/u.txt")"
+mkdev; mkdir -p "$DEV/$UD/usb-storage" "$DEV/$UD/uas"; echo "$DEV/$UD/uas" > "$DEV/st/ls_fail_on"; usbrun
+check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail uas" "$W/u.txt"' "a driver directory it names that cannot be listed: refused"
+mkdev; mkdir -p "$DEV/$UD/usb-storage"; echo "$DEV/sys/bus" > "$DEV/st/ls_fail_on"; usbrun
+check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail sysfs" "$W/u.txt"' "/sys/bus cannot be listed: refused"
+mkdev; rmdir "$DEV/sys/bus/platform"; usbrun; check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail sysfs" "$W/u.txt"' "a /sys/bus without its platform bus (not sysfs): refused"
+mkdev; mkdir -p "$DEV/$UD/*" "$W/globdir"; : > "$W/globdir/usb-storage"; ( cd "$W/globdir" && usbrun )
+check 'pt_usb_ok "$W/u.txt" && grep -qx "@usbabsent usb-storage" "$W/u.txt"' "a driver entry '*' is not globbed (into a file named usb-storage here): $(tr '\n' '|' < "$W/u.txt")"
+if command -v dash > /dev/null 2>&1; then
+	mkdev; mkdir -p "$DEV/sys/bus/usb"; DEVSH=dash usbrun; check '! pt_usb_ok "$W/u.txt" && grep -qx "@usbfail drivers" "$W/u.txt"' "dash: an untraversable drivers directory"
+	mkdev; mkdir -p "$DEV/$UD/uas"; DEVSH=dash usbrun; check 'pt_usb_ok "$W/u.txt"' "dash: a clean listing: $(tr '\n' '|' < "$W/u.txt")"
+fi
 
 # ---- panic-trial.sh against a fake trial adb ---------------------------------------------------------------
 # the fake adb: devices over NCM; "shell -T <script>" runs the script on the fake device (devrun); a

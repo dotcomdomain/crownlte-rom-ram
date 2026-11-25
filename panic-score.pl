@@ -7,8 +7,9 @@
 #
 # Inputs (each optional; a missing input is missing evidence, never a pass):
 #   panic/facts.txt        run-trial.sh: step nonce reset t_disp boot0 request (refused|request)
-#                          rtj_fail still_boot0 t_still back t_back boot1 e6 boot_after boot_flash
-#                          boot_final a93_pre c0 recovery_verified e2_xfer e7_xfer p0a_dir
+#                          rtj_fail still_boot0 t_still back t_back t_unseen boot_seen boot1
+#                          boot_evid_end e6 boot_after boot_flash final_pair final_boot boot_final
+#                          a93_pre c0 recovery_verified e2_xfer e7_xfer p0a_after p0a_nonce
 #   panic/run.txt          ledger (the ledger directory), daily (daily_boot_sha256)
 #   <ledger>/<nonce>       the durable intent and outcome lines of panic-trial.sh (A8.4)
 #   panic/trial-facts.txt  panic-trial.sh: binding token e1_setup e1_pack e1_panic arm arm_errno
@@ -20,21 +21,28 @@
 #                          t_closure, boot, lk_xfer, pmsg_xfer); with it panic/e7-handoff.txt (the
 #                          window of panic/last_kmsg-handoff.bin) and panic/pmsg-handoff.bin (E2)
 #   serial-ready.bin, serial-ready.at-stop.bin, panic/trial/binding.out   E1
-#   panic/after-checks.txt and <p0a_dir>/panic/after-checks.txt   the A9.3 after-checks (P1, P4)
+#   panic/after-checks.txt and panic/p0a-after-checks.txt   the A9.3 after-checks (P1, P4); (fix2)
+#                          the second is the P0a PASS's, copied by run-trial.sh from the ledger record
+#                          and accepted only with the recorded sha256 (p0a_after)
 # Facts files are "key=value" lines; the last line of a key counts.
 # Output: "RETURNED <PASS|FAIL|INCONCLUSIVE> (row <r>): <why>", "CAUSE <FAIL|INCONCLUSIVE>: <why>",
 # and NOTE lines (SERIES STOP, PAUSE, row 1a). CAUSE is FAIL whenever RETURNED is FAIL, else
 # INCONCLUSIVE in this series (A10.2: no pre-bounce witness, the sboot counter's coverage not
 # established).
 # (fix1) Every RETURNED PASS also needs the final fenced RECOVERY verification (8763860c) and BOOT =
-# daily_boot_sha256 at the final verdict (A10.4); a series-stop item (E6 read and not 0, arm exit
+# daily_boot_sha256 at the final verdict (A10.4), (fix2) as one pair bound to one boot id, the boot of
+# the return evidence (boot_seen = boot1 = boot_evid_end = final_boot); a series-stop item (E6 read and not 0, arm exit
 # 92-94, BOOT not the daily image or unreadable at any check) turns a PASS into INCONCLUSIVE.
 use strict; use warnings;
 use Time::Local qw(timegm);
+use Digest::SHA qw(sha256_hex);
 
 my $D = shift or die "usage: panic-score.pl <trial dir>\n";
 my $P = "$D/panic";
 my $NUM = qr/^[0-9]+$/;
+# A10.3's 6 min after T_disp, 3 min after T_write, 15 min after T_press; (fix2) PANIC_T6/T3/T15 as in
+# panic-lib.sh (the host test shortens them, so that the run's polling and this scoring agree); leave unset
+my ($T6, $T3, $T15) = map { my ($e, $d) = @$_; (defined $ENV{$e} && $ENV{$e} =~ /^[1-9][0-9]{0,4}$/) ? $ENV{$e} : $d } (['PANIC_T6', 360], ['PANIC_T3', 180], ['PANIC_T15', 900]);
 sub facts { my %h; open(my $f, '<', $_[0]) or return %h; while (<$f>) { s/\r?\n\z//; $h{$1} = $2 if /^([A-Za-z0-9_]+)=(.*)$/ } return %h; }
 sub slurp { open(my $f, '<:raw', $_[0]) or return undef; local $/; my $d = <$f>; return $d; }
 sub num { my $v = shift; return (defined $v && $v =~ $NUM) ? $v : undef; }
@@ -98,8 +106,9 @@ my $r1a = ($F{still_boot0} // '') eq '1';
 my $closure_ok = ($C{closure} // '') eq 'ok' && defined num($C{t_closure}) && ($R{daily} // '') =~ /^[0-9a-f]{64}$/ && ($C{boot} // '') eq $R{daily};
 # ---- E2: accepted only from a whole transfer and with this boot's token ------------------------------
 my ($e2file, $e2xfer) = $r1a ? ("$P/pmsg-handoff.bin", ($C{pmsg_xfer} // '')) : ("$D/first-return-pmsg.bin", ($F{e2_xfer} // ''));
-my @e2; my $e2acc = 0;
+my @e2; my $e2acc = 0; my $e2avail = 0;
 if ($e2xfer eq 'ok' && defined(my $d = slurp($e2file))) {
+	$e2avail = 1;	# (fix2, finding 6) a whole transfer: E2 is available (whether or not accepted)
 	@e2 = map { s/\r\z//r } split /\n/, $d;
 	$e2acc = 1 if $tok ne '' && grep { /token \Q$tok\E\b/ } @e2;
 }
@@ -137,7 +146,8 @@ sub back_state {
 		return 'yes' if $closure_ok && defined $tclos && $tclos <= $dl;
 		return 'unknown';
 	}
-	return 'no' if ($F{back} // '') eq '0';
+	# (fix2, finding 3) never seen back: "no" for a deadline up to the end of the polling (t_unseen)
+	if (($F{back} // '') eq '0') { my $tu = num($F{t_unseen}); return (!defined $tu || $dl <= $tu) ? 'no' : 'unknown'; }
 	return 'unknown' unless ($F{back} // '') eq '1' && defined $tback;
 	return $tback <= $dl ? 'yes' : 'no';
 }
@@ -164,13 +174,20 @@ sub fire_ok { my ($i, $e, $w) = @_; my ($f) = grep { $_->{i} == $i } @fires; ret
 # evidence, never a FAIL item: A8.4)
 sub any_other_errno { my %ok = @_; for my $f (@fires) { next unless $f->{out} eq 'errno'; return 1 if !$ok{$f->{i}} || $f->{errno} ne $ok{$f->{i}}; } return 0; }
 # (fix1, finding 10) a readable after-check value: never "unreadable" or empty; numbers for counts
+# (fix2, finding 8) per key, the same shapes as panic-lib.sh pt_after_readable; the RTC alarm's time
+# and date are compared too
 sub readable { my ($k, $v) = @_; return 0 unless defined $v && $v ne '' && $v ne 'unreadable';
-	return $v =~ $NUM if $k eq 'rtc_dmesg' || $k eq 'e6'; return $v =~ /^(yes|no)$/ if $k =~ /^rtc_/; return 1; }
+	return $v =~ $NUM if $k eq 'rtc_dmesg' || $k eq 'e6'; return $v =~ /^(yes|no)$/ if $k eq 'rtc_alarm_irq' || $k eq 'rtc_alrm_pending';
+	return $v =~ /^[0-9*]{2}:[0-9*]{2}:[0-9*]{2}$/ if $k eq 'rtc_alrm_time'; return $v =~ /^[0-9*]{4}-[0-9*]{2}-[0-9*]{2}$/ if $k eq 'rtc_alrm_date';
+	return $v =~ /^[A-Za-z][A-Za-z ]*$/ if $k eq 'battery'; return 0; }
+# (fix2, finding 4) P0a's after-checks only from panic/p0a-after-checks.txt with the recorded sha256
+# (the P0a PASS that opened the gate); anything else is missing evidence
 sub after_equal {
-	my $pd = $F{p0a_dir} // ''; return undef if $pd eq '';
-	my %a = facts("$P/after-checks.txt"); my %b = facts("$pd/panic/after-checks.txt");
+	my $want = $F{p0a_after} // ''; return undef unless $want =~ /^[0-9a-f]{64}$/;
+	my $raw = slurp("$P/p0a-after-checks.txt"); return undef unless defined $raw && sha256_hex($raw) eq $want;
+	my %a = facts("$P/after-checks.txt"); my %b = facts("$P/p0a-after-checks.txt");
 	my $miss = 0;
-	for my $k (qw(battery rtc_alarm_irq rtc_alrm_pending rtc_dmesg e6)) {
+	for my $k (qw(battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6)) {
 		if (!readable($k, $a{$k}) || !readable($k, $b{$k})) { $miss = 1; next; }
 		return 0 if $a{$k} ne $b{$k};
 	}
@@ -188,6 +205,10 @@ sub a102 {
 	# daily image, both by the final verdict; unreadable is not a pass
 	push @miss, 'RECOVERY restored and verified by the final verdict' unless ($F{recovery_verified} // '') eq '1';
 	push @miss, 'BOOT = daily_boot_sha256 at the final verdict' unless $daily_ok->('boot_final');
+	# (fix2, finding 5) the final pair bound to one boot id, and the return evidence from that boot
+	my $b1 = $F{boot1} // '';
+	push @miss, 'the final RECOVERY/BOOT pair and the return evidence on one boot' unless ($F{final_pair} // '') eq 'bound' && $b1 ne '' &&
+		($F{final_boot} // '') eq $b1 && ($F{boot_evid_end} // '') eq $b1 && ($F{boot_seen} // '') eq $b1;
 	if ($step eq 'P0a') {
 		push @fail, 'Kernel panic' if $e1panic || e2has(qr/Kernel panic/);
 		push @fail, 'armed' if $arm eq 'armed' || e2has(qr/trial panic reset: armed token/);
@@ -206,8 +227,8 @@ sub a102 {
 	} elsif ($step eq 'P0x') {
 		my $seq = $w15 && ($E{pattern} // '') eq 'entry-mrst-normal';
 		push @fail, 'E7 reports the two-pass pattern or another sequence' if $e7have && $E{w1} eq 'pass' && $w14 && !$seq;
-		push @fail, 'not back within 15 min of the press' if defined $tpress && back_state($tpress + 900) eq 'no';
-		push @miss, 'back within 15 min of the press' unless defined $tpress && back_state($tpress + 900) eq 'yes';
+		push @fail, 'not back within 15 min of the press' if defined $tpress && back_state($tpress + $T15) eq 'no';
+		push @miss, 'back within 15 min of the press' unless defined $tpress && back_state($tpress + $T15) eq 'yes';
 		@miss = grep { $_ ne 'E7 two-pass' } @miss;
 		@fail = grep { $_ !~ /^E7: three or more/ || !$seq } @fail;	# the extra pass is the point of P0x
 		push @miss, 'E7 entry, MRST, normal SWRESET with W1-W5' unless $seq;
@@ -285,13 +306,17 @@ elsif (!defined $tdisp) { done('INCONCLUSIVE', '0', 'no reboot request was dispa
 elsif ($r1a) {
 	# (fix1, finding 3) row 1a, decided by evidence after the fenced closure, never by a boot id change:
 	# a confirmed trial entry goes on to rows 2-9 against the original T_disp
-	my $trial_lines = ($e1 =~ /panic-test: pack \Q$nonce\E/) || $e2acc;
+	# (fix2, finding 6) this pack's nonce in a whole E2 counts as a trial line even without the token
+	my $trial_lines = ($e1 =~ /panic-test: pack \Q$nonce\E/) || $e2acc || ($nonce ne '' && grep { /\Q$nonce\E/ } @e2);
 	my $entry = $e7have && $E{w1} eq 'pass' && ($E{entry} // 0) =~ /^[1-9]/;
 	if ($entry || $trial_lines) {
 		$r1a_entry = 1;
 		push @note, 'row 1a: confirmed trial entry (' . ($entry ? 'an entry pass in the closure window' : 'trial lines in E1/E2') . '): scored under rows 2-9 against the original T_disp';
 	} elsif (!$closure_ok) {
 		done('INCONCLUSIVE', '1a', 'unresolved: 4.9 kept its boot id 6 min after the dispatch and no verified fenced closure is recorded (restore-after-hang.sh --status --panic <trial dir>); the series pauses (no force restart)');
+	} elsif (!$e2avail) {
+		# (fix2, finding 6) without a whole E2 trial console lines cannot be ruled out: never "no trial boot"
+		done('INCONCLUSIVE', '1a', 'unresolved: 4.9 kept its boot id 6 min after the dispatch; the closure\'s E2 (pmsg) is not available whole, so trial console lines are not ruled out; the series pauses (no force restart)');
 	} elsif ($w14 && ($E{handoff_only} // '') eq '1' && ($E{mode4_partial} // '') eq '0') {
 		done('INCONCLUSIVE', '1a', 'no trial boot: 4.9 kept its boot id 6 min after the dispatch, the closure is verified and its window shows only handoff passes (no force restart)');
 	} else {
@@ -305,20 +330,20 @@ elsif ($is_back && $e7bad && !($step eq 'P0x' && defined $tpress && $w15 && ($E{
 	done('FAIL', '3', "E7: $passes passes, W2 " . ($E{w2} // '-') . ", W5 " . ($E{w5} // '-'));
 }
 elsif (@sent && $p4cancel) {
-	my $b = back_state($tdisp + 360);
+	my $b = back_state($tdisp + $T6);
 	if ($b eq 'no') { done('FAIL', '4', 'p4 cancelled but not back by T_disp + 6 min'); }
 	elsif ($b eq 'unknown') { unresolved_return('4', 'T_disp + 6 min'); }
 	elsif ($witness) { done('INCONCLUSIVE', '4', 'p4 cancelled with the matching shell text: no route exercised'); }
 	else { done('INCONCLUSIVE', '4', 'p4 cancelled; back without an ordinary witness'); }
 }
 elsif (@sent) {
-	my $b = defined $twrite ? back_state($twrite + 180) : 'unknown';
+	my $b = defined $twrite ? back_state($twrite + $T3) : 'unknown';
 	if ($b eq 'yes') { my ($v, $w) = a102(); done($v, '5', $w); }
 	elsif ($b eq 'no') { done('FAIL', '5', 'a fire write was sent and the phone was not back by T_write + 3 min (A10.4)'); }
 	else { unresolved_return('5', 'T_write + 3 min'); }
 }
 elsif ($live) {
-	my $b = back_state($tdisp + 360);
+	my $b = back_state($tdisp + $T6);
 	if ($b eq 'yes') {
 		my $nat = e2has(qr/Kernel panic|trial panic reset: panic on CPU/);
 		if ($step eq 'P4' && $nat) {
@@ -333,7 +358,7 @@ elsif ($live) {
 	else { unresolved_return('6', 'T_disp + 6 min'); }
 }
 elsif ($step eq 'P0x' && !defined $tpress) {
-	my $b = back_state($tdisp + 360);
+	my $b = back_state($tdisp + $T6);
 	if ($b eq 'no') {
 		if ($e1panic) { done('INCONCLUSIVE', '7a/8', 'no press recorded, not back, Kernel panic in E1: the designed halt; the series pauses until it is read'); push @note, 'PAUSE: read the panic before the next run'; }
 		else { done('FAIL', '7a/9', 'no press recorded and not back by T_disp + 6 min: the ordinary path did not return (A10.4)'); }
@@ -343,7 +368,7 @@ elsif ($step eq 'P0x' && !defined $tpress) {
 	else { done('INCONCLUSIVE', '7a', 'no press recorded; evidence missing or unreadable'); }
 }
 else {
-	my $dl = ($step eq 'P0x') ? $tpress + 900 : $tdisp + 360;
+	my $dl = ($step eq 'P0x') ? $tpress + $T15 : $tdisp + $T6;
 	my $b = back_state($dl);
 	if ($b eq 'yes') {
 		if (!$binding_ok) { done('INCONCLUSIVE', '7', 'binding failed (' . ($T{binding} // 'not run') . ')'); }
