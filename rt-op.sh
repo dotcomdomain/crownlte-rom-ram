@@ -14,6 +14,7 @@
 #                                refused): it can never run
 #   confirm <boot>               close every requested reboot of an EARLIER boot (a new boot)
 #   verify <boot> <sha256> [<id>]  the fenced verification (see below)
+#   bootsha <boot>               (panic fix1) BOOT's sha256, without the lock (see below); read only
 #   exec <op> <id> <boot> [<src> <sha256>]   run one dispatched op (started detached:
 #        su -c 'setsid sh /data/local/tmp/rt-op.sh exec ... </dev/null >/dev/null 2>&1 &')
 #   exec reboot-recovery <id> <boot> [<recovery_sha256> <daily_boot_sha256>]   (panic r8 A3.4
@@ -71,10 +72,13 @@
 #
 # verify <boot> <sha256> [<id>]: under the lock; refused unless the journal is valid and nothing is
 # dispatched or open. RECOVERY is read and compared ("recovery <sha256>", "ok" or "mismatch");
-# (panic r8 A3.4 item 2) BOOT is read too and reported ("boot <sha256>" or "boot unreadable"),
-# never compared here: the PC pins it (run-trial.sh panic mode);
 # "gen <lines> <last line>" is the journal's generation. On an unresolved slot only ORIG can be
 # verified, and only with an <id>: then "<id> verified ORIG <boot>" is journaled (it resolves it).
+# (panic fix1, A3.4 item 3) bootsha <boot>: on that boot, BOOT is read in full with O_DIRECT after
+# its cache is dropped and reported ("boot <sha256>", or "boot unreadable" and exit 3); never
+# compared here: run-trial.sh in panic mode pins it in its own call, apart from every RECOVERY
+# verification. It takes NO lock and writes nothing: no op writes BOOT, and a BOOT read that hangs
+# must never hold the lock a RECOVERY restore needs (fix1, finding 5). verify does not read BOOT.
 D=/data/local/tmp
 J=/data/local/tmp/rt-journal2
 M=/data/local/tmp/rt-journal2.init
@@ -465,10 +469,15 @@ c_verify() {
 		echo "resolved $NONCE"; echo "state $JSTATE"
 	fi
 	echo "gen $JGEN"; echo "recovery $got"
-	# (panic r8 A3.4 item 2) BOOT under the same lock, reported for the PC's pin
-	if blockdev --flushbufs "$TB" 2>/dev/null && bootslothash; then echo "boot $HO"; else echo "boot unreadable"; fi
 	if [ "$JSTATE" = clear ] && [ "$got" = "$want" ]; then echo ok; end 0; fi
 	echo mismatch; end 3
+}
+# (panic fix1) BOOT's digest for the PC's pin, on the named boot; no lock, nothing is written
+c_bootsha() {
+	curboot || { echo "boot unreadable"; end 3; }
+	[ "$CB" = "$ab" ] || { echo "refused: boot $CB is not $ab"; end 3; }
+	blockdev --flushbufs "$TB" 2>/dev/null && bootslothash || { echo "boot unreadable"; end 3; }
+	echo "boot $HO"; end 0
 }
 c_exec() {
 	lock || { diag "$NONCE rejected $OP $$ $LKWHY"; exit 3; }
@@ -574,6 +583,8 @@ verify) ab=${1:-}; want=${2:-}; NONCE=${3:-}
 	is_boot "$ab" && is_sha "$want" || exit 2
 	[ -z "$NONCE" ] || is_id "$NONCE" || exit 2
 	c_verify 9>>"$LF" ;;
+bootsha) ab=${1:-}; [ "$#" = 1 ] && is_boot "$ab" || exit 2
+	c_bootsha ;;
 exec) OP=${1:-}; NONCE=${2:-}; ab=${3:-}; src=${4:-}; want=${5:-}; wantr=; wantb=
 	is_op "$OP" && is_id "$NONCE" && is_boot "$ab" || exit 2
 	case "$OP" in flash|restore) is_sha "$want" && [ -n "$src" ] || exit 2 ;; esac

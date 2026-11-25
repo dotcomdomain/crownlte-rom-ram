@@ -14,6 +14,11 @@
 #   pt_arm_script / pt_fire_script    the device-side commands, as A3.5 / A8.4 write them
 #   pt_classify_arm / pt_classify_fire  outcomes from the output alone [A8.4]
 #   pt_partitions_ok / pt_usb_ok / pt_mounts_ok / pt_param_parse   the read-only checks [A9.3]
+#   (fix1) pt_gate                    the series order and gates from the ledger's verdict records
+#   (fix1) pt_record                  the run's verdict record, written once (CreateNew)
+#   (fix1) pt_bootpin                 BOOT = daily_boot_sha256, read by rt-op.sh bootsha (no lock) in its
+#                                     own call and time budget
+#   (fix1) pt_xcheck                  a saved E2/E7 file equals the phone's (sha256 on both sides)
 # PANIC_* variables exist for the host tests (panic-harness-test.sh, run-trial-test.sh) and for
 # a ledger or rollback directory elsewhere; leave them unset on the PC.
 
@@ -35,8 +40,12 @@ PT_ROLLBACK=${PANIC_ROLLBACK:-/c/Users/Patrick/tools/rollback}
 PT_LEDGER=${PANIC_LEDGER_DIR:-/c/Users/Patrick/tools/panic-test-ledger}
 PT_RESTORE=8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e
 PT_BRIGHT_MEMBER=${PANIC_BRIGHT_MEMBER_SHA256:-$PT_RESTORE}	# bright-recovery.tar's member (the host test's stand-in)
-# A10.3's 6 min after T_disp (the host test shortens it)
+# A10.3's 6 min after T_disp, 3 min after T_write, 15 min after T_press (the host test shortens them)
 PT_T6=${PANIC_T6:-360}
+PT_T3=${PANIC_T3:-180}
+PT_T15=${PANIC_T15:-900}
+# (fix1, finding 5) the BOOT read's own time budget (one rt-op.sh bootsha call: 57 MB with O_DIRECT)
+PT_BOOTT=${PANIC_BOOT_SECS:-120}
 # the phone's UFS LUNs (backup-full 2026-11-05: sda..sde); anything else in /proc/partitions but
 # loop, ram, zram and dm devices refuses (A9.3: no mmcblk, no extra sd*)
 PT_UFS_DISKS="sda sdb sdc sdd sde"
@@ -159,6 +168,11 @@ pt_check_artifacts() {
 	[ -f "$al" ] || { PT_WHY="$al is missing (A10 preflight)"; return 1; }
 	h=$(sha256sum < "$al" | cut -c1-64)
 	[ "$h" = "$PT_ALLOWLIST_SHA256" ] || { PT_WHY="$al has sha256 $h, not the pinned $PT_ALLOWLIST_SHA256"; return 1; }
+	# (fix1, finding 6) odin-ui.ps1 pins the same digest itself: exactly one pin line, this one
+	[ -f "$PT_ROLLBACK/odin-ui.ps1" ] || { PT_WHY="$PT_ROLLBACK/odin-ui.ps1 is missing"; return 1; }
+	[ "$(tr -d '\r' < "$PT_ROLLBACK/odin-ui.ps1" | grep -c '^\$AllowSha256 = ')" = 1 ] &&
+		[ "$(tr -d '\r' < "$PT_ROLLBACK/odin-ui.ps1" | grep -c "^\\\$AllowSha256 = '$PT_ALLOWLIST_SHA256'\$")" = 1 ] ||
+		{ PT_WHY="$PT_ROLLBACK/odin-ui.ps1 does not pin the allowlist digest $PT_ALLOWLIST_SHA256 (\$AllowSha256)"; return 1; }
 	pt_allow_line "$al" bright-recovery.tar || { PT_WHY="$al has no single well-formed bright-recovery.tar line"; return 1; }
 	[ "$AL_MEMBER $AL_PART $AL_MSHA $AL_MAP" = "recovery.img RECOVERY $PT_BRIGHT_MEMBER established" ] ||
 		{ PT_WHY="$al: bright-recovery.tar is not recovery.img -> RECOVERY (the bright image, mapping established)"; return 1; }
@@ -236,14 +250,15 @@ pt_check_pack() {
 # panic-ledger.ps1 (beside this file) does the file work: reserve = [IO.File]::Open(<dir>\<nonce>,
 # CreateNew), append = an existing file only; each write flushed to disk and read back. The PC
 # ledger directory is never created here.
-pt_ps_ledger() { # <reserve|append> <nonce> <line>
-	local o rc
+pt_ps_ledger() { # <reserve|append|verdict> <nonce> <line>   (verdict: <nonce>.verdict, CreateNew)
+	local o rc f=$PT_LEDGER/$2
+	[ "$1" = verdict ] && f=$f.verdict
 	o=$("$PT_PSH" -NoProfile -ExecutionPolicy Bypass -File "$("$PT_CYG" -w "$PT_TOOLS/panic-ledger.ps1")" -Action "$1" \
 		-Dir "$("$PT_CYG" -w "$PT_LEDGER")" -Nonce "$2" -Line "$3" 2>&1 7>&-); rc=$?
 	o=${o//$'\r'/}
 	[ "$rc" = 0 ] && [ "${o##*$'\n'}" = ok ] || { PT_WHY="panic-ledger.ps1 $1 failed (rc $rc: ${o##*$'\n'})"; return 1; }
 	# read back from here too: the file holds the line as its last line
-	[ "$(tail -n 1 "$PT_LEDGER/$2" 2>/dev/null | tr -d '\r')" = "$3" ] || { PT_WHY="the ledger line for $2 does not read back"; return 1; }
+	[ "$(tail -n 1 "$f" 2>/dev/null | tr -d '\r')" = "$3" ] || { PT_WHY="the ledger line for $2 does not read back"; return 1; }
 }
 pt_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # pt_reserve <nonce> <pack sha256> <step>: the reservation, before any write for the pack
@@ -254,6 +269,58 @@ pt_reserve() {
 }
 # pt_ledger <nonce> <words...>: one more line, "<UTC> <words>"
 pt_ledger() { local n=$1; shift; pt_ps_ledger append "$n" "$(pt_utc) $*"; }
+# (fix1, finding 1) pt_record <nonce> <step> <pack sha256> <RETURNED> <CAUSE>: the run's scored
+# verdict beside its reservation, <nonce>.verdict, written once (CreateNew):
+# "<UTC> verdict <step> <nonce> <pack sha256> RETURNED <v> CAUSE <c>"
+pt_record() { pt_ps_ledger verdict "$1" "$(pt_utc) verdict $2 $1 $3 RETURNED $4 CAUSE $5"; }
+# (fix1, finding 1) pt_gate <step>: the A10.2 order and gates, from the ledger alone. The order is
+# P0a P0x P0b P8 N1 N2 P1 P4; a step runs only when every step before it has RETURNED PASS as its
+# LATEST result (the latest attempt by reservation time; a tie counts as not PASS). That holds the
+# listed gates (P0x after a full P0a PASS, P0b after P0x PASS, P8 after P0b PASS, N1 and N2 after P8
+# PASS, P1 after N2 PASS, P4 after P1 PASS) and refuses a later step while any earlier step's latest
+# result is INCONCLUSIVE or FAIL. A reservation without a verdict record (an attempt never scored)
+# counts as INCONCLUSIVE. Anything unexpected in the ledger (another name, a malformed or
+# inconsistent line, a verdict without its reservation) refuses. No override.
+pt_gate() {
+	local st=$1 s f b line u ps nn sp pl x vu vw vs vn vp vr v vc vx n
+	local -A lt lv
+	pt_is_step "$st" || { PT_WHY="'$st' is not a step of this series ($PT_STEPS)"; return 1; }
+	[ -d "$PT_LEDGER" ] || { PT_WHY="the ledger directory $PT_LEDGER does not exist"; return 1; }
+	for f in "$PT_LEDGER"/* "$PT_LEDGER"/.[!.]* "$PT_LEDGER"/..?*; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		b=${f##*/}
+		if [[ $b =~ ^[0-9a-f]{16}\.verdict$ ]]; then
+			[ -f "$f" ] && [ ! -L "$f" ] && [ -f "${f%.verdict}" ] || { PT_WHY="the ledger holds the verdict record $b without its reservation"; return 1; }
+			continue
+		fi
+		[[ $b =~ ^[0-9a-f]{16}$ ]] || { PT_WHY="the ledger holds an unexpected entry '$b'"; return 1; }
+		[ -f "$f" ] && [ ! -L "$f" ] || { PT_WHY="the reservation $b is not a regular file"; return 1; }
+		line=; IFS= read -r line < "$f"; line=${line%$'\r'}
+		read -r u ps nn sp pl x <<< "$line"
+		[[ $u =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ $ps =~ $PT_HEX64 ]] && [ "$nn" = "$b" ] &&
+			pt_is_step "$sp" && [ -n "$pl" ] && [ -z "$x" ] || { PT_WHY="the reservation $b is not well formed"; return 1; }
+		v=INCONCLUSIVE	# an attempt without a verdict record was never scored
+		if [ -e "$f.verdict" ] || [ -L "$f.verdict" ]; then
+			[ -f "$f.verdict" ] && [ ! -L "$f.verdict" ] || { PT_WHY="the verdict record of $b is not a regular file"; return 1; }
+			n=$(grep -c '' "$f.verdict"); line=; IFS= read -r line < "$f.verdict"; line=${line%$'\r'}
+			read -r vu vw vs vn vp vr v vc vx x <<< "$line"
+			[ "$n" = 1 ] && [[ $vu =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [ "$vw" = verdict ] && [ "$vs" = "$sp" ] &&
+				[ "$vn" = "$b" ] && [ "$vp" = "$ps" ] && [ "$vr" = RETURNED ] && [ "$vc" = CAUSE ] && [ -z "$x" ] &&
+				[[ $v =~ ^(PASS|FAIL|INCONCLUSIVE)$ ]] && [[ $vx =~ ^(FAIL|INCONCLUSIVE)$ ]] ||
+				{ PT_WHY="the verdict record of $b is not well formed or does not match its reservation"; return 1; }
+		fi
+		if [ -z "${lt[$sp]:-}" ] || [[ $u > ${lt[$sp]} ]]; then lt[$sp]=$u; lv[$sp]=$v
+		elif [ "$u" = "${lt[$sp]}" ] && [ "$v" != PASS ]; then lv[$sp]=$v; fi
+	done
+	PT_GATE=
+	for s in $PT_STEPS; do
+		[ "$s" = "$st" ] && return 0
+		[ -n "${lv[$s]:-}" ] || { PT_WHY="step $st needs a RETURNED PASS of $s first (A10.2 order; the ledger has no $s run)"; return 1; }
+		[ "${lv[$s]}" = PASS ] || { PT_WHY="step $st needs $s's latest result to be RETURNED PASS, and it is ${lv[$s]} (A10.2 gates)"; return 1; }
+		PT_GATE="$PT_GATE $s"
+	done
+	PT_WHY="step $st is not in the order"; return 1
+}
 
 # ---- device-side commands (A3.5, A8.4); PT_ROOT prefixes the device paths for the host tests ------
 PT_ROOT=${PANIC_DEVROOT:-}
@@ -366,6 +433,7 @@ pt_classify_fire() {
 pt_partitions_ok() {
 	local maj min blk name seen=0 dsk
 	while read -r maj min blk name; do
+		case "$maj" in @pbfail*) PT_WHY="/proc/partitions could not be read"; return 1 ;; esac
 		[[ $maj =~ ^[0-9]+$ ]] || continue
 		case "$name" in
 		loop[0-9]*|ram[0-9]*|zram[0-9]*|dm-[0-9]*) continue ;;
@@ -375,19 +443,36 @@ pt_partitions_ok() {
 	done < "$1"
 	[ "$seen" = 1 ] || { PT_WHY="/proc/partitions shows no UFS LUN (unreadable?)"; return 1; }
 }
-# pt_usb_ok <file with the listing of the usb-storage and uas driver directories>: no interface bound
+# (fix1, finding 7) pt_usb_sh: the device-side listing of the usb-storage and uas driver
+# directories (root; no single quotes, so it also runs inside su -c '...'): "@usbdrv <driver>" and
+# its entries for a driver that is there, "@usbabsent <driver>" for one that is not, "@usbfail
+# <what>" when a directory that is there cannot be listed or /sys/bus is missing, and "@usbok" last
+# only when nothing failed
+pt_usb_sh() {
+	printf '%s' "f=0; for d in usb-storage uas; do p=$PT_ROOT/sys/bus/usb/drivers/\$d; if [ -e \"\$p\" ]; then if o=\$(ls -1 \"\$p\"); then echo \"@usbdrv \$d\"; printf \"%s\\n\" \"\$o\"; else echo \"@usbfail \$d\"; f=1; fi; else echo \"@usbabsent \$d\"; fi; done; [ -d $PT_ROOT/sys/bus ] || { echo \"@usbfail sysfs\"; f=1; }; [ \"\$f\" = 0 ] && echo @usbok"
+}
+# pt_usb_ok <file with pt_usb_sh's output>: no interface bound; (fix1, finding 7) an enumeration
+# that failed or did not finish ("@usbok" missing, any "@usbfail") is an error, never clean
 pt_usb_ok() {
-	local l
-	while IFS= read -r l; do l=${l%$'\r'}; [[ $l =~ (^|[[:space:]])[0-9]+-[0-9.]+:[0-9]+\.[0-9]+($|[[:space:]]) ]] && { PT_WHY="a USB interface is bound to usb-storage or uas ($l)"; return 1; }; done < "$1"
+	local l ok=0
+	while IFS= read -r l; do l=${l%$'\r'}
+		case "$l" in "@usbfail "*) PT_WHY="the USB driver directories could not be listed (${l#@usbfail })"; return 1 ;; @usbok) ok=1; continue ;; esac
+		[[ $l =~ (^|[[:space:]])[0-9]+-[0-9.]+:[0-9]+\.[0-9]+($|[[:space:]]) ]] && { PT_WHY="a USB interface is bound to usb-storage or uas ($l)"; return 1; }
+	done < "$1"
+	[ "$ok" = 1 ] || { PT_WHY="the USB driver enumeration did not complete (no @usbok)"; return 1; }
 	return 0
 }
-# pt_mounts_ok <file with /proc/mounts>: no block device mounted read-write
+# pt_mounts_ok <file with /proc/mounts>: no block device mounted read-write; (fix1, finding 7) a
+# failed read ("@pbfail" from the binding command) or a list without a single mount is an error
 pt_mounts_ok() {
-	local dev mp fs opt rest
+	local dev mp fs opt rest n=0
 	while read -r dev mp fs opt rest; do
+		case "$dev" in @pbfail*) PT_WHY="/proc/mounts could not be read"; return 1 ;; esac
+		[ -n "$opt" ] && n=$((n + 1))
 		case "$dev" in /dev/block/*|/dev/sd*|/dev/mmcblk*|/dev/dm-*|/dev/mapper/*) ;; *) continue ;; esac
 		case ",$opt," in *,rw,*) PT_WHY="$dev is mounted read-write on $mp"; return 1 ;; esac
 	done < "$1"
+	[ "$n" -gt 0 ] || { PT_WHY="/proc/mounts read as empty"; return 1; }
 	return 0
 }
 # pt_param_parse <od output (29 words, hex)>: PT_E0 PT_E2 PT_E4 PT_E28 (as hex words); 1 unless
@@ -403,3 +488,29 @@ pt_param_parse() {
 PT_PARAM_CMD="tar -xOf /dev/block/by-name/PARAM adv-env.img | od -An -tx4 -v -j 1024 -N 116"
 # pt_fact <file> <key> <value>: one fact line (the scorer takes the last line of a key)
 pt_fact() { printf '%s=%s\n' "$2" "$3" >> "$1"; }
+
+# ---- (fix1) with rt-journal.sh's adb functions (run-trial.sh, restore-after-hang.sh) --------------
+# (fix1, finding 5; A3.4 item 3, A6 S4) pt_bootpin <boot id>: BOOT as rt-op.sh bootsha reads it on
+# that boot (O_DIRECT after its cache is dropped), in one call of its own with its own time budget
+# PT_BOOTT, apart from every RECOVERY verification; bootsha takes no lock, so a slow, failed or
+# hung BOOT read never makes a RECOVERY write or restore look uncertain or wait.
+# PT_BOOTV = the digest or "unreadable"; 0 only when it is PT_DAILY. No retry.
+pt_bootpin() {
+	local l
+	PT_BOOTV=unreadable
+	rtj_call "$PT_BOOTT" bootsha "$1" || { PT_WHY="no complete answer from rt-op.sh bootsha within ${PT_BOOTT}s"; return 1; }
+	while IFS= read -r l; do [[ $l =~ ^boot\ ([0-9a-f]{64})$ ]] && PT_BOOTV=${BASH_REMATCH[1]}; done <<< "$RTJ_OUT"
+	[ "$RTJ_RC" = 0 ] && [ "$PT_BOOTV" != unreadable ] ||
+		{ PT_BOOTV=unreadable; PT_WHY="rt-op.sh bootsha gave no digest (exit $RTJ_RC: $(tr '\n' ' ' <<< "$RTJ_OUT"))"; return 1; }
+	[ "$PT_BOOTV" = "$PT_DAILY" ] || { PT_WHY="BOOT reads $PT_BOOTV, not the daily image $PT_DAILY"; return 1; }
+}
+# (fix1, finding 10) pt_xcheck <device path> <local file>: the file saved from the phone is whole:
+# not empty, and its sha256 equals the phone's own sha256sum of the same path (read again)
+pt_xcheck() {
+	local h
+	[ -s "$2" ] || return 1
+	rtj_q 60 shell "su -c 'sha256sum $1'" || return 1
+	[[ ${RTJ_Q//$'\r'/} =~ ^([0-9a-f]{64})\ \ (.*)$ ]] && [ "${BASH_REMATCH[2]}" = "$1" ] || return 1
+	h=$(sha256sum < "$2" | cut -c1-64)
+	[ "$h" = "${BASH_REMATCH[1]}" ]
+}

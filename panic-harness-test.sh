@@ -4,7 +4,9 @@
 # A10.2 items of every step), panic-lib.sh (manifest, allowlist and tars, the gekko check through a
 # fake ssh, the ledger through a fake powershell, classifiers, A9.3 parsers), the device-side arm
 # and fire commands run for real by a shell on a fake device tree, and panic-trial.sh end to end
-# against a fake trial adb. Fixtures are synthetic (no device data).
+# against a fake trial adb. Fixtures are synthetic (no device data). (fix1) Also: the series gate and
+# the verdict record, the odin-ui.ps1 pin comparison, the fail-closed USB/mounts/partitions reads,
+# whole-pass E7 classes, and the scorer's findings 2, 3, 8-11 (the fix1-* blocks).
 # usage: panic-harness-test.sh <dir with the scripts> <empty workdir>   (RT_STOP_AT_FAIL=1: stop at
 # the first failing check). Prints "panic-harness-test: PASS <n> checks".
 set -u
@@ -15,6 +17,7 @@ checks=0; fails=0; T=
 check() { checks=$((checks + 1)); if ! eval "$1"; then fails=$((fails + 1)); echo "FAIL [$T] $2"; [ -n "${RT_STOP_AT_FAIL:-}" ] && exit 1; fi; return 0; }
 E7=$SRC/panic-e7.pl; SC=$SRC/panic-score.pl
 N=0123456789abcdef; TOK=fedcba9876543210; ID=rtt_20261125_1_1_42
+DAILYX=$(printf 'd%.0s' {1..64})	# (fix1) the run's daily_boot_sha256 (run.txt), for the closure record
 log() { :; }
 
 # ---- E7 fixtures ------------------------------------------------------------------------------------
@@ -96,6 +99,13 @@ T=e7-mrst-norec; { old_ring; marker; pass_entry; pass_mrst | grep -v "recovery s
 check 'ev mnorec classes=entry,other,normal-swreset && ev mnorec pattern=other' "an MRST pass needs recovery set!: $(grep classes "$W/e7/mnorec.out")"
 T=e7-handoff-inf3; { old_ring; marker; pass_handoff | sed 's/INF3: 12345670/INF3: 0/'; } > "$W/e7/hinf"; e7 hinf
 check 'ev hinf handoff_only=0' "a handoff pass needs INF3 12345670"
+# (fix1, finding 8) a class, and the row 1a entry, need the whole pass (BOOTING TIME last)
+T=e7-entry-noend; { old_ring; marker; pass_entry | grep -v "BOOTING TIME"; pass_normal; } > "$W/e7/enoend"; e7 enoend
+check 'ev enoend classes=incomplete,normal-swreset && ev enoend pattern=other && ev enoend entry=0 && ev enoend mode4_partial=1' "an entry pass without BOOTING TIME is no entry pass: $(grep -E '^(classes|entry|mode4)' "$W/e7/enoend.out" | tr '\n' ' ')"
+T=e7-handoff-noend; { old_ring; marker; NOEND=1 pass_handoff 2>/dev/null; pass_handoff | grep -v "BOOTING TIME"; } > "$W/e7/hnoend"; e7 hnoend
+check 'ev hnoend handoff_only=0' "a handoff pass without BOOTING TIME is not a handoff pass"
+T=e7-two-crr; { old_ring; marker; pass_entry; pass_normal | sed 's/^\(.*update_rcnt.*\)$/\1\r\n[0:       0.012] check_reset_reason: RamBase: 0 \/ INF2: 0 \/ INF3: 0 \/ RST: 1/'; } > "$W/e7/crr2"; e7 crr2
+check 'ev crr2 classes=entry,incomplete && ! ev crr2 pattern=two-pass' "a pass with two check_reset_reason lines is incomplete: $(grep classes "$W/e7/crr2.out")"
 T=e7-noid; perl "$E7" window "$W/e7/two" 'a;b' 42 > "$W/e7/noid.out"
 check 'grep -qx w1=missing "$W/e7/noid.out"' "a bad id is refused"
 T=e7-baseline; { kl 1 x; pass_entry; C=17 pass_normal; kl 9 "4.9 boots"; } > "$W/e7/base"
@@ -115,7 +125,7 @@ e7three=(w1=pass w2=pass w3=pass w4=pass w5=pass passes=3 classes=entry,mrst,nor
 base() { # <step>
 	local st=$1 reset=on setup="standby token $TOK"
 	case $st in P0a|P0x|P8) reset=off; setup="not ready: no gate token $TOK" ;; esac
-	SF=(step=$st nonce=$N reset=$reset t_disp=1000 boot0=b0 request=request back=1 t_back=1100 e6=0 boot_after=ok a93_pre=ok c0=42 recovery_verified=1)
+	SF=(step=$st nonce=$N reset=$reset t_disp=1000 boot0=b0 request=request back=1 t_back=1100 e6=0 boot_after=ok a93_pre=ok c0=42 recovery_verified=1 boot_final=ok e2_xfer=ok e7_xfer=ok)
 	STF=(binding=ok token=$TOK "e1_setup=$setup" e1_pack=1 e1_panic=0 t_arm=1040)
 	SE7=("${e7two[@]}"); SE2=("${okwit[@]}"); SE1=("[    1.0] panic-test: pack $N")
 	case $st in
@@ -138,15 +148,21 @@ SCN=0
 sc() { # runs the scorer on the current fixture: V (RETURNED line), C (CAUSE line), NOTE lines in SO
 	local d=$W/sc/$((++SCN))
 	mkdir -p "$d/panic/trial" "$W/sc/P0A/panic"
-	printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_dmesg=0\ne6=0\n' > "$W/sc/P0A/panic/after-checks.txt"
-	[ -e "$d/panic/after-checks.txt" ] || printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_dmesg=0\ne6=0\n' > "$d/panic/after-checks.txt"
+	printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0\n' > "$W/sc/P0A/panic/after-checks.txt"
+	[ -n "${P0AFTER:-}" ] && printf '%s\n' "$P0AFTER" > "$W/sc/P0A/panic/after-checks.txt"
+	[ -e "$d/panic/after-checks.txt" ] || printf 'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0\n' > "$d/panic/after-checks.txt"
 	[ -n "${AFTER:-}" ] && printf '%s\n' "$AFTER" > "$d/panic/after-checks.txt"
 	printf '%s\n' "${SF[@]/#p0a_dir=P0A/p0a_dir=$W/sc/P0A}" > "$d/panic/facts.txt"
 	printf '%s\n' "${STF[@]}" > "$d/panic/trial-facts.txt"
 	[ "${#SE7[@]}" -gt 0 ] && printf '%s\n' "${SE7[@]}" > "$d/panic/e7.txt"
-	[ "${#SE2[@]}" -gt 0 ] && printf '%s\r\n' "${SE2[@]}" > "$d/first-return-pmsg.bin"
+	# (fix1) PMSGH: E2 is the closure's pmsg (row 1a); CLOS: the closure record; LEDGER: the run's
+	# ledger directory (run.txt), whose file <nonce> the scorer reads for intents and outcomes
+	if [ -n "${PMSGH:-}" ]; then [ "${#SE2[@]}" -gt 0 ] && printf '%s\r\n' "${SE2[@]}" > "$d/panic/pmsg-handoff.bin"
+	else [ "${#SE2[@]}" -gt 0 ] && printf '%s\r\n' "${SE2[@]}" > "$d/first-return-pmsg.bin"; fi
 	[ "${#SE1[@]}" -gt 0 ] && printf '%s\n' "${SE1[@]}" > "$d/serial-ready.bin"
 	[ -n "${HANDOFF:-}" ] && printf '%s\n' $HANDOFF > "$d/panic/e7-handoff.txt"
+	[ -n "${CLOS:-}" ] && printf '%s\n' $CLOS > "$d/panic/closure.txt"
+	printf 'daily=%s\nledger=%s\n' "${DAILYX:-}" "${LEDGER:-}" > "$d/panic/run.txt"
 	perl "$SC" "$d" > "$d/out" 2>&1
 	V=$(grep '^RETURNED' "$d/out"); C=$(grep '^CAUSE' "$d/out"); SO=$(cat "$d/out")
 	SD=$d
@@ -163,15 +179,16 @@ base P0a; SF=(step=P0a nonce=$N); sc; check 'is INCONCLUSIVE 0' "no dispatch: $V
 base P0a; setf request=refused; setf rtj_fail=slot-check; sc; check 'is INCONCLUSIVE 1' "definite refusal: $V"
 base P0a; setf request=not-launched; sc; check 'is INCONCLUSIVE 1' "not launched: $V"
 # row 1a
-base P0a; setf still_boot0=1; setf back=unknown; sc; check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a without the handoff window: unresolved: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 handoff_only=1"; SE2=(); SE1=(); sc; HANDOFF=
+CLOS1="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
+base P0a; setf still_boot0=1; setf back=unknown; SE2=(); SE1=(); sc; check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a without the handoff window: unresolved: $V"
+base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window: no trial boot: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 entry=1 handoff_only=0"; SE2=(); SE1=(); sc; HANDOFF=
-check 'is INCONCLUSIVE 1a && [[ $V == *"confirmed trial entry"* ]]' "1a entry pass: confirmed trial entry: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=missing"; SE2=(); SE1=(); sc; HANDOFF=
+base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 entry=1 mode4_partial=0 handoff_only=0" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
+check '! [[ $V == *"(row 1a)"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "(fix1) 1a entry pass: confirmed trial entry, scored on by rows 2-9: $V"
+base P0a; setf still_boot0=1; HANDOFF="w1=missing" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
 check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a window unreadable: unresolved: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 handoff_only=1"; SE2=(); sc; HANDOFF=
-check 'is INCONCLUSIVE 1a && [[ $V == *"confirmed trial entry"* ]]' "1a with the pack's nonce in E1: confirmed entry: $V"
+base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1; SE2=(); sc; HANDOFF=; CLOS=
+check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "1a with the pack's nonce in E1: confirmed entry (no t_still: the return time is not established): $V"
 # row 2
 base P0a; SE2+=("[ 140.0] trial panic reset: commit on CPU1: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0"); sc
 check 'is FAIL 2 && [[ $C == "CAUSE FAIL"* ]]' "commit without live exposure: $V / $C"
@@ -241,7 +258,8 @@ base P0a; SE2=(); sc; check 'is INCONCLUSIVE 7' "P0a no witness: $V"
 base P0a; SE2=("[ 130.0] trial panic reset: ordinary restart token $TOK" "[ 130.1] trial panic reset: standby token $TOK"); sc; check 'is INCONCLUSIVE 7' "P0a witness not the last trial line: $V"
 base P0a; sete pattern=other; sc; check 'is INCONCLUSIVE 7' "P0a not two-pass: $V"
 base P0a; sete w3=incomplete-last; sc; check 'is INCONCLUSIVE 7' "P0a incomplete last pass: $V"
-base P0a; sete w5=unparseable; sc; check 'is PASS 7' "W5 unparseable is not a RETURNED failure: $V"
+base P0a; sete w5=unparseable; sc; check 'is INCONCLUSIVE 7 && [[ $V == *"E7 window passing W1-W5"* ]]' "(fix1, finding 8) P0a with W5 unparseable: no PASS (it gates P0x): $V"
+base P0b; sete w5=unparseable; sc; check 'is PASS 6' "W5 unparseable is not a RETURNED failure in P0b: $V"
 base P0a; sett arm=not-sent; sett arm_code=93; sc; check 'is INCONCLUSIVE 7 && [[ $SO == *"SERIES STOP: the arm command exited 93"* ]]' "P0a exit 93: $V"
 base P0a; SE2+=("[ 140.0] Kernel panic - not syncing: x"); sc; check '! is PASS 7' "P0a a panic beside the witness"
 base P0b; sett arm=refused; sett arm_errno=19; sett "arm_why=not set up"; sc; check 'is INCONCLUSIVE 7' "P0b arm refused: $V"
@@ -260,7 +278,7 @@ base P1; SE2=("${SE2[@]:0:4}"); sc; check 'is INCONCLUSIVE 5' "P1 without commit
 base P1; SE2+=("[ 121.5] trial panic reset: ordinary restart token $TOK"); sc; check '! is PASS 5' "P1 commit not the last trial line"
 base P1; SE2=("${SE2[1]}" "${SE2[0]}" "${SE2[@]:2}"); sc; check 'is INCONCLUSIVE 5' "P1 lines out of order: $V"
 base P1; sett fire1=errno; sett fire1_errno=19; sett "fire1_why=panic reset not ready"; sc; check 'is FAIL 5' "P1 the write returned an errno: $V"
-base P1; AFTER=$'battery=Discharging\nrtc_alarm_irq=no\nrtc_dmesg=0\ne6=0'; sc; AFTER=; check 'is FAIL 5' "P1 after-checks differ from P0a: $V"
+base P1; AFTER=$'battery=Discharging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0'; sc; AFTER=; check 'is FAIL 5' "P1 after-checks differ from P0a: $V"
 base P1; setf p0a_dir=; sc; check 'is INCONCLUSIVE 5' "P1 without P0a's after-checks: $V"
 base P1; SE2+=("[ 121.5] trial panic reset: refused: changed after commit (boot selection 0x0/0x0)"); sc; check 'is FAIL 5' "P1 refused after commit: $V"
 base P4; SE2=("${SE2[0]}" "[ 120.1] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8038 WTDAT 0x4e20 WTCNT 0x1234" "${SE2[@]:2}"); sc; check 'is INCONCLUSIVE 5' "P4 WTCON ENABLE set: $V"
@@ -268,6 +286,89 @@ base P4; SE2=("${SE2[0]}" "[ 120.1] panic-test: p4 firing pack $N in s2idle susp
 base P4; SE2=("${SE2[@]:0:5}" "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x1000000 mask 0x0 pend 0x0"); sc; check 'is INCONCLUSIVE 5' "P4 0x40c bit 24 clear: $V"
 base P4; SE2=("${SE2[@]:0:5}" "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x1000000 pend 0x0"); sc; check 'is INCONCLUSIVE 5' "P4 0x408 bit 24 clear: $V"
 base P0a; setf boot_after=bad; sc; check '[[ $SO == *"SERIES STOP: BOOT"* ]]' "BOOT bad after the return is a series stop"
+
+# ---- (fix1) the scorer: findings 2, 3, 8-11 -------------------------------------------------------------
+T=fix1-final-verify
+# finding 2: every step's PASS needs the final RECOVERY and BOOT verification; unreadable is no pass
+for st in P0x P0b P8 N1 N2 P1 P4; do
+	base $st; setf recovery_verified=0; sc; check '! [[ $V == "RETURNED PASS"* ]] && [[ $V == *"RECOVERY restored and verified"* ]]' "$st without the final RECOVERY verification: $V"
+	base $st; setf boot_final=unreadable; sc; check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"SERIES STOP: BOOT is not verified"* ]]' "$st with BOOT unreadable at the end: $V"
+done
+base P1; SF=("${SF[@]/boot_final=ok/}"); sc; check '[[ $V == *"BOOT = daily_boot_sha256 at the final verdict"* ]] && ! [[ $V == "RETURNED PASS"* ]]' "P1 without a final BOOT check at all: $V"
+base N1; setf boot_final=bad; sc; check 'is INCONCLUSIVE 5' "N1 BOOT not the daily image at the end: $V"
+base P0a; setf boot_flash=bad; sc; check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"SERIES STOP: BOOT is not the daily image after the flash"* ]]' "BOOT bad after the flash: $V"
+# P8, N1, N2: no E6 item (A10.2), but an E6 read that is not 0 stops the series
+base P8; setf e6=unreadable; sc; check 'is PASS 5' "P8 lists no E6 item: an unreadable E6 keeps the PASS: $V"
+base N2; setf e6=4; sc; check 'is INCONCLUSIVE 5 && [[ $V == *"series stops"* ]] && [[ $SO == *"SERIES STOP: E6"* ]]' "N2 with E6 4: a series stop, never PASS: $V"
+base P0b; setf e6=unreadable; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"E6 0"* ]]' "P0b lists E6: unreadable is missing: $V"
+base P8; sett arm=not-sent; sett arm_code=92; sc; check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"SERIES STOP: the arm command exited 92"* ]]' "P8 arm exit 92: a series stop: $V"
+T=fix1-1a
+# finding 3: row 1a advances to rows 2-9 on a confirmed entry; "no trial boot" needs the verified closure
+A64=$(printf 'a%.0s' {1..64})
+base P1; SE2P1=("${SE2[@]}")
+r1a() { base "$1"; setf still_boot0=1; setf t_still=1361; setf back=unknown; setf t_back=; setf e2_xfer=; setf e7_xfer=; SE2=(); SE1=(); SE7=(); }
+CLOSE="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
+HOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=normal-swreset pattern=other entry=0 mode4_partial=0 handoff_only=1"
+r1a P0a; HANDOFF=$HOFF; sc; HANDOFF=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no verified fenced closure"* ]]' "1a handoff-only window without the closure record: unresolved: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window with the verified closure: no trial boot: $V"
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$A64 lk_xfer=ok"; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure whose BOOT is not the run's daily image: unresolved: $V"
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=fail"; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure window not saved whole: unresolved: $V"
+r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=other pattern=other entry=0 mode4_partial=0 handoff_only=0" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a a window whose pass is not a handoff pass (and no entry): unresolved, not 'no trial boot': $V"
+r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 classes=incomplete,normal-swreset pattern=other entry=0 mode4_partial=1 handoff_only=0" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a an incomplete mode-4 pass: mixed, unresolved: $V"
+r1a P0a; HANDOFF="${e7two[*]}" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is FAIL 9 && [[ $SO == *"row 1a: confirmed trial entry"* ]]' "1a entry pass: rows 2-9 against the original T_disp (still on BOOT0 at its deadline: not back): $V"
+r1a P0a; HANDOFF="${e7two[*]}" CLOS=$CLOSE; SE1=("[ 1.0] panic-test: pack $N" "[ 50.0] Kernel panic - not syncing: x"); sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 8' "1a entry, not back by T_disp + 6 min, panic in E1: row 8: $V"
+r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS=$CLOSE PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is PASS 5 && [[ $V == *"row 1a"* ]]' "1a P1 entry, fire at 1400, closure at 1500 (<= T_write + 3 min): scored by row 5: $V"
+r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS="closure=ok t_closure=1700 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok" PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 5 && [[ $V == *"not established"* ]]' "1a P1 entry, closure after T_write + 3 min: the return time is not established: $V"
+r1a P0b; sett arm=armed; HANDOFF="${e7two[*]}" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is FAIL 6' "1a P0b armed, entry after T_disp + 6 min: live exposure, not back: $V"
+T=fix1-xfer
+# finding 10: a failed or partial E2/E7 transfer is not evidence; unreadable after-checks never compare equal
+base P0b; setf e2_xfer=fail; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"ordinary witness"* ]]' "E2 not saved whole: no witness: $V"
+base P0b; setf e7_xfer=fail; sc; check 'is INCONCLUSIVE 6 && [[ $V == *"E7 two-pass"* ]]' "E7 not saved whole: no E7: $V"
+base P0b; SE7=("${e7three[@]}"); setf e7_xfer=fail; sc; check '! is FAIL 3' "a partial E7 never scores row 3: $V"
+base P0b; SF=("${SF[@]/e2_xfer=ok/}"); sc; check '! [[ $V == "RETURNED PASS"* ]]' "no E2 transfer record: no PASS: $V"
+base P1; UR=$'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=no\nrtc_dmesg=unreadable\ne6=0'; AFTER=$UR P0AFTER=$UR; sc; AFTER=; P0AFTER=
+check 'is INCONCLUSIVE 5 && [[ $V == *"A9.3 after-checks (readable)"* ]]' "unreadable after-checks on both sides are not equal: $V"
+base P4; AFTER=$'battery=Charging\nrtc_alarm_irq=unreadable\nrtc_alrm_pending=no\nrtc_dmesg=0\ne6=0'; sc; AFTER=
+check 'is INCONCLUSIVE 5' "P4 alarm_IRQ unreadable: $V"
+base P1; AFTER=$'battery=Charging\nrtc_alarm_irq=no\nrtc_alrm_pending=yes\nrtc_dmesg=0\ne6=0'; sc; AFTER=
+check 'is FAIL 5' "P1 an RTC alarm pending (P0a none): a mismatch: $V"
+T=fix1-intent
+# finding 9: a durable intent without an outcome is outcome unknown (live exposure), with its deadline
+mkdir -p "$W/sc-ledger"; printf '1970-01-01T00:00:00Z x %s P0b arm\n1970-01-01T00:17:20Z binding b t r\n1970-01-01T00:17:21Z intent arm b\n' $N > "$W/sc-ledger/$N"
+base P0b; sett arm=; sett t_arm=; LEDGER=$W/sc-ledger; sc; LEDGER=
+check 'is INCONCLUSIVE 6 && [[ $SO == *"arm: the intent is recorded without an outcome"* ]]' "an arm intent without an outcome: unknown, live exposure: $V"
+base P0b; sett arm=; sett t_arm=; setf back=0; LEDGER=$W/sc-ledger; sc; LEDGER=
+check 'is FAIL 6' "an arm intent without an outcome, not back by T_disp + 6 min: $V"
+base P0a; sett arm=; sett t_arm=; sett arm_errno=; sett arm_why=; sc
+check 'is INCONCLUSIVE 7' "no intent and no outcome (no arm command sent): no live exposure: $V"
+printf '1970-01-01T00:00:00Z x %s P0a arm\n1970-01-01T00:17:21Z intent arm b\n1970-01-01T00:17:22Z outcome arm refused errno 19\n' $N > "$W/sc-ledger/$N"
+base P0a; sett arm=; sett t_arm=; sett arm_errno=; sett arm_why=; LEDGER=$W/sc-ledger; sc; LEDGER=
+check 'is INCONCLUSIVE 7 && [[ $V == *"errno 19 arm refused: not set up"* ]]' "the ledger's outcome line counts when the facts lack it (refused: no live exposure; no reason, no PASS): $V"
+base P0b; sett arm=; LEDGER=; sc; check 'is INCONCLUSIVE 6' "a dispatch time (t_arm) without an outcome: unknown: $V"
+printf '1970-01-01T00:00:00Z x %s P1 arm,fire:p1\n1970-01-01T00:17:21Z intent arm b\n1970-01-01T00:17:22Z outcome arm armed\n1970-01-01T00:17:25Z intent fire1 b x_p1\n' $N > "$W/sc-ledger/$N"
+base P1; sett fire1=; sett t_write1=; setf t_back=1226; LEDGER=$W/sc-ledger; sc; LEDGER=
+check 'is FAIL 5' "a fire intent without an outcome: sent, deadline from the intent time (1045 + 3 min): $V"
+base P1; sett fire1=; sett t_write1=; setf t_back=1225; LEDGER=$W/sc-ledger; sc; LEDGER=
+check 'is PASS 5' "a fire intent without an outcome, back in time: scored by row 5: $V"
+T=fix1-p4
+# finding 11: the P4 values come from the ordered witness's firing line and the final commit
+base P4; SE2=("[ 119.0] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8018 WTDAT 0x4e20 WTCNT 0x1" "${SE2[0]}" "[ 120.1] panic-test: p4 firing pack $N in s2idle suspend_noirq: WTCON 0x8038 WTDAT 0x4e20 WTCNT 0x1234" "${SE2[@]:2}"); sc
+check 'is INCONCLUSIVE 5' "P4: a good firing line before the entry, the ordered one has ENABLE set: $V"
+base P4; SE2=("${SE2[@]:0:4}" "[ 121.0] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x1000000 mask 0x1000000 pend 0x0" "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0"); sc
+check 'is INCONCLUSIVE 5' "P4: an earlier commit with bit 24 set, the final commit without: $V"
+base P4; SE2=("${SE2[@]:0:4}" "[ 121.0] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0" "[ 121.4] trial panic reset: commit on CPU0: INFORM normal, reset-disable clear, WDT-PMU disable 0x1000000 mask 0x1000000 pend 0x0"); sc
+check 'is PASS 5' "P4: the final commit's values count: $V"
 
 # ---- panic-lib.sh ------------------------------------------------------------------------------------
 PANIC_ROLLBACK=$W/rb; PANIC_LEDGER_DIR=$W/ledger; PANIC_SSH=$W/ssh; PSH=$W/ps; CYG=$W/cygpath; TOOLS=$SRC
@@ -289,6 +390,21 @@ mkallow
 export PANIC_ROLLBACK PANIC_LEDGER_DIR PANIC_SSH PANIC_ALLOWLIST_SHA256
 . "$SRC/panic-lib.sh"
 PT_RESTORE=$RSHA; PT_BRIGHT_MEMBER=$RSHA	# the test's bright image stands in for 8763860c...
+# (fix1, finding 6) the rollback dir's odin-ui.ps1 pins the allowlist digest in use: odinpin [digest]
+# writes it so before each artifact check (the pin comparison has its own cases below)
+odinpin() { sed "s/^\$AllowSha256 = '[0-9a-f]*'\$/\$AllowSha256 = '${1:-$PT_ALLOWLIST_SHA256}'/" "$SRC/odin-ui.ps1" > "$W/rb/odin-ui.ps1"; }
+eval "orig_$(declare -f pt_check_artifacts)"
+pt_check_artifacts() { odinpin; orig_pt_check_artifacts "$@"; }
+T=lib-odin-pin
+LIBPIN=$(sed -n 's/^PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-\([0-9a-f]\{64\}\)}.*/\1/p' "$SRC/panic-lib.sh")
+ODINPIN=$(sed -n "s/^\$AllowSha256 = '\([0-9a-f]\{64\}\)'\$/\1/p" "$SRC/odin-ui.ps1")
+check '[ -n "$LIBPIN" ] && [ "$LIBPIN" = "$ODINPIN" ] && [ "$(grep -c "^\$AllowSha256 = " "$SRC/odin-ui.ps1")" = 1 ]' "odin-ui.ps1 pins the same allowlist digest as panic-lib.sh ('$LIBPIN' / '$ODINPIN')"
+odinpin; check 'orig_pt_check_artifacts "$DSHA"' "the rollback odin-ui.ps1 with this pin: ${PT_WHY:-}"
+odinpin "$A64"; check '! orig_pt_check_artifacts "$DSHA" && [[ $PT_WHY == *"does not pin the allowlist digest"* ]]' "an odin-ui.ps1 with another pin refuses"
+odinpin; printf '$AllowSha256 = '"'"'%s'"'"'\n' "$PT_ALLOWLIST_SHA256" >> "$W/rb/odin-ui.ps1"; check '! orig_pt_check_artifacts "$DSHA"' "two pin lines refuse"
+odinpin; printf '$AllowSha256 = '"'"'%s'"'"'\n' "$A64" >> "$W/rb/odin-ui.ps1"; check '! orig_pt_check_artifacts "$DSHA" && [[ $PT_WHY == *"does not pin"* ]]' "a second pin line with another digest refuses"
+rm -f "$W/rb/odin-ui.ps1"; check '! orig_pt_check_artifacts "$DSHA" && [[ $PT_WHY == *"odin-ui.ps1 is missing"* ]]' "no odin-ui.ps1 in the rollback dir refuses"
+odinpin
 T=lib-steps
 check 'pt_is_step P0a && pt_is_step P4 && ! pt_is_step P9 && ! pt_is_step "" && ! pt_is_step "P0a P1"' "step names"
 check '[ "$(pt_shape P0x)" = "no-sleep off" ] && [ "$(pt_shape N2)" = "no-sleep on" ] && [ "$(pt_shape P4)" = "s2i on" ]' "step shapes"
@@ -386,11 +502,19 @@ check 'pt_partitions_ok "$W/p.txt"' "UFS LUNs, loop, dm, zram: ${PT_WHY:-}"
 printf ' 179 0 1 mmcblk1\n' >> "$W/p.txt"; check '! pt_partitions_ok "$W/p.txt" && [[ $PT_WHY == *mmcblk1* ]]' "an SD card: refused"
 printf 'major\n 8 0 1 sda\n 8 80 1 sdf\n' > "$W/p.txt"; check '! pt_partitions_ok "$W/p.txt" && [[ $PT_WHY == *sdf* ]]' "an extra sd disk: refused"
 printf 'major\n' > "$W/p.txt"; check '! pt_partitions_ok "$W/p.txt"' "no UFS LUN: refused"
-printf '/sys/bus/usb/drivers/usb-storage:\nbind\nnew_id\nuevent\n' > "$W/u.txt"; check 'pt_usb_ok "$W/u.txt"' "no bound interface"
-printf '/sys/bus/usb/drivers/usb-storage:\n1-1:1.0\nbind\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "a bound usb-storage interface: refused"
-printf 'bind  2-1.3:1.0  uevent\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "a bound interface on one ls line: refused"
+printf '@usbdrv usb-storage\nbind\nnew_id\nuevent\n@usbabsent uas\n@usbok\n' > "$W/u.txt"; check 'pt_usb_ok "$W/u.txt"' "no bound interface"
+printf '@usbdrv usb-storage\n1-1:1.0\nbind\n@usbabsent uas\n@usbok\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "a bound usb-storage interface: refused"
+printf 'bind  2-1.3:1.0  uevent\n@usbok\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "a bound interface on one ls line: refused"
+# (fix1, finding 7) a failed or unfinished enumeration is an error, never clean
+printf '@usbfail usb-storage\n@usbabsent uas\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt" && [[ $PT_WHY == *"could not be listed"* ]]' "a driver directory that cannot be listed: refused"
+printf '@usbdrv usb-storage\nbind\n@usbabsent uas\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt" && [[ $PT_WHY == *"did not complete"* ]]' "no @usbok (the listing ended early): refused"
+: > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "an empty listing (the command failed): refused"
+printf '@usbfail sysfs\n@usbok\n' > "$W/u.txt"; check '! pt_usb_ok "$W/u.txt"' "a fail line beside an ok line: refused"
 printf '/dev/block/dm-0 / ext4 ro,seclabel 0 0\ntmpfs /dev tmpfs rw,nosuid 0 0\n/dev/block/sda25 /data f2fs ro 0 0\n' > "$W/m.txt"; check 'pt_mounts_ok "$W/m.txt"' "read-only block mounts only"
 printf '/dev/block/sda25 /data f2fs rw,lazytime 0 0\n' >> "$W/m.txt"; check '! pt_mounts_ok "$W/m.txt" && [[ $PT_WHY == *sda25* ]]' "a read-write block mount: refused"
+: > "$W/m.txt"; check '! pt_mounts_ok "$W/m.txt" && [[ $PT_WHY == *empty* ]]' "(fix1, finding 7) /proc/mounts read as empty: refused"
+printf '@pbfail mounts\n' > "$W/m.txt"; check '! pt_mounts_ok "$W/m.txt" && [[ $PT_WHY == *"could not be read"* ]]' "(fix1) /proc/mounts unreadable: refused"
+printf 'major\n 8 0 1 sda\n@pbfail partitions\n' > "$W/p.txt"; check '! pt_partitions_ok "$W/p.txt"' "(fix1) /proc/partitions read failed after a partial output: refused"
 pw=$(printf '%08x ' 0 3 0x4f4c 0 0 0 0 0 0 0 0x55ff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 9)
 check 'pt_param_parse "$pw" && [ "$PT_E0 $PT_E2 $PT_E4 $PT_E28" = "00000000 00004f4c 00000000 00000009" ]' "PARAM words 0, 2, 4, 0x1c"
 check '! pt_param_parse "00000000 00000003" && ! pt_param_parse "$pw zzzzzzzz"' "PARAM: exactly 29 words"
@@ -405,6 +529,8 @@ case "$f" in *panic-ledger.ps1) ;; *) echo "unexpected $f"; exit 9 ;; esac
 [ -e "${LEDGER_FAIL_INTENT:-/nonexistent}" ] && [[ $l == *" intent "* ]] && { echo "refused: forced"; exit 3; }
 [ -d "$d" ] || { echo "refused: no dir"; exit 3; }
 if [ "$a" = reserve ]; then ( set -C; printf '%s\n' "$l" > "$d/$n" ) 2>/dev/null || { echo "refused: reserved"; exit 3; }
+elif [ "$a" = verdict ]; then [ -f "$d/$n" ] || { echo "refused: no reservation"; exit 3; }	# (fix1) CreateNew beside it
+	( set -C; printf '%s\n' "$l" > "$d/$n.verdict" ) 2>/dev/null || { echo "refused: recorded"; exit 3; }; echo ok; exit 0
 else [ -f "$d/$n" ] || { echo "refused: none"; exit 3; }; printf '%s\n' "$l" >> "$d/$n"; fi
 [ -e "${LEDGER_NOREADBACK:-/nonexistent}" ] && { printf 'x\n' >> "$d/$n"; }
 echo ok
@@ -416,6 +542,57 @@ check 'pt_ledger $N binding b0 $TOK rel && [ "$(wc -l < "$W/ledger/$N")" = 2 ] &
 check '! pt_ledger 1111111111111111 binding x' "append to an unreserved nonce: refused"
 : > "$W/noreadback"; check '! LEDGER_NOREADBACK=$W/noreadback pt_ledger $N outcome x && [[ $PT_WHY == *"read back"* ]]' "a line that does not read back"
 rm -rf "$W/ledger2"; check '! PT_LEDGER=$W/ledger2 pt_reserve 2222222222222222 $A64 P0a && [ ! -e "$W/ledger2" ] && [[ $PT_WHY == *"does not exist"* ]]' "the ledger directory is never created"
+T=lib-record
+# (fix1, finding 1) the scored verdict, written once beside its reservation
+check 'pt_record $N P8 $A64 PASS INCONCLUSIVE && grep -qE "^[0-9T:-]+Z verdict P8 $N $A64 RETURNED PASS CAUSE INCONCLUSIVE\$" "$W/ledger/$N.verdict"' "the verdict record beside the reservation: $(cat "$W/ledger/$N.verdict" 2>/dev/null)"
+check '! pt_record $N P8 $A64 FAIL FAIL && grep -q "RETURNED PASS" "$W/ledger/$N.verdict" && [ "$(wc -l < "$W/ledger/$N.verdict")" = 1 ]' "written once: a second record is refused and changes nothing"
+check '! pt_record 3333333333333333 P0a $A64 PASS INCONCLUSIVE && [ ! -e "$W/ledger/3333333333333333.verdict" ]' "no record without a reservation"
+T=lib-gate
+# (fix1, finding 1) the series gate from the ledger: the A10.2 order, latest result PASS, no override
+GL=$W/gl; rm -rf "$GL"; mkdir -p "$GL"
+gres() { # <nonce> <step> <utc> [RETURNED]: a reservation and, with a verdict, its record
+	printf '%s %s %s %s arm\n' "$3" "$A64" "$1" "$2" > "$GL/$1"
+	[ -z "${4:-}" ] || printf '%s verdict %s %s %s RETURNED %s CAUSE %s\n' "$3" "$2" "$1" "$A64" "$4" "$([ "$4" = FAIL ] && echo FAIL || echo INCONCLUSIVE)" > "$GL/$1.verdict"
+}
+gate() { PT_LEDGER=$GL pt_gate "$1"; }
+check 'gate P0a' "an empty ledger: P0a may run: ${PT_WHY:-}"
+check '! gate P0x && [[ $PT_WHY == *"no P0a run"* ]]' "P0x before any P0a: refused"
+check '! gate P4' "P4 first: refused"
+check '! gate P9' "an unknown step: refused"
+gres 1000000000000001 P0a 2026-11-26T01:00:00Z INCONCLUSIVE
+check '! gate P0x && [[ $PT_WHY == *P0a*INCONCLUSIVE* ]]' "P0x after an INCONCLUSIVE P0a: refused"
+gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check 'gate P0x' "P0x after a P0a PASS: ${PT_WHY:-}"
+check '! gate P0b && [[ $PT_WHY == *P0x* ]]' "P0b before P0x: refused (out of order)"
+gres 1000000000000002 P0x 2026-11-26T02:00:00Z PASS; gres 1000000000000003 P0b 2026-11-26T03:00:00Z PASS; gres 1000000000000004 P8 2026-11-26T04:00:00Z PASS
+check 'gate N1' "N1 after P8 PASS: ${PT_WHY:-}"
+check '! gate N2 && [[ $PT_WHY == *N1* ]]' "N2 without N1 (A10.2 order): refused"
+check '! gate P1' "P1 without N1 and N2: refused"
+gres 1000000000000005 N1 2026-11-26T05:00:00Z PASS; gres 1000000000000006 N2 2026-11-26T06:00:00Z INCONCLUSIVE
+check '! gate P1 && [[ $PT_WHY == *N2*INCONCLUSIVE* ]]' "P1 after an INCONCLUSIVE N2: refused"
+check 'gate N2' "N2 may run again"
+gres 1000000000000007 N2 2026-11-26T07:00:00Z PASS
+check 'gate P1 && gate P0a' "P1 after a later N2 PASS; an earlier step may run again: ${PT_WHY:-}"
+check '! gate P4 && [[ $PT_WHY == *P1* ]]' "P4 without a P1 PASS: refused"
+gres 1000000000000008 P0b 2026-11-26T08:00:00Z FAIL
+check '! gate P1 && [[ $PT_WHY == *P0b*FAIL* ]]' "a later FAIL of an earlier step (P0b) closes every later step"
+gres 1000000000000009 P0b 2026-11-26T09:00:00Z PASS
+check 'gate P1' "a later P0b PASS opens them again: ${PT_WHY:-}"
+gres 100000000000000a P0b 2026-11-26T10:00:00Z
+check '! gate P1 && [[ $PT_WHY == *P0b*INCONCLUSIVE* ]]' "a later attempt never scored (no verdict record) counts as INCONCLUSIVE"
+rm -f "$GL/100000000000000a"
+gres 100000000000000b P0b 2026-11-26T09:00:00Z INCONCLUSIVE
+check '! gate P1' "two attempts in the same second: the non-PASS counts"
+rm -f "$GL/100000000000000b" "$GL/100000000000000b.verdict"
+check 'gate P1' "back to the P0b PASS: ${PT_WHY:-}"
+echo x > "$GL/desktop.ini"; check '! gate P1 && [[ $PT_WHY == *unexpected* ]]' "an unexpected ledger entry refuses"; rm -f "$GL/desktop.ini"
+printf 'x\n' > "$GL/2000000000000000.verdict"; check '! gate P1 && [[ $PT_WHY == *"without its reservation"* ]]' "a verdict record without its reservation refuses"; rm -f "$GL/2000000000000000.verdict"
+printf 'garbage\n' > "$GL/3000000000000000"; check '! gate P1 && [[ $PT_WHY == *"not well formed"* ]]' "a malformed reservation refuses"; rm -f "$GL/3000000000000000"
+cp "$GL/1000000000000007.verdict" "$W/v.keep"
+sed -i 's/ N2 / P1 /' "$GL/1000000000000007.verdict"; check '! gate P1 && [[ $PT_WHY == *"does not match"* ]]' "a verdict record of another step than its reservation refuses"
+cp "$W/v.keep" "$GL/1000000000000007.verdict"; sed -i 's/RETURNED PASS/RETURNED PASSED/' "$GL/1000000000000007.verdict"; check '! gate P1' "a malformed RETURNED refuses"
+cp "$W/v.keep" "$GL/1000000000000007.verdict"; cat "$W/v.keep" >> "$GL/1000000000000007.verdict"; check '! gate P1' "a verdict record of two lines refuses"
+cp "$W/v.keep" "$GL/1000000000000007.verdict"; check 'gate P1' "restored: ${PT_WHY:-}"
 T=lib-check-pack
 # the fake ssh: the remote script, decoded and checked, then a canned checker result (SSH_MODE)
 cat > "$W/ssh" <<'EOF'
@@ -450,7 +627,8 @@ DB=$W/devbin
 mkdev() { # a fresh device tree each time (Windows may still hold a deleted one)
 	DEVN=$((${DEVN:-0} + 1)); DEV=$W/dev.$DEVN; export DEV; PT_ROOT=$DEV
 	mkdir -p "$DEV/proc/sys/kernel/random" "$DEV/proc/device-tree/chosen" "$DEV/dev/block" "$DEV/sys/kernel/crownlte_trial_panic_reset" \
-		"$DEV/sys/kernel/crownlte_panic_test" "$DEV/sys/class/block/sda10" "$DEV/sys/class/block/sda11" "$DEV/sys/class/block/sda" "$DEV/sys/class/power_supply/battery" "$DEV/st"
+		"$DEV/sys/kernel/crownlte_panic_test" "$DEV/sys/class/block/sda10" "$DEV/sys/class/block/sda11" "$DEV/sys/class/block/sda" "$DEV/sys/class/power_supply/battery" "$DEV/st" \
+		"$DEV/sys/bus"
 	echo 11111111-2222-3333-4444-555555555555 > "$DEV/proc/sys/kernel/random/boot_id"
 	printf '%s\0' $N > "$DEV/proc/device-tree/chosen/crownlte,panic-test-nonce"
 	printf 'Linux version 6.12.93-crownlte-diag-gf5c107e529a0 (root@gekko) # SMP PREEMPT_DYNAMIC \n' > "$DEV/proc/version"
@@ -480,6 +658,8 @@ exit 0
 EOF
 printf '#!/bin/bash\necho 6.12.93-crownlte-diag-gf5c107e529a0\n' > "$DB/uname"
 printf '#!/bin/bash\ncat "$DEV/st/uid"\n' > "$DB/id"
+# (fix1) ls fails while st/ls_fail exists (a driver directory that cannot be listed)
+printf '#!/bin/bash\n[ -e "$DEV/st/ls_fail" ] && exit 2\nexec %s "$@"\n' "$(command -v ls)" > "$DB/ls"
 # dd: O_DIRECT is refused (as on tmpfs) unless st/direct_ok, then taken as a plain read; every call is
 # logged (st/dd.log). The same on every host: Windows' own O_DIRECT is not the phone's.
 cat > "$DB/dd" <<'EOF'
@@ -621,6 +801,9 @@ check 'tf arm=refused && tf arm_errno=114 && ! grep -q "^fire1=" "$TR/panic/tria
 T=trial-N1; mkdev; armset on; printf '[ 60.0] trial panic reset: armed token %s\n' $TOK > "$DEV/st/arm_reply"
 printf '[ 61.0] panic-test: refused: malformed (-22)\n' > "$DEV/st/fire_reply"; echo "Invalid argument" > "$DEV/st/fire_errno"; ptrun N1
 check 'tf fire1=errno && tf fire1_errno=22 && tf "fire1_payload=$N px" && tf "fire2_payload=$N p1" && [ "$(grep -c "pt: rc=" "$DEV/st/adb.log")" = 2 ]' "N1: px then p1, two commands: $(grep ^fire "$TR/panic/trial-facts.txt" | tr '\n' ' ')"
+T=trial-N1-reason; mkdev; armset on; printf '[ 60.0] trial panic reset: armed token %s\n' $TOK > "$DEV/st/arm_reply"
+printf '[ 61.0] panic-test: refused: bad payload (-22)\n' > "$DEV/st/fire_reply"; echo "Invalid argument" > "$DEV/st/fire_errno"; ptrun N1
+check 'tf fire1=errno && tf fire1_errno=22 && tf "fire1_why=bad payload" && ! grep -q "^fire2" "$TR/panic/trial-facts.txt" && [ "$(grep -c "pt: rc=" "$DEV/st/adb.log")" = 1 ]' "(fix1, deviation 3) N1: errno 22 for another reason than malformed: no second write"
 T=trial-N1-stop; mkdev; armset on; printf '[ 60.0] trial panic reset: armed token %s\n' $TOK > "$DEV/st/arm_reply"; : > "$DEV/st/fire_drop"; ptrun N1
 check 'tf fire1=none && ! grep -q "^fire2" "$TR/panic/trial-facts.txt" && [ "$(grep -c "pt: rc=" "$DEV/st/adb.log")" = 1 ]' "N1: the first write unconfirmed: no second write"
 T=trial-N2; mkdev; armset on; printf '[ 60.0] trial panic reset: armed token %s\n' $TOK > "$DEV/st/arm_reply"
@@ -646,6 +829,15 @@ T=bind-pack; mkdev; sed -i '/panic-test: pack/d' "$DEV/st/dmesg"; ptrun P0a; bre
 T=bind-part; mkdev; printf ' 179 0 1 mmcblk1\n' >> "$DEV/proc/partitions"; ptrun P0a; bref "an SD card in the trial"
 T=bind-mount; mkdev; printf '/dev/block/sda25 /data f2fs rw 0 0\n' >> "$DEV/proc/mounts"; ptrun P0a; bref "a read-write block mount"
 T=bind-usb; mkdev; mkdir -p "$DEV/sys/bus/usb/drivers/usb-storage/1-1:1.0"; ptrun P0a; bref "a bound usb-storage interface"
+# (fix1, finding 7) failed reads in the binding are errors, never a clean result
+T=bind-usb-unlisted; mkdev; mkdir -p "$DEV/sys/bus/usb/drivers/usb-storage"; : > "$DEV/st/ls_fail"; ptrun P0a; bref "a usb-storage directory that cannot be listed"
+check 'grep -q "could not be listed" "$TR/out"' "the reason names the listing: $(grep BINDING "$TR/out")"
+T=bind-usb-nosys; mkdev; rm -rf "$DEV/sys/bus"; ptrun P0a; bref "no /sys/bus at all"
+T=bind-usb-clean; mkdev; mkdir -p "$DEV/sys/bus/usb/drivers/usb-storage" "$DEV/sys/bus/usb/drivers/uas"; : > "$DEV/sys/bus/usb/drivers/usb-storage/bind"
+printf '[ 60.0] trial panic reset: arm refused: not set up (-19)\n' > "$DEV/st/arm_reply"; echo "No such device" > "$DEV/st/arm_errno"; ptrun P0a
+check '[ $PRC = 0 ] && tf binding=ok && grep -qx "@usbok" "$TR/panic/trial/b-usb.txt"' "both driver directories there, nothing bound: the binding passes ($(grep -E "^binding=" "$TR/panic/trial-facts.txt"))"
+T=bind-mounts-unread; mkdev; rm -f "$DEV/proc/mounts"; ptrun P0a; bref "/proc/mounts unreadable"
+T=bind-parts-unread; mkdev; rm -f "$DEV/proc/partitions"; ptrun P0a; bref "/proc/partitions unreadable"
 T=bind-ledger; mkdev; : > "$W/ledgerfail"; LEDGER_FAIL=$W/ledgerfail ptrun P0a; rm -f "$W/ledgerfail"
 check '[ $PRC = 1 ] && tf binding=fail:ledger && ! grep -q "arm: writing" "$DEV/st/adb.log"' "the ledger binding line not written: no write"
 T=bind-intent; mkdev; armset on; : > "$W/intentfail"; LEDGER_FAIL_INTENT=$W/intentfail ptrun P0b; rm -f "$W/intentfail"

@@ -20,16 +20,22 @@
 #       passes=<n>  classes=<c1,c2,...>  pattern=two-pass|entry-mrst-normal|other|none
 #       pass<i>=<class> rst=<hex> inf2=<hex> inf3=<hex> mode=<n|skip|-> recset=<0|1>
 #               pwron=<tag|-> rcnt=<ok|other|none> current=<n|->
-#       entry=<0|1>  (a pass with "setting REBOOT_MODE to 4": a recovery-mode entry, row 1a)
-#       handoff_only=<0|1>  (every pass is a handoff pass: see below)
+#       entry=<n>  (complete passes with "setting REBOOT_MODE to 4": recovery-mode entries, row 1a)
+#       mode4_partial=<n>  (incomplete passes with "setting REBOOT_MODE to 4": mixed, row 1a)
+#       handoff_only=<0|1>  (at least one pass, and every pass is a handoff pass: see below)
 # Classes (fields of the check_reset_reason, s5p_check_reboot_mode, mach_board_main and
-# PMIC_PWRONSRC lines of the pass): entry = RST 20000000, INF3 12345674, setting REBOOT_MODE to 4,
-# recovery set!; normal-swreset = RST 20000000, INF2 12345678, INF3 12345670, setting REBOOT_MODE
-# to 0, no recovery set!; mrst = PMIC_PWRONSRC MRST with recovery set!; other = anything else.
+# PMIC_PWRONSRC lines of the pass), (fix1, finding 8) for COMPLETE passes only: exactly one
+# check_reset_reason: and "BOOTING TIME :" last. entry = RST 20000000, INF3 12345674, setting
+# REBOOT_MODE to 4, recovery set!; normal-swreset = RST 20000000, INF2 12345678, INF3 12345670,
+# setting REBOOT_MODE to 0, no recovery set!; mrst = PMIC_PWRONSRC MRST with recovery set!; other =
+# any other complete pass; incomplete = a pass without its single check_reset_reason: or without
+# its BOOTING TIME (an extra reset; never one of the classes above).
 # Handoff pass (A10.3 row 1a, carried to this review): the --reboot-first handoff's reboot-system on
-# 4.9 is an orderly SWRESET with INFORM3 0x12345670 (RE doc section 2): RST 20000000, INF3
-# 12345670, setting REBOOT_MODE to 0, no recovery set!, any INF2. Every normal-swreset pass is a
-# handoff pass; an entry pass is not.
+# 4.9 is an orderly SWRESET with INFORM3 0x12345670 (RE doc section 2): a complete pass with RST
+# 20000000, INF3 12345670, setting REBOOT_MODE to 0, no recovery set!, any INF2. Every
+# normal-swreset pass is a handoff pass; an entry pass is not. [inf: no retained last_kmsg holds a
+# 4.9 reboot-system pass; r13's shim bounce, the only retained pass of this shape, has exactly
+# these fields, with INF2 12345678]
 use strict; use warnings;
 
 my $mode = shift // ''; my $file = shift // '';
@@ -78,12 +84,14 @@ sub passes_of {
 		}
 		my ($rst, $i2, $i3) = (hexv($f{rst}), hexv($f{inf2}), hexv($f{inf3}));
 		my $sw = defined $rst && $rst == 0x20000000;
+		my $whole = $f{complete} && $f{crr} == 1;	# (fix1, finding 8) a class needs the whole pass
 		my $c = 'other';
-		if ($sw && defined $i3 && $i3 == 0x12345674 && $f{mode} eq '4' && $f{recset}) { $c = 'entry' }
+		if (!$whole) { $c = 'incomplete' }
+		elsif ($sw && defined $i3 && $i3 == 0x12345674 && $f{mode} eq '4' && $f{recset}) { $c = 'entry' }
 		elsif ($sw && defined $i2 && $i2 == 0x12345678 && defined $i3 && $i3 == 0x12345670 && $f{mode} eq '0' && !$f{recset}) { $c = 'normal-swreset' }
 		elsif ($f{pwron} eq 'MRST' && $f{recset}) { $c = 'mrst' }
 		$f{class} = $c;
-		$f{handoff} = ($sw && defined $i3 && $i3 == 0x12345670 && $f{mode} eq '0' && !$f{recset}) ? 1 : 0;
+		$f{handoff} = ($whole && $sw && defined $i3 && $i3 == 0x12345670 && $f{mode} eq '0' && !$f{recset}) ? 1 : 0;
 		$p->{f} = \%f;
 	}
 	return @p;
@@ -109,7 +117,7 @@ for my $i (0 .. $#all) {
 }
 if ($nf != 1 || $nany != 1) {
 	print "w1=", ($nf == 0 && $nany == 0 ? 'missing' : $nf == 0 ? 'missing' : 'duplicate'), "\n";
-	print "w2=na\nw3=na\nw4=na\nw5=na\npasses=0\nclasses=\npattern=none\nentry=0\nhandoff_only=0\n";
+	print "w2=na\nw3=na\nw4=na\nw5=na\npasses=0\nclasses=\npattern=none\nentry=0\nmode4_partial=0\nhandoff_only=0\n";
 	exit 0;
 }
 print "w1=pass\n";
@@ -159,6 +167,7 @@ for my $q (@p) { my $f = $q->{f}; $i++;
 		$f->{rst} // '-', $f->{inf2} // '-', $f->{inf3} // '-', $f->{mode}, $f->{recset}, $f->{pwron},
 		(!$f->{rcnt_n} ? 'none' : $f->{rcnt_bad} ? 'other' : 'ok'), (@{$f->{cur}} == 1 ? $f->{cur}[0] : '-'), $f->{complete};
 }
-print "entry=", (grep { $_->{f}{mode} eq '4' } @p) ? 1 : 0, "\n";
+print "entry=", scalar(grep { $_->{f}{mode} eq '4' && $_->{f}{class} ne 'incomplete' } @p), "\n";
+print "mode4_partial=", scalar(grep { $_->{f}{mode} eq '4' && $_->{f}{class} eq 'incomplete' } @p), "\n";
 print "handoff_only=", ($n > 0 && !grep { !$_->{f}{handoff} } @p) ? 1 : 0, "\n";
 exit 0;

@@ -14,7 +14,7 @@ SRC=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
 JOBS=${JOBS:-4}
-FILES="panic-lib.sh panic-e7.pl panic-score.pl panic-trial.sh panic-harness-test.sh"
+FILES="panic-lib.sh panic-e7.pl panic-score.pl panic-trial.sh panic-harness-test.sh odin-ui.ps1"
 mkdir -p "$W/baseline"; for f in $FILES; do cp "$SRC/$f" "$W/baseline/"; done
 bash "$W/baseline/panic-harness-test.sh" "$W/baseline" "$W/baseline/tw" > "$W/baseline.log" 2>&1 ||
 	{ echo "baseline FAILS: $(tail -3 "$W/baseline.log" | tr '\n' ' ')"; exit 1; }
@@ -53,7 +53,7 @@ mut l-check-step-fixed $L 's#"\$st" "\$exp" "\$PT_BUILD"#"P0a" "$exp" "$PT_BUILD
 mut l-checker-unpinned $L 's#^PT_CHECKER_SHA256=7b7c08f0.*$#PT_CHECKER_SHA256=0000000000000000000000000000000000000000000000000000000000000000#'
 mut l-no-waiver $L 's#"\$PT_CHECKER_SRC" "\$PT_CHECKER_WAIVE")"#"$PT_CHECKER_SRC")"#'
 mut l-remote-no-cleanup $L 's#^trap "rm -rf -- \\"\$d\\"" EXIT$#:#'
-mut l-ledger-no-readback $L "s#^\t\[ \"\\\$(tail -n 1 \"\\\$PT_LEDGER/\\\$2\" 2>/dev/null | tr -d '\\\\r')\" = \"\\\$3\" \] || {#\ttrue || {#"
+mut l-ledger-no-readback $L "s#^\t\[ \"\\\$(tail -n 1 \"\\\$f\" 2>/dev/null | tr -d '\\\\r')\" = \"\\\$3\" \] || {#\ttrue || {#"
 mut l-reserve-mkdir $L 's#^\t\[ -d "\$PT_LEDGER" \] || {#\tmkdir -p "$PT_LEDGER"; [ -d "$PT_LEDGER" ] || {#'
 mut l-planned-wrong $L 's#P8) echo "arm,fire:p1-after-refusal"#P8) echo "arm"#'
 mut l-other-nonce-same $L 's#\$((15 - c))#$((c))#'
@@ -74,6 +74,26 @@ mut l-partitions-any-sd $L 's#\[\[ " \$PT_UFS_DISKS " == \*" \$dsk "\* \]\] ||#t
 mut l-usb-unchecked $L 's#^pt_usb_ok() {$#pt_usb_ok() { return 0;#'
 mut l-mounts-rw-ok $L 's#\*,rw,\*) PT_WHY=#*,rwX,*) PT_WHY=#'
 mut l-param-count $L 's#^\t\[ "\${\#w\[@\]}" = 29 \] || return 1$#\t:#'
+# ---- (fix1) panic-lib.sh: findings 1, 6, 7 ----
+mut l-usb-ok-not-required $L 's#^\t\[ "\$ok" = 1 \] || { PT_WHY="the USB driver enumeration did not complete#\ttrue || { PT_WHY="the USB driver enumeration did not complete#'
+mut l-usb-fail-ignored $L 's#"@usbfail "\*) PT_WHY="the USB driver directories could not be listed (\${l\#@usbfail })"; return 1 ;;#"@usbfail "*) continue ;;#'
+mut l-usbsh-no-sysfs $L 's#\[ -d \$PT_ROOT/sys/bus \] || {#true || {#'
+mut l-usbsh-ls-unchecked $L 's#if o=\\\$(ls -1 \\"\\\$p\\"); then#if o=\\$(ls -1 \\"\\$p\\"); true; then#'
+mut l-mounts-empty-ok $L 's#^\t\[ "\$n" -gt 0 \] || { PT_WHY="/proc/mounts read as empty"#\ttrue || { PT_WHY="/proc/mounts read as empty"#'
+mut l-mounts-pbfail-ok $L 's#case "\$dev" in @pbfail\*) PT_WHY="/proc/mounts could not be read"; return 1 ;; esac#:#'
+mut l-partitions-pbfail-ok $L 's#case "\$maj" in @pbfail\*) PT_WHY="/proc/partitions could not be read"; return 1 ;; esac#:#'
+mut l-odin-pin-unchecked $L '/does not pin the allowlist digest/s#^\t\t{ PT_WHY=#\t\ttrue || { PT_WHY=#'
+mut l-odin-pin-count $L '/AllowSha256 = .)" = 1 \] &&$/s#.*#\ttrue \&\&#'
+mut l-gate-off $L 's#^pt_gate() {$#pt_gate() { PT_GATE=; return 0;#'
+mut l-gate-first-wins $L 's#if \[ -z "\${lt\[\$sp\]:-}" \] || \[\[ \$u > \${lt\[\$sp\]} \]\]; then#if [ -z "${lt[$sp]:-}" ]; then#'
+mut l-gate-tie-pass $L 's#^\t\telif \[ "\$u" = "\${lt\[\$sp\]}" \] \&\& \[ "\$v" != PASS \]; then lv\[\$sp\]=\$v; fi#\t\tfi#'
+mut l-gate-unscored-pass $L 's#^\t\tv=INCONCLUSIVE\t\# an attempt without#\t\tv=PASS\t\# an attempt without#'
+mut l-gate-step-unmatched $L 's#\[ "\$vw" = verdict \] \&\& \[ "\$vs" = "\$sp" \] \&\&#[ "$vw" = verdict ] \&\&#'
+mut l-gate-foreign-ok $L 's#\[\[ \$b =~ ^\[0-9a-f\]{16}\$ \]\] || { PT_WHY="the ledger holds an unexpected entry#[[ $b =~ ^[0-9a-f]{16}$ ]] || continue; { PT_WHY="the ledger holds an unexpected entry#'
+mut l-gate-orphan-ok $L 's# \&\& \[ -f "\${f%.verdict}" \] || { PT_WHY="the ledger holds the verdict record# || { PT_WHY="the ledger holds the verdict record#'
+mut l-gate-not-pass-ok $L 's#^\t\t\[ "\${lv\[\$s\]}" = PASS \] || {#\t\ttrue || {#'
+mut l-gate-lines-unchecked $L 's#\[ "\$n" = 1 \] \&\& \[\[ \$vu =~#[[ $vu =~#'
+mut l-record-not-createnew $L 's#^pt_record() { pt_ps_ledger verdict "\$1"#pt_record() { pt_ps_ledger append "$1"#'
 # ---- panic-e7.pl ----
 mut e-prio-any $E 's#\^<13>\\\[#^<[0-9]+>\\[#'
 mut e-w1-no-dup $E 's#if (\$nf != 1 || \$nany != 1) {#if ($nf != 1) {#'
@@ -90,26 +110,31 @@ mut e-normal-recset $E 's#\$f{mode} eq .0. \&\& !\$f{recset}) { \$c = .normal-sw
 mut e-mrst-no-recset $E 's#elsif (\$f{pwron} eq .MRST. \&\& \$f{recset})#elsif ($f{pwron} eq "MRST")#'
 mut e-pattern-three-off $E "s#^\$pat = 'entry-mrst-normal' if .*\$#1;#"
 mut e-baseline-first-pass $E 's#my \$f = @p ? \$p\[-1\]{f} : undef;#my $f = @p ? $p[0]{f} : undef;#'
-mut e-handoff-inf3 $E 's#\$f{handoff} = (\$sw \&\& defined \$i3 \&\& \$i3 == 0x12345670 \&\& #$f{handoff} = ($sw \&\& #'
+mut e-handoff-inf3 $E 's#\$f{handoff} = (\$whole \&\& \$sw \&\& defined \$i3 \&\& \$i3 == 0x12345670 \&\& #$f{handoff} = ($whole \&\& $sw \&\& #'
+# (fix1, finding 8) a class, a handoff pass and a row 1a entry need the whole pass
+mut e-incomplete-classed $E "s#if (!\$whole) { \$c = 'incomplete' }#if (0) { }#"
+mut e-handoff-partial $E 's#\$f{handoff} = (\$whole \&\& \$sw#$f{handoff} = ($sw#'
+mut e-entry-partial $E "s#\$_->{f}{mode} eq '4' \&\& \$_->{f}{class} ne 'incomplete' } @p), \"\\\\n\";#\$_->{f}{mode} eq '4' } @p), \"\\\\n\";#"
+mut e-whole-no-crr $E 's#my \$whole = \$f{complete} \&\& \$f{crr} == 1;#my $whole = $f{complete};#'
 # ---- panic-score.pl ----
 mut s-e2-token-unchecked $S 's#\$e2acc = 1 if \$tok ne .. \&\& grep { /token \\Q\$tok\\E\\b/ } @e2;#$e2acc = 1;#'
 mut s-witness-anywhere $S 's#my \$witness = \$e2acc \&\& \$last_series =~ /trial panic reset: ordinary restart token \\Q\$tok\\E\$/#my $witness = $e2acc \&\& grep { /ordinary restart token/ } @e2a#'
-mut s-row1-off $S "s#^elsif ((\$F{request} // '') eq 'refused') {#elsif (0) {#"
+mut s-row1-off $S "s#^if ((\$F{request} // '') eq 'refused') {#if (0) {#"
 mut s-row1-notlaunched-off $S "s#^elsif ((\$F{request} // '') eq 'not-launched') {#elsif (0) {#"
-mut s-row1a-off $S "s#^elsif ((\$F{still_boot0} // '') eq '1') {#elsif (0) {#"
-mut s-unknown-back-off $S "s#^elsif ((\$F{back} // '') ne '1' \&\& (\$F{back} // '') ne '0') {#elsif (0) {#"
+mut s-row1a-off $S "s#^elsif (\$r1a) {#elsif (0) {#"
+mut s-unknown-back-off $S "s#^elsif (!\$r1a \&\& (\$F{back} // '') ne '1' \&\& (\$F{back} // '') ne '0') {#elsif (0) {#"
 mut s-row2-off $S 's#^elsif (\$e2acc \&\& !\$live \&\& e2has#elsif (0 \&\& e2has#'
-mut s-row3-off $S 's#^elsif (\$back \&\& \$e7bad \&\& !#elsif (0 \&\& !#'
+mut s-row3-off $S 's#^elsif (\$is_back \&\& \$e7bad \&\& !#elsif (0 \&\& !#'
 mut s-row3-p0x-w5 $S "s# \&\& defined \$tpress \&\& \$w15 \&\& (\$E{pattern} // '') eq 'entry-mrst-normal'))# \&\& defined \$tpress \&\& (\$E{pattern} // '') eq 'entry-mrst-normal'))#"
 mut s-row4-off $S 's#^elsif (@sent \&\& \$p4cancel) {#elsif (0) {#'
-mut s-row5-deadline $S 's#back_by(\$twrite + 180)#back_by($twrite + 360)#'
-mut s-row6-deadline $S 's#^\tif (back_by(\$tdisp + 360)) {$#\tif (back_by($tdisp + 3600)) {#'
+mut s-row5-deadline $S 's#back_state(\$twrite + 180)#back_state($twrite + 360)#'
+mut s-row6-deadline $S '/^elsif (\$live) {$/,/^}$/s#back_state(\$tdisp + 360)#back_state($tdisp + 3600)#'
 # (no mutant of row 6's "an unknown arm makes the step INCONCLUSIVE": no step can reach PASS with an
 # arm outcome other than armed or refused, so the rule is redundant in this series; kept as stated)
 mut s-row7a-off $S "s#^elsif (\$step eq 'P0x' \&\& !defined \$tpress) {#elsif (0) {#"
 mut s-row7-binding-ignored $S "s#if (!\$binding_ok) { done('INCONCLUSIVE', '7'#if (0) { done('INCONCLUSIVE', '7'#"
 mut s-row7-unplanned-ok $S "s#elsif (\$arm_steps \&\& \$arm eq 'refused') {#elsif (0) {#"
-mut s-row8-off $S "s#} elsif (\$e1panic) { done('INCONCLUSIVE', '8'#} elsif (0) { done('INCONCLUSIVE', '8'#"
+mut s-row8-off $S "s#^\telsif (\$e1panic) { done('INCONCLUSIVE', '8'#\telsif (0) { done('INCONCLUSIVE', '8'#"
 mut s-cause-pass $S "s#my \$cause = \$verdict eq 'FAIL' ? 'FAIL' : 'INCONCLUSIVE';#my \$cause = \$verdict;#"
 mut s-p0a-reason-unchecked $S "s#push @miss, 'errno 19 arm refused: not set up after both slot reads' unless .*\$#1;#"
 mut s-p1-order-unchecked $S 's#ordered(qr/panic-test: firing p1#1 || ordered(qr/panic-test: firing p1#'
@@ -117,9 +142,33 @@ mut s-p4-wtcon-unchecked $S 's#\$wok = ((\$c \& 0x20) == 0 \&\& \$d != 0);#$wok 
 mut s-p4-commit-bits $S 's#\$cok = ((\$a >> 24) \& 1) \&\& ((\$b >> 24) \& 1);#$cok = 1;#'
 mut s-after-diff-ok $S "s#push @fail, 'A9.3 after-checks differ from P0a' if defined \$ae \&\& !\$ae;#1;#"
 mut s-a2-residual-off $S 's#if (e2has(qr/Kernel panic|trial panic reset: panic on CPU/) \&\& e2has(qr/trial panic reset: ordinary restart token/));#if (0);#'
-mut s-e6-note-off $S 's#^push @note, "SERIES STOP: E6.*$#1;#'
-mut s-fire-empty-counted $S "s#next unless defined \$o \&\& \$o ne '';#next unless defined \$o;#"
-mut s-p8-other-errno-ok $S "s#push @fail, 'another errno' if (\$arm eq 'refused' \&\& \$T{arm_errno} ne '19') || any_other_errno(1 => '19');#1;#"
+mut s-e6-note-off $S 's#^push @stop, "E6 .*$#1;#'
+mut s-fire-empty-counted $S "s#next unless (\$T{\"fire\$i\"} // '') ne '' ||#next unless defined \$T{\"fire\$i\"} ||#"
+mut s-p8-other-errno-ok $S "s#push @fail, 'another errno' if (\$arm eq 'refused' \&\& \$arm_errno ne '19') || any_other_errno(1 => '19');#1;#"
+# ---- (fix1) panic-score.pl: findings 2, 3, 8-11 and the series stop ----
+mut s-final-recovery-unchecked $S "s#^\tpush @miss, 'RECOVERY restored and verified by the final verdict' unless .*\$#\t1;#"
+mut s-final-boot-unchecked $S "s#^\tpush @miss, 'BOOT = daily_boot_sha256 at the final verdict' unless .*\$#\t1;#"
+mut s-stop-keeps-pass $S "s#^if (\$verdict eq 'PASS' \&\& @stop) {#if (0) {#"
+mut s-boot-final-no-stop $S 's#^push @stop, "BOOT is not verified as the daily image at the final verdict .*$#1;#'
+mut s-boot-flash-no-stop $S 's#^push @stop, "BOOT is not the daily image after the flash .*$#1;#'
+mut s-arm92-no-stop $S 's#^push @stop, "the arm command exited .*$#1;#'
+mut s-intent-ignored $S 's#^\tif (defined \$intent{\$k} || defined num(\$t)) {#\tif (0) {#'
+mut s-ledger-outcome-ignored $S 's#^\tif (defined \$lout{\$k}) {#\tif (0) {#'
+mut s-empty-fact-shadows $S "s#^sub nz { for (@_) { return \$_ if defined \$_ \&\& \$_ ne '' } return ''; }#sub nz { return \$_[0] // \$_[1] // ''; }#"
+mut s-readable-any $S 's#^sub readable { my (\$k, \$v) = @_;#sub readable { return 1; my ($k, $v) = @_;#'
+mut s-after-missing-equal $S 's#^\treturn \$miss ? undef : 1;#\treturn 1;#'
+mut s-closure-any $S "s#^my \$closure_ok = (\$C{closure} // '') eq 'ok' \&\& #my \$closure_ok = 1 || #"
+mut s-closure-boot-unchecked $S "s# \&\& (\$C{boot} // '') eq \$R{daily};#;#"
+mut s-1a-no-advance $S 's#^\tif (\$entry || \$trial_lines) {#\tif (0) {#'
+mut s-1a-handoff-any $S "s#^\t} elsif (\$w14 \&\& (\$E{handoff_only} // '') eq '1' \&\& #\t} elsif (\$w14 \&\& #"
+mut s-tstill-ignored $S 's#^\t\treturn .no. if defined \$tstill \&\& \$dl <= \$tstill;#\t\t1;#'
+mut s-closure-time-ignored $S 's#return .yes. if \$closure_ok \&\& defined \$tclos \&\& \$tclos <= \$dl;#return "yes" if $closure_ok;#'
+mut s-e2xfer-ignored $S "s#if (\$e2xfer eq 'ok' \&\& defined(my \$d = slurp(\$e2file))) {#if (defined(my \$d = slurp(\$e2file))) {#"
+mut s-e7xfer-ignored $S 's#^%E = () unless \$e7xfer;#1;#'
+mut s-p0a-w5-ok $S "s#^\t\tpush @miss, 'E7 window passing W1-W5 (the P0x gate)' unless \$w15;#\t\t1;#"
+mut s-p4-first-firing $S 's#if (@ix \&\& \$e2a\[\$ix\[1\]\] =~ /panic-test#if (@ix \&\& (grep { /p4 firing/ } @e2a)[0] =~ /panic-test#'
+mut s-p4-first-commit $S 's#if (\$commit_last \&\& \$last_series =~ /disable#if ($commit_last \&\& (grep { /commit on CPU/ } @e2a)[0] =~ /disable#'
+mut s-p8-e6-required $S "s#^\t\tpush @miss, 'errno 19 refused: panic reset not ready' unless#\t\tpush @miss, 'E6 0' unless \$e6ok; push @miss, 'errno 19 refused: panic reset not ready' unless#"
 # ---- panic-trial.sh ----
 mut t-second-boot-ok $T "s#^if grep -q '^\[^ \]\* binding ' \"\\\$LEDF\"; then#if false; then#"
 mut t-second-start-ok $T 's#^mkdir "\$O" 2>/dev/null || {#mkdir -p "$O" 2>/dev/null || {#'
@@ -133,7 +182,10 @@ mut t-mounts-off $T 's#^elif ! pt_mounts_ok "\$O/b-mounts.txt"; then#elif false;
 mut t-binding-ledger-ignored $T 's#^pt_ledger "\$NONCE" "binding \$B \$TOK \$RELEASE" || {#{ pt_ledger "$NONCE" "binding $B $TOK $RELEASE"; true; } || {#'
 mut t-intent-ignored $T 's#pt_ledger "\$NONCE" "intent arm \$B" || {#true || {#'
 mut t-p8-fire-always $T 's#if \[ "\$PT_OUT" = refused \] \&\& \[ "\$PT_ERRNO" = 19 \] \&\& \[ "\$PT_WHYK" = "not set up" \]; then do_fire 1#if true; then do_fire 1#'
-mut t-n1-second-always $T 's#if \[ "\$PT_OUT" = errno \] \&\& \[ "\$PT_ERRNO" = 22 \]; then do_fire 2#if true; then do_fire 2#'
+mut t-n1-second-always $T 's#if \[ "\$PT_OUT" = errno \] \&\& \[ "\$PT_ERRNO" = 22 \] \&\& \[ "\$PT_WHYK" = malformed \]; then do_fire 2#if true; then do_fire 2#'
+mut t-n1-reason-unchecked $T 's# \&\& \[ "\$PT_WHYK" = malformed \]; then do_fire 2#; then do_fire 2#'
+# (no mutant of the "@pbfail" line in the binding: pt_partitions_ok and pt_mounts_ok refuse the same
+# lines; the line is kept for its message)
 mut t-p1-fire-unarmed $T 's#^P1) do_arm; \[ "\$PT_OUT" = armed \] \&\& do_fire#P1) do_arm; do_fire#'
 mut t-n2-same-nonce $T 's#do_fire 1 "\$(pt_other_nonce "\$NONCE") p1"#do_fire 1 "$NONCE p1"#'
 mut t-usb49-ok $T 's#if \[ "\$hrc" != 0 \] || \[ "\$E" = "\$USB49" \] || ! \[\[ \$E =~ \$NCM_RE \]\]; then#if [ "$hrc" != 0 ]; then#'

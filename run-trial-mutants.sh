@@ -25,7 +25,7 @@ SRC=$(cd "$1" && pwd)
 mkdir -p "$2"
 W=$(cd "$2" && pwd)
 JOBS=${JOBS:-6}
-FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh capture-launcher.ps1 panic-lib.sh panic-e7.pl panic-score.pl panic-ledger.ps1"
+FILES="run-trial.sh restore-after-hang.sh rt-journal.sh rt-op.sh run-trial-test.sh capture-launcher.ps1 panic-lib.sh panic-e7.pl panic-score.pl panic-ledger.ps1 odin-ui.ps1"
 # (panic r8) MUT_TEST_ENV: extra environment for the baseline and every mutant's test, e.g.
 # MUT_TEST_ENV=RT_PANIC_ONLY=1 with MUT_ONLY="<the panic mutants>" (the panic-mode cases only)
 MUT_TEST_ENV=${MUT_TEST_ENV:-}
@@ -45,7 +45,7 @@ mut() { # name file sed-expression: prepared now, run in parallel below
 	if ! bash -n "$d/$f" 2>/dev/null; then echo "BROKEN mutant $name: does not parse"; echo "$name broken" >> "$W/list"; return; fi
 	echo "$name" >> "$W/list"
 }
-R=run-trial.sh; H=restore-after-hang.sh; L=rt-journal.sh; O=rt-op.sh
+R=run-trial.sh; H=restore-after-hang.sh; L=rt-journal.sh; O=rt-op.sh; P=panic-lib.sh
 # ---- (R18) rt-op.sh: the kernel lock (S83, S86, S89) ----
 mut op-no-lock $O 's#^\twhile ! flock -x -n 9 2>/dev/null; do lk_=#\twhile false; do lk_=#'
 mut op-lock-no-retry $O 's#\[ "\$lk_" -gt "\${1:-\$TAKEWAIT}" \] && return 1#return 1#'
@@ -302,23 +302,44 @@ mut op-panic-no-boundary $O 's#^\t\t\tprintf .<5>rt-boundary %s\\n. "\$NONCE" > 
 mut op-panic-boundary-unread $O 's#^\t\t\t\[ "\$nb" = 1 \] || fail boundary$#\t\t\t:#'
 mut op-panic-boundary-ge1 $O 's#\[ "\$nb" = 1 \] || fail boundary#[ "$nb" -ge 1 ] || fail boundary#'
 mut op-panic-one-digest $O 's#\[ "\$\#" = 5 \] \&\& is_sha "\$4" \&\& is_sha "\$5" || exit 2#is_sha "$4" || exit 2#'
-mut op-panic-verify-no-boot $O 's#^\tif blockdev --flushbufs "\$TB" 2>/dev/null \&\& bootslothash; then echo "boot \$HO"; else echo "boot unreadable"; fi$#\t:#'
-mut op-panic-verify-boot-is-rec $O 's#then echo "boot \$HO"#then echo "boot $got"#'
-# ---- (panic r8) rt-journal.sh: the BOOT pin, the digests to the reboot op ----
-mut lib-panic-bootpin-ignored $L 's#^\t\tif \[ -n "\${RTJ_BOOTPIN:-}" \] \&\& {#\t\tif false \&\& {#'
+# (fix1) rt-op.sh bootsha: BOOT on the named boot, with O_DIRECT after a cache drop, without the lock
+mut op-panic-bootsha-locked $O 's#^\tc_bootsha ;;#\tc_bootsha 9>>"$LF" ;;#;s#^c_bootsha() {$#c_bootsha() { lock || { echo busy; end 75; };#'
+mut op-panic-bootsha-anyboot $O 's#^\t\[ "\$CB" = "\$ab" \] || { echo "refused: boot \$CB is not \$ab"; end 3; }$#\t:#'
+mut op-panic-bootsha-cached $O '/^c_bootsha() {$/,/^}$/s#blockdev --flushbufs "\$TB" 2>/dev/null \&\& bootslothash ||#bootslothash ||#'
+mut op-panic-verify-reads-boot $O 's#^\techo "gen \$JGEN"; echo "recovery \$got"$#\techo "gen $JGEN"; echo "recovery $got"; blockdev --flushbufs "$TB" 2>/dev/null \&\& bootslothash \&\& echo "boot $HO"#'
+# ---- (panic r8) rt-journal.sh: the digests to the reboot op ----
 mut lib-panic-reboot-no-digests $L 's#_rtj_launch "\$op \$id \$cb\${xa:+ \$xa}"#_rtj_launch "$op $id $cb"#'
 mut lib-panic-relaunch-no-digests $L 's#_rtj_refused "\$op" "\$id" "\$cb" "\$xa" "\$rest"#_rtj_refused "$op" "$id" "$cb" "" "$rest"#'
-mut lib-panic-verdict-bootbad-msg $L 's#^\tif \[ -z "\$why" \] \&\& \[ "\${RTJ_BOOTBAD:-0}" = 1 \]; then$#\tif false; then#'
-mut lib-panic-restore-rewrites $L 's#^\t\t\[ "\${RTJ_BOOTBAD:-0}" = 1 \] \&\& \[ "\${RTJ_VREC:-}" = "\$RTJ_RESTORE" \] \&\& return 3$#\t\t:#'
+# ---- (fix1) panic-lib.sh with the adb functions: the BOOT pin, the whole-transfer check ----
+mut plib-bootpin-any $P 's#^\t\[ "\$PT_BOOTV" = "\$PT_DAILY" \] || { PT_WHY="BOOT reads#\ttrue || { PT_WHY="BOOT reads#'
+mut plib-xcheck-any $P 's#^\t\[ "\$h" = "\${BASH_REMATCH\[1\]}" \]$#\ttrue#'
 # ---- (panic r8) run-trial.sh: panic mode ----
 mut rt-panic-no-expected $R 's#^  \[ -n "\$EXPH" \] || { log "refused: panic mode needs#  true || { log "refused: panic mode needs#'
 mut rt-panic-no-manifest $R 's#^  pt_check_manifest "\$D/manifest.json" "\$PSTEP" "\$EXPH" || {#  pt_check_manifest "$D/manifest.json" "${PM[step]:-P0a}" "$EXPH" || {#'
 mut rt-panic-no-confirm $R 's#\[\[ ",\${PANIC_CONFIRM:-}," == \*",\$c,"\* \]\] || {#true || {#'
 mut rt-panic-no-artifacts $R 's#^  pt_check_artifacts "\$PT_DAILY" || {#  true || {#'
-mut rt-panic-no-bootpin $R 's#^  RTJ_BOOTPIN=\$PT_DAILY\t.*$#  :#'
+mut rt-panic-no-pre-bootpin $R 's#^  pt_bootpin "\$BOOT0" || { log "refused: BOOT is not verified#  true || { log "refused: BOOT is not verified#'
+mut rt-panic-no-gate $R 's#pt_gate "\$PSTEP" || {#true || {#g'
+mut rt-panic-no-record $R 's#^      if pt_record "\$PT_NONCE"#      if false \&\& pt_record "$PT_NONCE"#'
 mut rt-panic-no-pack-check $R 's#^  \[ "\$ckrc" = 0 \] || {#  true || {#'
 mut rt-panic-no-reserve $R 's#^  pt_reserve "\$PT_NONCE" "\$EXPH" "\$PSTEP" || {.*$#  :#'
-mut rt-panic-no-postflash-boot $R 's#^\[ -z "\$PSTEP" \] || \[ "\$BH" = "\$PT_DAILY" \] || {#true || {#'
+mut rt-panic-no-postflash-boot $R 's#^if \[ -n "\$PSTEP" \] \&\& ! pt_bootpin "\$BOOT0"; then#if false; then#'
+mut rt-panic-postflash-boot-uncertain $R '/SERIES STOP: BOOT is not verified as the daily image after the flash/{n;s#^  exit 1$#  UNCERTAIN=1; exit 3#}'
+mut rt-panic-no-final-bootpin $R 's#if pt_bootpin "\$RTJ_BOOT"; then pv=ok;#if true; then pv=ok;#'
+mut rt-panic-no-exit7 $R 's#^    \[ "\$vr" = 0 \] \&\& \[ "\$pbad" = 1 \] \&\& {#    false \&\& {#'
+mut rt-panic-no-capture-poll $R 's#^    if \[ "\$SECONDS" -ge "\$PNEXT" \]; then PNEXT=\$((SECONDS + 10)); pt_seen_back; pt_dl_note; fi$#    :#'
+mut rt-panic-tback-late $R 's#^  if \[ -z "\$T_BACK" \]; then T_BACK=\$(date -u +%s); T_BACK_BOOT=\$BOOT1;#  if true; then T_BACK=$(date -u +%s); T_BACK_BOOT=$BOOT1;#'
+mut rt-panic-no-dl-note $R 's#^pt_dl_note() {$#pt_dl_note() { return 0;#'
+mut rt-panic-dl-no-twrite $R 's#^  if \[ -n "\$tw" \] \&\& \[ "\$cancel" = 0 \]; then PT_DL=#  if false; then PT_DL=#'
+mut rt-panic-no-xcheck-e7 $R 's# \&\& pt_xcheck /proc/last_kmsg "\$D/panic/last_kmsg-after.bin"; then pt_fact "\$PF" e7_xfer ok#; then pt_fact "$PF" e7_xfer ok#'
+mut rt-panic-no-xcheck-e2 $R 's#^  if pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "\$D/first-return-pmsg.bin"; then#  if true; then#'
+mut rt-panic-no-tstill $R 's#pt_fact "\$PF" still_boot0 1; pt_fact "\$PF" t_still "\$ts"#pt_fact "$PF" still_boot0 1#'
+mut rt-panic-sameboot-no-follow $R 's#^  \[ -n "\$PSTEP" \] \&\& pt_follow_6min\t\# (fix1) A10.3 row 1a, as on the other paths that stay on BOOT0#  :#'
+mut rt-panic-usb-old $R "s#rtj_q 30 shell \"su -c '\\\$(pt_usb_sh)'\" ||#rtj_q 30 shell \"su -c 'ls /sys/bus/usb/drivers/usb-storage /sys/bus/usb/drivers/uas 2>/dev/null; echo @usbok'\" ||#"
+# ---- (fix1) restore-after-hang.sh --status --panic: the fenced closure ----
+mut rah-panic-no-bootpin $H 's#^    if ! pt_bootpin "\$CB"; then#    if false; then#'
+mut rah-panic-no-xcheck $H 's# \&\& pt_xcheck /proc/last_kmsg "\$PDIR/panic/last_kmsg-handoff.bin"; then#; then#'
+mut rah-panic-closure-unrecorded $H 's#^    pt_fact "\$PF" closure ok$#    :#'
 mut rt-panic-no-a93 $R 's#^  pt_a93_pre || {#  true || {#'
 mut rt-panic-param-e0-unchecked $R 's#\[ "\$((16\#\$PT_E0))" = 0 \] \&\& \[ "\$((16\#\$PT_E2))"#[ "$((16\#$PT_E2))"#'
 mut rt-panic-c0-unchecked $R 's#^  c0=\$(perl "\$TOOLS/panic-e7.pl" baseline "\$D/panic/last_kmsg-before.bin") \&\& \[\[ \$c0 =~ ^c0=(\[0-9\]+)\$ \]\] ||$#  c0=c0=42; [[ $c0 =~ ^c0=([0-9]+)$ ]] ||#'
@@ -326,16 +347,16 @@ mut rt-panic-no-digests $R 's#write \${PSTEP:+"\$H" "\$PT_DAILY"}; RRC=\$?#write
 mut rt-panic-withdrawn-definite $R 's#^  1:cancelled|1:withdrawn|1:rejected-\*) PT_REQ=request;#  1:cancelledX) PT_REQ=request;#'
 mut rt-panic-no-follow-indet $R 's#^    \[ -n "\$PSTEP" \] \&\& pt_follow_6min$#    :#'
 mut rt-panic-no-follow-refused $R 's#^  \[ -n "\$PSTEP" \] \&\& \[ "\$PT_REQ" = request \] \&\& pt_follow_6min$#  :#'
-mut rt-panic-no-wait-extension $R 's#^if \[ -n "\$PSTEP" \]; then PDL=#if false; then PDL=#'
+mut rt-panic-no-wait-extension $R 's#^    pt_a103_dl; PDL=\$((SECONDS + PT_DL + 60 - \$(date -u +%s))); \[ "\$PDL" -le "\$DL" \] || DL=\$PDL$#    :#'
 mut rt-panic-back0-unrecorded $R 's#^\[ "\$back" = 1 \] || { \[ -n "\$PSTEP" \] \&\& pt_fact "\$PF" back 0; #[ "$back" = 1 ] || { #'
-mut rt-panic-no-lastkmsg $R 's#^\[ -n "\$PSTEP" \] \&\& ab 120 shell "su -c .cat /proc/last_kmsg." > "\$D/panic/last_kmsg-after.bin" 2>/dev/null$#:#'
+mut rt-panic-no-lastkmsg $R 's#^  if ab 120 shell "su -c .cat /proc/last_kmsg." > "\$D/panic/last_kmsg-after.bin" 2>/dev/null \&\& #  if #'
 mut rt-panic-e7-wrong-id $R 's#window "\$D/panic/last_kmsg-after.bin" "\$NR"#window "$D/panic/last_kmsg-after.bin" "$NF"#'
 mut rt-panic-no-score $R 's#^      perl "\$TOOLS/panic-score.pl" "\$D" > "\$RTJ_TMPD/score" 2>\&1$#      :#'
 mut rt-panic-score-after-verdict $R 's#^    cat "\$vf" >\&5$#    cat "$vf" >\&5; [ -s "${RTJ_TMPD:-/nonexistent}/score" ] \&\& cat "$RTJ_TMPD/score" >\&5#'
 mut rt-panic-verified-always $R 's#if \[ "\$vr" = 0 \]; then pt_fact "\$PF" recovery_verified 1; else pt_fact "\$PF" recovery_verified 0; fi#pt_fact "$PF" recovery_verified 1#'
-mut rt-panic-after-boot-unchecked $R 's#if rtj_hashv /dev/block/by-name/BOOT \&\& \[ "\$RTJ_HV" = "\$PT_DAILY" \]; then pt_fact "\$PF" boot_after ok#if true; then pt_fact "$PF" boot_after ok#'
+mut rt-panic-after-boot-unchecked $R 's#^  if pt_bootpin "\$BOOT1"; then pt_fact "\$PF" boot_after ok#  if true; then pt_fact "$PF" boot_after ok#'
 mut rt-panic-e6-unrecorded $R 's#pt_fact "\$af" e6 "\$v"; pt_fact "\$PF" e6 "\$v"#pt_fact "$af" e6 "$v"#'
-mut rt-panic-no-archive $R 's# supervisor.log panic press.flag; do# supervisor.log; do#'
+mut rt-panic-no-archive $R 's# supervisor.log ${PSTEP:+panic press.flag}; do# supervisor.log; do#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
 	d="$1/$2"; env $4 RT_STOP_AT_FAIL=1 timeout "$3" bash "$d/run-trial-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?

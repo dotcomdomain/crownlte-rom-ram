@@ -78,11 +78,18 @@ BRIGHT=/data/local/tmp/bright-recovery.img
 # reaches the terminal, and never lands in the answer being parsed
 exec 5>&1
 log() { echo "[$(date +%H:%M:%S)] $*" >&5; }
-ACCEPT=; REBOOT=; STATUS=; INIT=
-USAGE="usage: restore-after-hang.sh [--status | --init-journal | --accept-unfinished <journal id> | --reboot-first <journal id>]"
+ACCEPT=; REBOOT=; STATUS=; INIT=; PDIR=
+USAGE="usage: restore-after-hang.sh [--status [--panic <trial dir>] | --init-journal | --accept-unfinished <journal id> | --reboot-first <journal id>]"
 case "${1:-}" in
 '') ;;
---status) STATUS=1; [ $# = 1 ] || { log "$USAGE"; exit 3; } ;;
+# (panic fix1, finding 3) --status --panic <trial dir>: the fenced closure of a panic-series run
+# (A10.3 row 1a): besides RECOVERY, BOOT must be the run's daily_boot_sha256 (rt-op.sh bootsha,
+# in its own call); then /proc/last_kmsg and the pmsg are saved whole (sha256 on both sides) as
+# panic/last_kmsg-handoff.bin and panic/pmsg-handoff.bin (once; never overwritten), the E7 window
+# goes to panic/e7-handoff.txt, and panic/closure.txt records the closure for panic-score.pl.
+# Reads only on the phone, like --status; it writes only into <trial dir>/panic on the PC.
+--status) STATUS=1
+	if [ $# = 3 ] && [ "$2" = --panic ]; then PDIR=$3; elif [ $# != 1 ]; then log "$USAGE"; exit 3; fi ;;
 --init-journal) INIT=1; [ $# = 1 ] || { log "$USAGE"; exit 3; } ;;
 --accept-unfinished) ACCEPT=${2:-}; [ -n "$ACCEPT" ] && [ $# = 2 ] || { log "$USAGE"; exit 3; } ;;
 --reboot-first) REBOOT=${2:-}; [ -n "$REBOOT" ] && [ $# = 2 ] || { log "$USAGE"; exit 3; } ;;
@@ -90,6 +97,16 @@ case "${1:-}" in
 esac
 [ -f "$TOOLS/rt-journal.sh" ] && [ -f "$TOOLS/rt-op.sh" ] || { log "RECOVERY MAY BE ARMED: rt-journal.sh / rt-op.sh missing in $TOOLS: nothing checked"; exit 3; }
 . "$TOOLS/rt-journal.sh"
+if [ -n "$PDIR" ]; then
+  # (panic fix1) the run's record: its daily BOOT digest, its reboot id and E7 baseline
+  [ -f "$TOOLS/panic-lib.sh" ] && [ -f "$TOOLS/panic-e7.pl" ] || { log "status: refused: panic-lib.sh / panic-e7.pl missing in $TOOLS"; exit 3; }
+  PT_TOOLS=$TOOLS; . "$TOOLS/panic-lib.sh"
+  PF=$PDIR/panic/closure.txt
+  PT_DAILY=$(sed -n 's/^daily=\([0-9a-f]\{64\}\)\r\{0,1\}$/\1/p' "$PDIR/panic/run.txt" 2>/dev/null | tail -1)
+  PRID=$(sed -n 's/^reboot_id=\([A-Za-z0-9_]\{1,64\}\)\r\{0,1\}$/\1/p' "$PDIR/panic/facts.txt" 2>/dev/null | tail -1)
+  PC0=$(sed -n 's/^c0=\([0-9]\{1,\}\)\r\{0,1\}$/\1/p' "$PDIR/panic/facts.txt" 2>/dev/null | tail -1)
+  [ -n "$PT_DAILY" ] && [ -n "$PRID" ] && [ -d "$PDIR/panic" ] || { log "status: refused: $PDIR/panic has no run record (daily, reboot_id)"; exit 3; }
+fi
 ab() { rtj_adb "$@"; }
 # left <deadline> <cap>: the seconds a call may take before the deadline, at most <cap>
 left() { local r=$(($1 - SECONDS)); [ "$r" -gt "$2" ] && r=$2; echo "$r"; }
@@ -211,8 +228,28 @@ if [ -n "$STATUS" ]; then
   RTJ_WHY=
   if [ "$RTJ_STATE" = clear ] && rtj_verify "$CB" "$RESTORE"; then
     log "RECOVERY $RTJ_HASH (verified under the phone's lock)"
-    log "status: nothing open, RECOVERY the normal image"; exit 0
+    [ -n "$PDIR" ] || { log "status: nothing open, RECOVERY the normal image"; exit 0; }
+    # (panic fix1, finding 3) BOOT pinned too, then the closure's evidence
+    if ! pt_bootpin "$CB"; then
+      pt_fact "$PF" boot "$PT_BOOTV"; pt_fact "$PF" closure not-clear
+      log "status: NOT clear: BOOT is not verified as the daily image ($PT_WHY): Download Mode and Odin daily-boot.tar (A10.4)"; exit 3
+    fi
+    log "BOOT $PT_BOOTV (the daily image, rt-op.sh bootsha)"
+    pt_fact "$PF" t_closure "$(date -u +%s)"; pt_fact "$PF" closure_boot "$CB"; pt_fact "$PF" boot "$PT_BOOTV"
+    if [ -e "$PDIR/panic/last_kmsg-handoff.bin" ]; then
+      log "panic: $PDIR/panic/last_kmsg-handoff.bin exists already: kept (the first closure's evidence)"
+    elif ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$PDIR/panic/last_kmsg-handoff.bin" 2>/dev/null && pt_xcheck /proc/last_kmsg "$PDIR/panic/last_kmsg-handoff.bin"; then
+      pt_fact "$PF" lk_xfer ok
+      perl "$TOOLS/panic-e7.pl" window "$PDIR/panic/last_kmsg-handoff.bin" "$PRID" "${PC0:--}" > "$PDIR/panic/e7-handoff.txt" 2>/dev/null
+      log "E7 (closure window): $(grep -E '^(w[1-5]|passes|pattern|entry|handoff_only)=' "$PDIR/panic/e7-handoff.txt" | tr '\n' ' ')"
+    else pt_fact "$PF" lk_xfer fail; rm -f "$PDIR/panic/last_kmsg-handoff.bin"; log "panic: /proc/last_kmsg was not saved whole (removed: a closure on this boot may save it again)"; fi
+    if [ -e "$PDIR/panic/pmsg-handoff.bin" ]; then :
+    elif ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$PDIR/panic/pmsg-handoff.bin" && pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$PDIR/panic/pmsg-handoff.bin"; then pt_fact "$PF" pmsg_xfer ok
+    else pt_fact "$PF" pmsg_xfer fail; rm -f "$PDIR/panic/pmsg-handoff.bin"; fi
+    pt_fact "$PF" closure ok
+    log "status: nothing open, RECOVERY the normal image, BOOT the daily image (panic closure recorded: perl panic-score.pl $PDIR)"; exit 0
   fi
+  [ -n "$PDIR" ] && pt_fact "$PF" closure not-clear
   rtj_hashv "$RTJ_SLOT"; RH=$RTJ_HV
   log "RECOVERY ${RH:-unreadable (no checked answer)} (not verified${RTJ_WHY:+: $RTJ_WHY})"
   log "status: NOT clear (journal $RTJ_STATE${RTJ_ERR:+: $RTJ_ERR})"

@@ -17,7 +17,9 @@
 #    "panic-test: pack <nonce>" and exactly one setup-outcome line, the mode-appropriate one
 #    ("standby token T" for panic_reset on, "not ready: no gate token T" for off), T recorded; the
 #    A9.3 in-trial checks (/proc/partitions only the UFS LUNs, no usb-storage/uas interface, no
-#    block device mounted read-write; RTC wakealarm and battery status recorded). Then the ledger
+#    block device mounted read-write; RTC wakealarm and battery status recorded). (fix1) A read of
+#    /proc/partitions or /proc/mounts that fails, or a USB driver enumeration that fails or does
+#    not finish, is a binding failure, never a clean result. Then the ledger
 #    gets "<UTC> binding <boot_id> <token> <kernel_release>"; a failed append: no write.
 # 4. Writes, the step's plan only (A10.2, A8.4): each preceded by an "intent" ledger line (a failed
 #    append: no write) and followed by an "outcome" line; each one device-side command with its own
@@ -25,7 +27,8 @@
 #      P0a, P0b: the arm command.   P0x: no write; the press time is taken from <trial dir>/press.flag
 #      P8: the arm command; only after "refused" errno 19 "not set up" (kernel line and shell
 #          text): "<nonce> p1".
-#      N1: armed -> "<nonce> px"; only after its errno 22 "malformed" -> "<nonce> p1".
+#      N1: armed -> "<nonce> px"; only after its errno 22 with the kernel reason "malformed" (and
+#          the matching shell text) -> "<nonce> p1".
 #      N2: armed -> "<16 other hex> p1".   P1: armed -> "<nonce> p1".   P4: armed -> "<nonce> p4".
 #    An arm outcome other than the planned one ends all writes for the boot ("unknown" is live
 #    exposure: recorded, no fire write, no retry).
@@ -111,7 +114,7 @@ fi
 fact trial_boot "$B"
 
 # ---- 3. the binding ------------------------------------------------------------------------------------
-BC="printf '@pb boot %s\n' \"\$(cat $PT_ROOT/proc/sys/kernel/random/boot_id)\"; printf '@pb uid %s\n' \"\$(id -u)\"; printf '@pb nonce %s\n' \"\$(tr -d '\\000' < $PT_ROOT/proc/device-tree/chosen/crownlte,panic-test-nonce)\"; printf '@pb version %s\n' \"\$(cat $PT_ROOT/proc/version)\"; echo '@pb partitions'; cat $PT_ROOT/proc/partitions; echo '@pb usb'; ls $PT_ROOT/sys/bus/usb/drivers/usb-storage $PT_ROOT/sys/bus/usb/drivers/uas 2>/dev/null; echo '@pb mounts'; cat $PT_ROOT/proc/mounts; printf '@pb wakealarm %s\n' \"\$(cat $PT_ROOT/sys/class/rtc/rtc0/wakealarm 2>/dev/null)\"; echo '@pb battery'; for p in $PT_ROOT/sys/class/power_supply/*; do printf '%s %s\n' \"\${p##*/}\" \"\$(cat \$p/status 2>/dev/null)\"; done; echo '@pb dmesg'; dmesg; echo '@pb end'"
+BC="printf '@pb boot %s\n' \"\$(cat $PT_ROOT/proc/sys/kernel/random/boot_id)\"; printf '@pb uid %s\n' \"\$(id -u)\"; printf '@pb nonce %s\n' \"\$(tr -d '\\000' < $PT_ROOT/proc/device-tree/chosen/crownlte,panic-test-nonce)\"; printf '@pb version %s\n' \"\$(cat $PT_ROOT/proc/version)\"; echo '@pb partitions'; cat $PT_ROOT/proc/partitions || echo '@pbfail partitions'; echo '@pb usb'; $(pt_usb_sh); echo '@pb mounts'; cat $PT_ROOT/proc/mounts || echo '@pbfail mounts'; printf '@pb wakealarm %s\n' \"\$(cat $PT_ROOT/sys/class/rtc/rtc0/wakealarm 2>/dev/null)\"; echo '@pb battery'; for p in $PT_ROOT/sys/class/power_supply/*; do printf '%s %s\n' \"\${p##*/}\" \"\$(cat \$p/status 2>/dev/null)\"; done; echo '@pb dmesg'; dmesg; echo '@pb end'"
 ash "$CT" "$BC" > "$O/binding.out" 2> "$O/binding.err"; brc=$?
 sec=; bboot=; buid=; bnonce=; bver=; bend=0
 : > "$O/b-partitions.txt"; : > "$O/b-usb.txt"; : > "$O/b-mounts.txt"; : > "$O/b-dmesg.txt"; : > "$O/b-battery.txt"
@@ -143,6 +146,7 @@ elif [ "$bnonce" != "$NONCE" ]; then bwhy="nonce '$bnonce' is not $NONCE"
 elif [ "$bver" != "$BANNER" ]; then bwhy="/proc/version is not the manifest's kernel_banner"
 elif ! grep -q "panic-test: pack $NONCE\$" "$O/b-dmesg.txt"; then bwhy="dmesg has no 'panic-test: pack $NONCE'"
 elif [ "$nset" != 1 ]; then bwhy="dmesg has $nset setup-outcome lines, not exactly one"
+elif grep -q '^@pbfail ' "$O/binding.out"; then bwhy="A9.3: $(grep -m1 '^@pbfail ' "$O/binding.out" | cut -d' ' -f2 | tr -cd 'a-z') could not be read"
 elif [ "$SL" != "$SETUP token $TOK" ]; then bwhy="the setup line is '${SL% token *}', not '$SETUP' (panic_reset $RESET)"
 elif ! pt_partitions_ok "$O/b-partitions.txt"; then bwhy="A9.3: $PT_WHY"
 elif ! pt_usb_ok "$O/b-usb.txt"; then bwhy="A9.3: $PT_WHY"
@@ -206,8 +210,8 @@ N1)
 	do_arm
 	if [ "$PT_OUT" = armed ]; then
 		do_fire 1 "$NONCE px"
-		if [ "$PT_OUT" = errno ] && [ "$PT_ERRNO" = 22 ]; then do_fire 2 "$NONCE p1"
-		else log "N1: the first write did not return errno 22: no second write"; fi
+		if [ "$PT_OUT" = errno ] && [ "$PT_ERRNO" = 22 ] && [ "$PT_WHYK" = malformed ]; then do_fire 2 "$NONCE p1"
+		else log "N1: the first write did not return errno 22 'malformed': no second write"; fi
 	fi ;;
 N2) do_arm; [ "$PT_OUT" = armed ] && do_fire 1 "$(pt_other_nonce "$NONCE") p1" ;;
 P1) do_arm; [ "$PT_OUT" = armed ] && do_fire 1 "$NONCE p1" ;;

@@ -7,14 +7,21 @@
 #   verify <name>        offline (no Odin): the allowlist entry and its archive (sha256, the single
 #                        member, its sha256) as start checks them; prints the mapping state
 #   check                every check of "start", without pressing Start
-#   start                presses Start (control 1028) only if, read right before it: the AP field
-#                        (1042) holds the full path of an allowlisted file whose boot.img/recovery.img
-#                        -> partition mapping is established; BL, CP and CSC are empty; Re-Partition,
-#                        Nand Erase and Auto Reboot are unticked (each control's name is checked
-#                        too); the file's sha256, its single tar member (name, size) and the member's
-#                        sha256 are as listed. Anything else: refused, nothing pressed (exit 3).
+#   start                presses Start (control 1028) only if: the AP field (1042) holds the full
+#                        path of an allowlisted file whose boot.img/recovery.img -> partition mapping
+#                        is established; (fix1) that file is hashed FIRST (its sha256, its single tar
+#                        member (name, size) and the member's sha256 as listed); THEN the GUI state
+#                        is read once and checked: the AP path unchanged, BL, CP and CSC empty,
+#                        Re-Partition, Nand Erase and Auto Reboot unticked (each control's name is
+#                        checked too); then, immediately before pressing Start, every checked
+#                        control and the AP path are read again and must equal what was checked.
+#                        Anything else: refused, nothing pressed (exit 3).
 # ODIN-ALLOWLIST.txt: '#' comments; one line per archive: <name> <tar sha256> <member> <member
-# bytes> <member sha256> <partition> <established|pending>.
+# bytes> <member sha256> <partition> <established|pending>. (fix1, finding 6) The file is pinned
+# here by its sha256 ($AllowSha256, the same pin as panic-lib.sh PT_ALLOWLIST_SHA256, which
+# run-trial.sh compares with this line): it is read once, hashed, and parsed from the bytes hashed;
+# any other content refuses every action that uses it. A change of the allowlist (e.g. the
+# boot.img -> BOOT mapping established) is a reviewed change of both pins.
 param(
   [ValidateSet('launch', 'setap', 'status', 'verify', 'check', 'start', 'log')] [string]$Action = 'status',
   [string]$Name = ''
@@ -24,6 +31,8 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $OdinDir = 'C:\Users\Patrick\Downloads\Codex Projects\kernel-upgrade\Odin3-v3.14.1'
 $Here = $PSScriptRoot
 $AllowFile = Join-Path $Here 'ODIN-ALLOWLIST.txt'
+# (fix1, finding 6) the pinned allowlist (the draft: daily-boot.tar mapping pending)
+$AllowSha256 = '5564f05968276a09956906da14309c588ec71292e90c486e268e1871e0f7e326'
 # Control IDs (AutomationId) of Odin3 v3.14.1: AP button 1036, AP field 1042, Start 1028 (used since
 # 2026-11-04). The others come from one `status` dump with Odin open and no phone attached
 # (A10 preflight): until they are filled in, check/start refuse. Each entry: id and the control's
@@ -72,8 +81,14 @@ function Show-State($w) {
 # the allowlist: name -> entry
 function Read-Allow {
   if (-not (Test-Path -LiteralPath $AllowFile -PathType Leaf)) { Refuse "$AllowFile is missing" }
+  # (fix1, finding 6) read once, hashed, and parsed from exactly the bytes that were hashed
+  $raw = [IO.File]::ReadAllBytes($AllowFile)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $ah = Hex ($sha.ComputeHash($raw))
+  if ($ah -cne $AllowSha256) { Refuse "$AllowFile has sha256 $ah, not the pinned $AllowSha256" }
+  foreach ($b in $raw) { if (($b -lt 0x20 -or $b -gt 0x7e) -and $b -ne 0x0a -and $b -ne 0x0d -and $b -ne 0x09) { Refuse "$AllowFile is not plain ASCII" } }
   $h = @{}
-  foreach ($l in [IO.File]::ReadAllLines($AllowFile)) {
+  foreach ($l in ([Text.Encoding]::ASCII.GetString($raw) -split "`n")) {
     $t = $l.Trim()
     if ($t -eq '' -or $t.StartsWith('#')) { continue }
     $f = $t -split '\s+'
@@ -118,6 +133,33 @@ function Test-Tar($path, $ent) {
     while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) { for ($i = 0; $i -lt $n; $i++) { if ($buf[$i] -ne 0) { Refuse "${path} holds more than one member" } } }
   } finally { $fs.Dispose() }
 }
+# Get-GuiState: one read of every control start checks: an ordered list of "<key>|<name>|<value>"
+# (AP: the field's value; BL, CP, CSC: name and value; the options: name and toggle state)
+function Get-GuiState($w) {
+  $s = New-Object 'System.Collections.Generic.List[string]'
+  $s.Add('AP||' + (Get-Value (One-ById $w '1042')))
+  foreach ($k in 'BL', 'CP', 'CSC') { $c = One-ById $w $Ids[$k].Id; $s.Add("$k|$($c.Current.Name)|" + (Get-Value $c)) }
+  foreach ($k in 'RePartition', 'NandErase', 'AutoReboot') { $c = One-ById $w $Ids[$k].Id; $s.Add("$k|$($c.Current.Name)|" + (Get-Toggle $c)) }
+  return ,$s.ToArray()
+}
+# Test-GuiState <state> <AP path>: the checks of A3.4 item 4 on one read of the GUI
+function Test-GuiState($st, [string]$tar) {
+  foreach ($e in $st) {
+    $p = $e.Split('|', 3); $k = $p[0]; $n = $p[1]; $v = $p[2]
+    switch ($k) {
+      'AP' { if ($v -cne $tar) { Refuse "the AP field holds '$v', not $tar" } }
+      { $_ -in 'BL', 'CP', 'CSC' } {
+        if ($Ids[$k].Name -ne '' -and $n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not $k" }
+        if ($v -ne '') { Refuse "$k is not empty ('$v')" } }
+      { $_ -in 'RePartition', 'NandErase', 'AutoReboot' } {
+        if ($n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not $($Ids[$k].Name)" }
+        if ($v -ne 'Off') { Refuse "$($Ids[$k].Name) is ticked ($v): untick it first" } }
+      default { Refuse "unexpected control state '$k'" }
+    }
+  }
+}
+# Test-Start: (fix1, finding 6) the allowlist (pinned), the AP field's file hashed FIRST, then one
+# read of the GUI checked; returns the entry and that checked state
 function Test-Start($w) {
   foreach ($k in $Ids.Keys) { if ($Ids[$k].Id -eq '') { Refuse "control ID of $k not yet fixed from the status dump (A10 preflight)" } }
   $allow = Read-Allow
@@ -126,21 +168,12 @@ function Test-Start($w) {
   foreach ($e in $allow.Values) { if ($ap -ceq (Join-Path $Here $e.Name)) { $ent = $e } }
   if (-not $ent) { Refuse "the AP field holds '$ap', not the full path of an allowlisted file in $Here" }
   if ($ent.Map -cne 'established') { Refuse "$($ent.Name): its $($ent.Member) -> $($ent.Part) mapping is not established (A10 preflight)" }
-  foreach ($k in 'BL', 'CP', 'CSC') {
-    $c = One-ById $w $Ids[$k].Id
-    if ($Ids[$k].Name -ne '' -and $c.Current.Name -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$($c.Current.Name)', not $k" }
-    $v = Get-Value $c
-    if ($v -ne '') { Refuse "$k is not empty ('$v')" }
-  }
-  foreach ($k in 'RePartition', 'NandErase', 'AutoReboot') {
-    $c = One-ById $w $Ids[$k].Id
-    if ($c.Current.Name -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$($c.Current.Name)', not $($Ids[$k].Name)" }
-    $t = Get-Toggle $c
-    if ($t -ne 'Off') { Refuse "$($Ids[$k].Name) is ticked ($t): untick it first" }
-  }
-  if (-not (Test-Path -LiteralPath (Join-Path $Here $ent.Name) -PathType Leaf)) { Refuse "$(Join-Path $Here $ent.Name) is missing" }
-  Test-Tar (Join-Path $Here $ent.Name) $ent
-  return $ent
+  $tar = Join-Path $Here $ent.Name
+  if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { Refuse "$tar is missing" }
+  Test-Tar $tar $ent
+  $st = Get-GuiState $w
+  Test-GuiState $st $tar
+  return @{ Ent = $ent; State = $st }
 }
 
 switch ($Action) {
@@ -186,13 +219,19 @@ switch ($Action) {
   }
   'check' {
     $w = Get-Odin; if (-not $w) { Refuse 'Odin not running' }
-    $ent = Test-Start $w
+    $r = Test-Start $w; $ent = $r.Ent
     "check passed: $($ent.Name) ($($ent.Member) -> $($ent.Part)); Start not pressed"
   }
   'start' {
     $w = Get-Odin; if (-not $w) { Refuse 'Odin not running' }
-    $ent = Test-Start $w
-    (One-ById $w '1028').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $r = Test-Start $w; $ent = $r.Ent
+    $btn = One-ById $w '1028'
+    $inv = $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    # (fix1, finding 6) immediately before Start: every checked control and the AP path, read again,
+    # must equal the state that was checked
+    $now = Get-GuiState $w
+    if (($now -join "`n") -cne ($r.State -join "`n")) { Refuse 'the Odin controls changed after they were checked' }
+    $inv.Invoke()
     "Start pressed: $($ent.Name) ($($ent.Member) -> $($ent.Part))"
   }
 }

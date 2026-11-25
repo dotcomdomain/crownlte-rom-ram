@@ -1,42 +1,105 @@
 #!/usr/bin/perl
 # panic-score.pl <trial dir>: RETURNED and CAUSE of one panic-restart run (design r8 A10.2, A10.3).
-# Offline: reads only files the run left in <trial dir>, prints the verdict lines and writes them to
-# <trial dir>/panic/verdict.txt. Run again by hand after new evidence (row 1a's handoff last_kmsg).
+# Offline: reads only files the run left in <trial dir> (and the run's ledger file), prints the
+# verdict lines and writes them to <trial dir>/panic/verdict.txt. Run again by hand after new
+# evidence (row 1a: after restore-after-hang.sh --status --panic <trial dir>). The series gate
+# (run-trial.sh) uses only the verdict run-trial.sh recorded once in the ledger.
 #
 # Inputs (each optional; a missing input is missing evidence, never a pass):
 #   panic/facts.txt        run-trial.sh: step nonce reset t_disp boot0 request (refused|request)
-#                          rtj_fail req_pending still_boot0 back t_back boot1 kernel1 e6 boot_after
-#                          a93_pre c0 recovery_verified p0a_dir
+#                          rtj_fail still_boot0 t_still back t_back boot1 e6 boot_after boot_flash
+#                          boot_final a93_pre c0 recovery_verified e2_xfer e7_xfer p0a_dir
+#   panic/run.txt          ledger (the ledger directory), daily (daily_boot_sha256)
+#   <ledger>/<nonce>       the durable intent and outcome lines of panic-trial.sh (A8.4)
 #   panic/trial-facts.txt  panic-trial.sh: binding token e1_setup e1_pack e1_panic arm arm_errno
 #                          arm_why arm_code t_arm fire<n> fire<n>_payload fire<n>_errno fire<n>_why
 #                          t_write<n> t_press
 #   panic/e7.txt           panic-e7.pl window on panic/last_kmsg-after.bin
-#   panic/e7-handoff.txt   the same on panic/last_kmsg-handoff.bin (row 1a, after the fenced closure)
 #   first-return-pmsg.bin  E2 (the trial's console zone as 4.9 reads it)
+#   panic/closure.txt      restore-after-hang.sh --status --panic: the fenced closure (closure ok,
+#                          t_closure, boot, lk_xfer, pmsg_xfer); with it panic/e7-handoff.txt (the
+#                          window of panic/last_kmsg-handoff.bin) and panic/pmsg-handoff.bin (E2)
 #   serial-ready.bin, serial-ready.at-stop.bin, panic/trial/binding.out   E1
 #   panic/after-checks.txt and <p0a_dir>/panic/after-checks.txt   the A9.3 after-checks (P1, P4)
 # Facts files are "key=value" lines; the last line of a key counts.
 # Output: "RETURNED <PASS|FAIL|INCONCLUSIVE> (row <r>): <why>", "CAUSE <FAIL|INCONCLUSIVE>: <why>",
-# and NOTE lines (SERIES STOP, PAUSE). CAUSE is FAIL whenever RETURNED is FAIL, else INCONCLUSIVE in
-# this series (A10.2: no pre-bounce witness, the sboot counter's coverage not established).
+# and NOTE lines (SERIES STOP, PAUSE, row 1a). CAUSE is FAIL whenever RETURNED is FAIL, else
+# INCONCLUSIVE in this series (A10.2: no pre-bounce witness, the sboot counter's coverage not
+# established).
+# (fix1) Every RETURNED PASS also needs the final fenced RECOVERY verification (8763860c) and BOOT =
+# daily_boot_sha256 at the final verdict (A10.4); a series-stop item (E6 read and not 0, arm exit
+# 92-94, BOOT not the daily image or unreadable at any check) turns a PASS into INCONCLUSIVE.
 use strict; use warnings;
+use Time::Local qw(timegm);
 
 my $D = shift or die "usage: panic-score.pl <trial dir>\n";
 my $P = "$D/panic";
+my $NUM = qr/^[0-9]+$/;
 sub facts { my %h; open(my $f, '<', $_[0]) or return %h; while (<$f>) { s/\r?\n\z//; $h{$1} = $2 if /^([A-Za-z0-9_]+)=(.*)$/ } return %h; }
 sub slurp { open(my $f, '<:raw', $_[0]) or return undef; local $/; my $d = <$f>; return $d; }
+sub num { my $v = shift; return (defined $v && $v =~ $NUM) ? $v : undef; }
 my %F = facts("$P/facts.txt");
+my %R = facts("$P/run.txt");
 my %T = facts("$P/trial-facts.txt");
-my %E = facts("$P/e7.txt");
-my %H = facts("$P/e7-handoff.txt");
+my %C = facts("$P/closure.txt");
 my $step = $F{step} // '';
 my $nonce = $F{nonce} // '';
 my $tok = ($T{token} // '') =~ /^[0-9a-f]{16}$/ ? $T{token} : '';
-my @note;
+my (@note, @stop);
 
-# ---- E2: accepted only with this boot's token -----------------------------------------------------
+# ---- (fix1, finding 9) the durable ledger: an intent without a recorded outcome is outcome unknown
+my (%intent, %lout);
+if (($R{ledger} // '') ne '' && $nonce =~ /^[0-9a-f]{16}$/ && open(my $lf, '<', "$R{ledger}/$nonce")) {
+	while (<$lf>) {
+		s/\r?\n\z//;
+		next unless /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z (intent|outcome) (arm|fire[1-3])(?: (.*))?$/;
+		my $t = eval { timegm($6, $5, $4, $3, $2 - 1, $1) };
+		if ($7 eq 'intent') { $intent{$8} = $t // 0 unless defined $intent{$8} } else { $lout{$8} = $9 // '' }
+	}
+	close $lf;
+}
+# outcome <key> <facts outcome> <t fact> <none is an outcome>: (outcome, errno, code) from trial-facts,
+# else the ledger's outcome line, else "unknown" when an intent (ledger) or the dispatch time
+# (trial-facts) exists. For the arm, "none" means not dispatched; for a fire write it is an outcome
+# (dispatched, no confirmation).
+sub outcome {
+	my ($k, $o, $t, $nio) = @_;
+	return ($o, undef, undef) if defined $o && $o ne '' && ($o ne 'none' || $nio);
+	if (defined $lout{$k}) {
+		my @w = split / /, $lout{$k};
+		my ($e) = $lout{$k} =~ /\berrno ([0-9]+)\b/; my ($c) = $lout{$k} =~ /\bexit ([0-9]+)\b/;
+		return ($w[0] // 'unknown', $e, $c);
+	}
+	if (defined $intent{$k} || defined num($t)) {
+		push @note, "$k: the intent is recorded without an outcome: outcome unknown (A8.4)";
+		return ('unknown', undef, undef);
+	}
+	return ('none', undef, undef);
+}
+my ($arm, $le, $lc) = outcome('arm', $T{arm}, $T{t_arm}, 0);
+# a fact that is there but empty falls back to the ledger's value too
+sub nz { for (@_) { return $_ if defined $_ && $_ ne '' } return ''; }
+my $arm_errno = nz($T{arm_errno}, $le); my $arm_code = nz($T{arm_code}, $lc);
+my $live = ($arm eq 'armed' || $arm eq 'unknown');
+my (@fires, $twrite);
+for my $i (1 .. 3) {
+	# a write that left no trace at all (no outcome, no intent, no dispatch time) was not sent
+	next unless ($T{"fire$i"} // '') ne '' || defined $lout{"fire$i"} || defined $intent{"fire$i"} || defined num($T{"t_write$i"});
+	my ($o, $e) = outcome("fire$i", $T{"fire$i"}, $T{"t_write$i"}, 1);
+	my $tw = num($T{"t_write$i"}) // $intent{"fire$i"};
+	push @fires, { i => $i, out => $o, errno => nz($T{"fire${i}_errno"}, $e), why => $T{"fire${i}_why"} // '' };
+	$twrite = $tw if $o ne 'not-sent' && defined $tw;
+}
+my @sent = grep { $_->{out} ne 'not-sent' } @fires;
+my $p4cancel = grep { $_->{out} eq 'errno' && $_->{why} eq 'p4 store returns' && $_->{errno} =~ /^(125|16|11)$/ } @sent;
+
+# ---- row 1a: the run never left boot BOOT0 by T_disp + 6 min; the evidence comes from the closure
+my $r1a = ($F{still_boot0} // '') eq '1';
+my $closure_ok = ($C{closure} // '') eq 'ok' && defined num($C{t_closure}) && ($R{daily} // '') =~ /^[0-9a-f]{64}$/ && ($C{boot} // '') eq $R{daily};
+# ---- E2: accepted only from a whole transfer and with this boot's token ------------------------------
+my ($e2file, $e2xfer) = $r1a ? ("$P/pmsg-handoff.bin", ($C{pmsg_xfer} // '')) : ("$D/first-return-pmsg.bin", ($F{e2_xfer} // ''));
 my @e2; my $e2acc = 0;
-if (defined(my $d = slurp("$D/first-return-pmsg.bin"))) {
+if ($e2xfer eq 'ok' && defined(my $d = slurp($e2file))) {
 	@e2 = map { s/\r\z//r } split /\n/, $d;
 	$e2acc = 1 if $tok ne '' && grep { /token \Q$tok\E\b/ } @e2;
 }
@@ -49,7 +112,10 @@ my $witness = $e2acc && $last_series =~ /trial panic reset: ordinary restart tok
 my $e1 = '';
 for my $f ("$D/serial-ready.bin", "$D/serial-ready.at-stop.bin", "$P/trial/binding.out") { my $d = slurp($f); $e1 .= $d if defined $d; }
 my $e1panic = ($e1 =~ /Kernel panic/) ? 1 : 0;
-# ---- E7 ------------------------------------------------------------------------------------------
+# ---- E7: the return's window, or (row 1a) the closure's; only from a whole transfer -------------------
+my %E = $r1a ? facts("$P/e7-handoff.txt") : facts("$P/e7.txt");
+my $e7xfer = $r1a ? (($C{lk_xfer} // '') eq 'ok' && $closure_ok) : (($F{e7_xfer} // '') eq 'ok');
+%E = () unless $e7xfer;
 my $e7have = ($E{w1} // '') ne '';
 my $w14 = $e7have && $E{w1} eq 'pass' && ($E{w2} // '') eq 'pass' && ($E{w3} // '') eq 'pass' && ($E{w4} // '') eq 'pass';
 my $w15 = $w14 && ($E{w5} // '') eq 'pass';
@@ -57,25 +123,33 @@ my $passes = $E{passes} // 0;
 my $e7bad = $e7have && ($E{w1} eq 'pass') && (($passes >= 3) || ($E{w2} // '') eq 'fail' || ($E{w5} // '') eq 'fail');
 my $e7two = $w14 && ($E{w5} // '') ne 'fail' && ($E{pattern} // '') eq 'two-pass';
 # ---- the run's facts -------------------------------------------------------------------------------
-my $tdisp = ($F{t_disp} // '') =~ /^[0-9]+$/ ? $F{t_disp} : undef;
-my $back = ($F{back} // '') eq '1';
-my $tback = ($F{t_back} // '') =~ /^[0-9]+$/ ? $F{t_back} : undef;
-sub back_by { my $dl = shift; return $back && defined $tback && defined $dl && $tback <= $dl; }
-my $arm = $T{arm} // 'none';
-my $live = ($arm eq 'armed' || $arm eq 'unknown');
-my $tpress = ($T{t_press} // '') =~ /^[0-9]+$/ ? $T{t_press} : undef;
-my (@fires, $twrite);
-for my $i (1 .. 3) {
-	my $o = $T{"fire$i"}; next unless defined $o && $o ne '';
-	push @fires, { i => $i, out => $o, errno => $T{"fire${i}_errno"} // '', why => $T{"fire${i}_why"} // '' };
-	if ($o ne 'not-sent' && ($T{"t_write$i"} // '') =~ /^[0-9]+$/) { $twrite = $T{"t_write$i"}; }
+my $tdisp = num($F{t_disp});
+my $tback = num($F{t_back});
+my $tstill = num($F{t_still});
+my $tclos = num($C{t_closure});
+my $tpress = num($T{t_press});
+# back_state <deadline>: yes | no | unknown (was the phone back on Lineage after the trial by then?)
+sub back_state {
+	my $dl = shift; return 'unknown' unless defined $dl;
+	if ($r1a) {
+		# 4.9 still answered with BOOT0 at t_still: a return from the trial came after it
+		return 'no' if defined $tstill && $dl <= $tstill;
+		return 'yes' if $closure_ok && defined $tclos && $tclos <= $dl;
+		return 'unknown';
+	}
+	return 'no' if ($F{back} // '') eq '0';
+	return 'unknown' unless ($F{back} // '') eq '1' && defined $tback;
+	return $tback <= $dl ? 'yes' : 'no';
 }
-my @sent = grep { $_->{out} ne 'not-sent' } @fires;
-my $p4cancel = grep { $_->{out} eq 'errno' && $_->{why} eq 'p4 store returns' && $_->{errno} =~ /^(125|16|11)$/ } @sent;
-my $e6ok = ($F{e6} // '') =~ /^0+$/;
-push @note, "SERIES STOP: E6 (PARAM env[0] after the return) is $F{e6}, not 0 (A1.4)" if ($F{e6} // '') ne '' && !$e6ok;
-push @note, "SERIES STOP: the arm command exited $T{arm_code} (slot mismatch or read failure, A8.4)" if $arm eq 'not-sent' && ($T{arm_code} // '') =~ /^9[234]$/;
-push @note, "SERIES STOP: BOOT is not the daily image after the return" if ($F{boot_after} // '') eq 'bad';
+my $is_back = $r1a ? $closure_ok : (($F{back} // '') eq '1');
+my $e6 = num($F{e6}); my $e6ok = defined $e6 && $e6 == 0;
+my $daily_ok = sub { my $k = shift; return ($F{$k} // '') eq 'ok'; };
+# ---- series-stop items (A8.4 exit 92-94, A9.3/A10.4 E6 and BOOT); each also keeps a PASS from it
+push @stop, "E6 (PARAM env[0] after the return) is $e6, not 0 (A1.4)" if defined $e6 && $e6 != 0;
+push @stop, "the arm command exited $arm_code (slot mismatch or read failure, A8.4)" if $arm eq 'not-sent' && $arm_code =~ /^9[234]$/;
+push @stop, "BOOT is not the daily image after the flash ($F{boot_flash}): no trial boot" if defined $F{boot_flash};
+push @stop, "BOOT is not the daily image after the return ($F{boot_after})" if defined $F{boot_after} && $F{boot_after} ne 'ok';
+push @stop, "BOOT is not verified as the daily image at the final verdict ($F{boot_final})" if defined $F{boot_final} && $F{boot_final} ne 'ok';
 my $binding_ok = ($T{binding} // '') eq 'ok';
 my $setup_off = $tok ne '' && ($T{e1_setup} // '') eq "not ready: no gate token $tok";
 my $setup_on = $tok ne '' && ($T{e1_setup} // '') eq "standby token $tok";
@@ -89,36 +163,51 @@ sub fire_ok { my ($i, $e, $w) = @_; my ($f) = grep { $_->{i} == $i } @fires; ret
 # a fire write that returned an errno other than the planned one (an unknown outcome is missing
 # evidence, never a FAIL item: A8.4)
 sub any_other_errno { my %ok = @_; for my $f (@fires) { next unless $f->{out} eq 'errno'; return 1 if !$ok{$f->{i}} || $f->{errno} ne $ok{$f->{i}}; } return 0; }
+# (fix1, finding 10) a readable after-check value: never "unreadable" or empty; numbers for counts
+sub readable { my ($k, $v) = @_; return 0 unless defined $v && $v ne '' && $v ne 'unreadable';
+	return $v =~ $NUM if $k eq 'rtc_dmesg' || $k eq 'e6'; return $v =~ /^(yes|no)$/ if $k =~ /^rtc_/; return 1; }
 sub after_equal {
 	my $pd = $F{p0a_dir} // ''; return undef if $pd eq '';
 	my %a = facts("$P/after-checks.txt"); my %b = facts("$pd/panic/after-checks.txt");
-	return undef unless %a && %b;
-	for my $k (qw(battery rtc_alarm_irq rtc_dmesg e6)) { return 0 unless defined $a{$k} && defined $b{$k} && $a{$k} eq $b{$k}; }
-	return 1;
+	my $miss = 0;
+	for my $k (qw(battery rtc_alarm_irq rtc_alrm_pending rtc_dmesg e6)) {
+		if (!readable($k, $a{$k}) || !readable($k, $b{$k})) { $miss = 1; next; }
+		return 0 if $a{$k} ne $b{$k};
+	}
+	return $miss ? undef : 1;
 }
-sub ordered { my @want = @_; my $k = 0; for my $l (@e2a) { $k++ if $k < @want && $l =~ $want[$k]; } return $k == @want; }
+# ordered_idx <re...>: the indexes of the first in-order match of each in E2, or () if incomplete
+sub ordered_idx { my @want = @_; my @ix; for my $i (0 .. $#e2a) { push @ix, $i if @ix < @want && $e2a[$i] =~ $want[scalar @ix]; } return @ix == @want ? @ix : (); }
+sub ordered { my @ix = ordered_idx(@_); return @ix > 0; }
 sub a102 {
 	my (@fail, @miss);
 	my $anypanic = $e1panic || e2has(qr/Kernel panic/) || e2has(qr/trial panic reset: panic on CPU/);
 	push @fail, 'E7: three or more passes, or W2/W5 failing' if $e7bad;
 	push @miss, 'E7 two-pass' unless $e7two;
+	# (fix1, finding 2) A10.4 for every step: RECOVERY restored and verified (8763860c) and BOOT the
+	# daily image, both by the final verdict; unreadable is not a pass
+	push @miss, 'RECOVERY restored and verified by the final verdict' unless ($F{recovery_verified} // '') eq '1';
+	push @miss, 'BOOT = daily_boot_sha256 at the final verdict' unless $daily_ok->('boot_final');
 	if ($step eq 'P0a') {
 		push @fail, 'Kernel panic' if $e1panic || e2has(qr/Kernel panic/);
 		push @fail, 'armed' if $arm eq 'armed' || e2has(qr/trial panic reset: armed token/);
 		push @fail, 'commit or panic on CPU' if e2has(qr/trial panic reset: (commit|panic on CPU)/);
-		push @fail, 'another errno' if ($arm eq 'refused' && $T{arm_errno} ne '19') || @sent;
+		push @fail, 'another errno' if ($arm eq 'refused' && $arm_errno ne '19') || @sent;
 		push @miss, 'not ready: no gate token T' unless $setup_off;
 		push @miss, 'panic-test: pack <nonce>' unless $pack_ok;
 		push @miss, 'binding' unless $binding_ok;
-		push @miss, 'errno 19 arm refused: not set up after both slot reads' unless $arm eq 'refused' && $T{arm_errno} eq '19' && ($T{arm_why} // '') eq 'not set up';
+		push @miss, 'errno 19 arm refused: not set up after both slot reads' unless $arm eq 'refused' && $arm_errno eq '19' && ($T{arm_why} // '') eq 'not set up';
 		push @miss, 'ordinary witness' unless $witness;
 		push @miss, 'E6 0' unless $e6ok;
-		push @miss, 'A9.3 baseline' unless ($F{a93_pre} // '') eq 'ok' && ($F{c0} // '') =~ /^[0-9]+$/;
-		push @miss, 'RECOVERY restored and verified' unless ($F{recovery_verified} // '') eq '1';
+		push @miss, 'A9.3 baseline' unless ($F{a93_pre} // '') eq 'ok' && defined num($F{c0});
+		# (fix1, finding 8) P0a gates P0x: its E7 window must pass W1-W5 (A10.2 "the series stops
+		# before P0x"), W5 included
+		push @miss, 'E7 window passing W1-W5 (the P0x gate)' unless $w15;
 	} elsif ($step eq 'P0x') {
 		my $seq = $w15 && ($E{pattern} // '') eq 'entry-mrst-normal';
 		push @fail, 'E7 reports the two-pass pattern or another sequence' if $e7have && $E{w1} eq 'pass' && $w14 && !$seq;
-		push @fail, 'not back within 15 min of the press' unless defined $tpress && back_by($tpress + 900);
+		push @fail, 'not back within 15 min of the press' if defined $tpress && back_state($tpress + 900) eq 'no';
+		push @miss, 'back within 15 min of the press' unless defined $tpress && back_state($tpress + 900) eq 'yes';
 		@miss = grep { $_ ne 'E7 two-pass' } @miss;
 		@fail = grep { $_ !~ /^E7: three or more/ || !$seq } @fail;	# the extra pass is the point of P0x
 		push @miss, 'E7 entry, MRST, normal SWRESET with W1-W5' unless $seq;
@@ -131,11 +220,12 @@ sub a102 {
 		push @miss, 'ordinary witness' unless $witness;
 		push @miss, 'E6 0' unless $e6ok;
 	} elsif ($step eq 'P8') {
+		# (A10.2: no E6 item for P8, N1, N2; an E6 read that is not 0 still stops the series)
 		push @fail, 'a panic' if $anypanic;
 		push @fail, 'armed' if $arm eq 'armed' || e2has(qr/trial panic reset: armed token/);
-		push @fail, 'another errno' if ($arm eq 'refused' && $T{arm_errno} ne '19') || any_other_errno(1 => '19');
+		push @fail, 'another errno' if ($arm eq 'refused' && $arm_errno ne '19') || any_other_errno(1 => '19');
 		push @miss, 'not ready: no gate token T' unless $setup_off;
-		push @miss, 'errno 19 arm refused: not set up' unless $arm eq 'refused' && $T{arm_errno} eq '19' && ($T{arm_why} // '') eq 'not set up';
+		push @miss, 'errno 19 arm refused: not set up' unless $arm eq 'refused' && $arm_errno eq '19' && ($T{arm_why} // '') eq 'not set up';
 		push @miss, 'errno 19 refused: panic reset not ready' unless fire_ok(1, '19', 'panic reset not ready');
 		push @miss, 'ordinary witness' unless $witness;
 	} elsif ($step eq 'N1' || $step eq 'N2') {
@@ -157,7 +247,7 @@ sub a102 {
 		push @fail, 'the write returned an errno' if grep { $_->{out} eq 'errno' } @sent;
 		my $ae = after_equal();
 		push @fail, 'A9.3 after-checks differ from P0a' if defined $ae && !$ae;
-		push @miss, 'A9.3 after-checks equal to P0a' unless $ae;
+		push @miss, 'A9.3 after-checks (readable) equal to P0a' unless $ae;
 		push @miss, 'armed' unless $arm eq 'armed';
 		push @miss, 'E6 0' unless $e6ok;
 		my $commit_last = $last_series =~ /trial panic reset: commit on CPU/;
@@ -165,14 +255,13 @@ sub a102 {
 			push @miss, 'E2: firing p1, Kernel panic, panic on CPU token T, Rebooting in 1 seconds.., commit (last)' unless $e2acc && $commit_last &&
 				ordered(qr/panic-test: firing p1 pack \Q$nonce\E$/, qr/Kernel panic/, qr/trial panic reset: panic on CPU[0-9]+ token \Q$tok\E;/, qr/Rebooting in 1 seconds\.\./, qr/trial panic reset: commit on CPU/);
 		} else {
-			my ($fl) = grep { /panic-test: p4 firing pack \Q$nonce\E in s2idle suspend_noirq: WTCON 0x([0-9a-f]+) WTDAT 0x([0-9a-f]+)/ } @e2a;
-			my $wok = 0;
-			if ($fl && $fl =~ /WTCON (0x[0-9a-f]+|0) WTDAT (0x[0-9a-f]+|0) /) { my ($c, $d) = (hex($1), hex($2)); $wok = (($c & 0x20) == 0 && $d != 0); }
-			my ($cl) = grep { /trial panic reset: commit on CPU/ } @e2a;
-			my $cok = 0;
-			if ($cl && $cl =~ /disable (0x[0-9a-f]+|0) mask (0x[0-9a-f]+|0) pend/) { my ($a, $b) = (hex($1), hex($2)); $cok = (($a >> 24) & 1) && (($b >> 24) & 1); }
-			push @miss, 'E2: p4 entering s2idle, p4 firing (ENABLE 0, valid read), panic on CPU token T, commit with 0x408/0x40c bit 24, commit last' unless $e2acc && $commit_last && $wok && $cok &&
-				ordered(qr/panic-test: p4 pack \Q$nonce\E: entering s2idle$/, qr/panic-test: p4 firing pack \Q$nonce\E /, qr/trial panic reset: panic on CPU[0-9]+ token \Q$tok\E;/, qr/trial panic reset: commit on CPU/);
+			# (fix1, finding 11) the values come from the ordered witness: WTCON/WTDAT from the firing
+			# line it matched, 0x408/0x40c from the final commit (the last trial line)
+			my @ix = ordered_idx(qr/panic-test: p4 pack \Q$nonce\E: entering s2idle$/, qr/panic-test: p4 firing pack \Q$nonce\E /, qr/trial panic reset: panic on CPU[0-9]+ token \Q$tok\E;/, qr/trial panic reset: commit on CPU/);
+			my ($wok, $cok) = (0, 0);
+			if (@ix && $e2a[$ix[1]] =~ /panic-test: p4 firing pack \Q$nonce\E in s2idle suspend_noirq: WTCON (0x[0-9a-f]+|0) WTDAT (0x[0-9a-f]+|0) /) { my ($c, $d) = (hex($1), hex($2)); $wok = (($c & 0x20) == 0 && $d != 0); }
+			if ($commit_last && $last_series =~ /disable (0x[0-9a-f]+|0) mask (0x[0-9a-f]+|0) pend/) { my ($a, $b) = (hex($1), hex($2)); $cok = (($a >> 24) & 1) && (($b >> 24) & 1); }
+			push @miss, 'E2: p4 entering s2idle, p4 firing (ENABLE 0, valid read), panic on CPU token T, commit with 0x408/0x40c bit 24, commit last' unless $e2acc && $commit_last && $wok && $cok && @ix;
 		}
 	} else { return ('INCONCLUSIVE', "unknown step '$step'"); }
 	return ('FAIL', 'FAIL item: ' . join('; ', @fail)) if @fail;
@@ -184,39 +273,53 @@ sub a102 {
 	}
 	return ('INCONCLUSIVE', 'missing: ' . join('; ', @miss));
 }
+# unresolved_return <row> <deadline>: a return time that the evidence cannot place before or after it
+sub unresolved_return { done('INCONCLUSIVE', $_[0], "unresolved: whether the phone was back on Lineage by $_[1] is not established") }
 
 # ---- A10.3: the first matching row ------------------------------------------------------------------
 my $arm_steps = ($step =~ /^(P0b|N1|N2|P1|P4)$/);
-if (!defined $tdisp && ($F{request} // '') eq '') { done('INCONCLUSIVE', '0', 'no reboot request was dispatched (no T_disp): no trial boot'); }
-elsif (($F{request} // '') eq 'refused') { done('INCONCLUSIVE', '1', "the reboot request was refused definitely ($F{rtj_fail}): no trial boot"); }
+my $r1a_entry = 0;
+if (($F{request} // '') eq 'refused') { done('INCONCLUSIVE', '1', "the reboot request was refused definitely (" . ($F{rtj_fail} // '-') . "): no trial boot"); }
 elsif (($F{request} // '') eq 'not-launched') { done('INCONCLUSIVE', '1', 'the reboot op was never launched (rt-journal: not launched): no trial boot'); }
-elsif (($F{still_boot0} // '') eq '1') {
-	# row 1a: decided by the handoff's E7 window and E1/E2, never by a boot id change
+elsif (!defined $tdisp) { done('INCONCLUSIVE', '0', 'no reboot request was dispatched (no T_disp): no trial boot'); }
+elsif ($r1a) {
+	# (fix1, finding 3) row 1a, decided by evidence after the fenced closure, never by a boot id change:
+	# a confirmed trial entry goes on to rows 2-9 against the original T_disp
 	my $trial_lines = ($e1 =~ /panic-test: pack \Q$nonce\E/) || $e2acc;
-	if (($H{w1} // '') eq 'pass' && ($H{entry} // '') eq '1' || $trial_lines) {
-		done('INCONCLUSIVE', '1a', 'confirmed trial entry after the dispatch: score again against the original T_disp with the return evidence (unresolved)');
-	} elsif (($H{w1} // '') eq 'pass' && ($H{w2} // '') eq 'pass' && ($H{w3} // '') eq 'pass' && ($H{w4} // '') eq 'pass' && ($H{handoff_only} // '') eq '1') {
-		done('INCONCLUSIVE', '1a', 'no trial boot: 4.9 kept its boot id 6 min after the dispatch and the handoff window shows only handoff passes (no force restart)');
+	my $entry = $e7have && $E{w1} eq 'pass' && ($E{entry} // 0) =~ /^[1-9]/;
+	if ($entry || $trial_lines) {
+		$r1a_entry = 1;
+		push @note, 'row 1a: confirmed trial entry (' . ($entry ? 'an entry pass in the closure window' : 'trial lines in E1/E2') . '): scored under rows 2-9 against the original T_disp';
+	} elsif (!$closure_ok) {
+		done('INCONCLUSIVE', '1a', 'unresolved: 4.9 kept its boot id 6 min after the dispatch and no verified fenced closure is recorded (restore-after-hang.sh --status --panic <trial dir>); the series pauses (no force restart)');
+	} elsif ($w14 && ($E{handoff_only} // '') eq '1' && ($E{mode4_partial} // '') eq '0') {
+		done('INCONCLUSIVE', '1a', 'no trial boot: 4.9 kept its boot id 6 min after the dispatch, the closure is verified and its window shows only handoff passes (no force restart)');
 	} else {
-		done('INCONCLUSIVE', '1a', 'unresolved: 4.9 kept its boot id 6 min after the dispatch; '.(%H ? 'the handoff window is not conclusive' : 'no handoff last_kmsg evaluated yet').'; the series pauses (no force restart)');
+		done('INCONCLUSIVE', '1a', 'unresolved: 4.9 kept its boot id 6 min after the dispatch; the closure window is not conclusive; the series pauses (no force restart)');
 	}
 }
-elsif (($F{back} // '') ne '1' && ($F{back} // '') ne '0') { done('INCONCLUSIVE', '-', 'unresolved: run-trial.sh did not establish whether the phone came back to Lineage (collect the return evidence and score again)'); }
+if (defined $verdict) { }
+elsif (!$r1a && ($F{back} // '') ne '1' && ($F{back} // '') ne '0') { done('INCONCLUSIVE', '-', 'unresolved: run-trial.sh did not establish whether the phone came back to Lineage (collect the return evidence and score again)'); }
 elsif ($e2acc && !$live && e2has(qr/trial panic reset: (panic on CPU|commit on CPU|SWRESET returned)/)) { done('FAIL', '2', 'a route line in E2 without live exposure: the arm stage did not hold'); }
-elsif ($back && $e7bad && !($step eq 'P0x' && defined $tpress && $w15 && ($E{pattern} // '') eq 'entry-mrst-normal')) {
-	done('FAIL', '3', "E7: $passes passes, W2 $E{w2}, W5 $E{w5}");
+elsif ($is_back && $e7bad && !($step eq 'P0x' && defined $tpress && $w15 && ($E{pattern} // '') eq 'entry-mrst-normal')) {
+	done('FAIL', '3', "E7: $passes passes, W2 " . ($E{w2} // '-') . ", W5 " . ($E{w5} // '-'));
 }
 elsif (@sent && $p4cancel) {
-	if (back_by($tdisp + 360) && $witness) { done('INCONCLUSIVE', '4', 'p4 cancelled with the matching shell text: no route exercised'); }
-	elsif (!back_by($tdisp + 360)) { done('FAIL', '4', 'p4 cancelled but not back by T_disp + 6 min'); }
+	my $b = back_state($tdisp + 360);
+	if ($b eq 'no') { done('FAIL', '4', 'p4 cancelled but not back by T_disp + 6 min'); }
+	elsif ($b eq 'unknown') { unresolved_return('4', 'T_disp + 6 min'); }
+	elsif ($witness) { done('INCONCLUSIVE', '4', 'p4 cancelled with the matching shell text: no route exercised'); }
 	else { done('INCONCLUSIVE', '4', 'p4 cancelled; back without an ordinary witness'); }
 }
 elsif (@sent) {
-	if (defined $twrite && back_by($twrite + 180)) { my ($v, $w) = a102(); done($v, '5', $w); }
-	else { done('FAIL', '5', 'a fire write was sent and the phone was not back by T_write + 3 min (A10.4)'); }
+	my $b = defined $twrite ? back_state($twrite + 180) : 'unknown';
+	if ($b eq 'yes') { my ($v, $w) = a102(); done($v, '5', $w); }
+	elsif ($b eq 'no') { done('FAIL', '5', 'a fire write was sent and the phone was not back by T_write + 3 min (A10.4)'); }
+	else { unresolved_return('5', 'T_write + 3 min'); }
 }
 elsif ($live) {
-	if (back_by($tdisp + 360)) {
+	my $b = back_state($tdisp + 360);
+	if ($b eq 'yes') {
 		my $nat = e2has(qr/Kernel panic|trial panic reset: panic on CPU/);
 		if ($step eq 'P4' && $nat) {
 			if (e2has(qr/trial panic reset: SWRESET returned/) || $e7bad) { done('FAIL', '6', 'P4-natural: the route misbehaved after armed'); }
@@ -226,26 +329,34 @@ elsif ($live) {
 			if ($arm eq 'unknown' && $v ne 'FAIL') { done('INCONCLUSIVE', '6', 'the arm outcome is unknown (live exposure)'); }
 			else { done($v, '6', $w); }
 		}
-	} else { done('FAIL', '6', 'live exposure and not back by T_disp + 6 min (A10.4)'); }
+	} elsif ($b eq 'no') { done('FAIL', '6', 'live exposure and not back by T_disp + 6 min (A10.4)'); }
+	else { unresolved_return('6', 'T_disp + 6 min'); }
 }
 elsif ($step eq 'P0x' && !defined $tpress) {
-	if (!back_by($tdisp + 360)) {
+	my $b = back_state($tdisp + 360);
+	if ($b eq 'no') {
 		if ($e1panic) { done('INCONCLUSIVE', '7a/8', 'no press recorded, not back, Kernel panic in E1: the designed halt; the series pauses until it is read'); push @note, 'PAUSE: read the panic before the next run'; }
 		else { done('FAIL', '7a/9', 'no press recorded and not back by T_disp + 6 min: the ordinary path did not return (A10.4)'); }
-	} elsif ($e7have && $E{w1} eq 'pass' && $passes > 0 && ($E{pattern} // '') ne 'two-pass') { done('FAIL', '7a', "no press recorded and E7 shows a reset anomaly ($E{classes})"); }
+	} elsif ($b eq 'unknown') { unresolved_return('7a', 'T_disp + 6 min'); }
+	elsif ($e7have && $E{w1} eq 'pass' && $passes > 0 && ($E{pattern} // '') ne 'two-pass') { done('FAIL', '7a', "no press recorded and E7 shows a reset anomaly (" . ($E{classes} // '-') . ")"); }
 	elsif ($w15 && ($E{pattern} // '') eq 'two-pass' && $witness) { done('INCONCLUSIVE', '7a', 'no press recorded; an ordinary return: repeat P0x'); }
 	else { done('INCONCLUSIVE', '7a', 'no press recorded; evidence missing or unreadable'); }
 }
 else {
 	my $dl = ($step eq 'P0x') ? $tpress + 900 : $tdisp + 360;
-	if (back_by($dl)) {
+	my $b = back_state($dl);
+	if ($b eq 'yes') {
 		if (!$binding_ok) { done('INCONCLUSIVE', '7', 'binding failed (' . ($T{binding} // 'not run') . ')'); }
-		elsif ($arm eq 'not-sent' && ($T{arm_code} // '') =~ /^9[01]$/) { done('INCONCLUSIVE', '7', "the arm command exited $T{arm_code} (boot or token mismatch)"); }
-		elsif ($arm_steps && $arm eq 'refused') { done('INCONCLUSIVE', '7', "a refusal not planned: arm errno $T{arm_errno} ($T{arm_why})"); }
+		elsif ($arm eq 'not-sent' && $arm_code =~ /^9[01]$/) { done('INCONCLUSIVE', '7', "the arm command exited $arm_code (boot or token mismatch)"); }
+		elsif ($arm_steps && $arm eq 'refused') { done('INCONCLUSIVE', '7', "a refusal not planned: arm errno $arm_errno (" . ($T{arm_why} // '') . ')'); }
 		else { my ($v, $w) = a102(); done($v, '7', $w); }
-	} elsif ($e1panic) { done('INCONCLUSIVE', '8', 'not back, Kernel panic in E1: the designed halt (A10.4); the series pauses until the panic is read'); push @note, 'PAUSE: read the panic before the next run'; }
+	} elsif ($b eq 'unknown') { unresolved_return('7', $step eq 'P0x' ? 'T_press + 15 min' : 'T_disp + 6 min'); }
+	elsif ($e1panic) { done('INCONCLUSIVE', '8', 'not back, Kernel panic in E1: the designed halt (A10.4); the series pauses until the panic is read'); push @note, 'PAUSE: read the panic before the next run'; }
 	else { done('FAIL', '9', 'not back and no panic in E1: the ordinary path did not return (A10.4)'); }
 }
+$why .= ' (row 1a: a confirmed trial entry)' if $r1a_entry;
+push @note, map { "SERIES STOP: $_" } @stop;
+if ($verdict eq 'PASS' && @stop) { ($verdict, $why) = ('INCONCLUSIVE', 'every A10.2 item present, but the series stops: ' . join('; ', @stop)); }
 my $cause = $verdict eq 'FAIL' ? 'FAIL' : 'INCONCLUSIVE';
 my $cwhy = $verdict eq 'FAIL' ? 'RETURNED is FAIL' : 'no pre-bounce witness and the sboot counter coverage is not established in this series (A10.2)';
 my @out = ("RETURNED $verdict (row $row): $why", "CAUSE $cause: $cwhy", map { "NOTE $_" } @note);
