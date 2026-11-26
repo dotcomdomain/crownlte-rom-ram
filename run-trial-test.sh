@@ -2293,6 +2293,7 @@ T=fix6-early-b0-silent; psetup fix6-early-b0-silent; echo sameboot > "$PHONE/reb
 echo 9 > "$PHONE/drop_after_b0"; echo 45 > "$PHONE/drop_until"; PT6=30 GOSECS=40 pgo
 check '[ $RC = 3 ] && grep -qx getstate-dropped "$PHONE/events" && pf r1a_poll=none && pf still_boot0=0 && r1a_once && has "A10.3: no transport at the poll of" && has "force-restarts" && ! has "A10.3 row 1a" && ! prog "capture-stop row-1a" && has "RETURNED INCONCLUSIVE (row -)" && ! has "RETURNED INCONCLUSIVE (row 1a)"' "an early BOOT0 sighting, then no transport at the deadline: not row 1a, the A10.4 step (rc $RC, ${DUR}s): $(grep -E "A10.3|RETURNED|r1a" "$PHONE/out" | tr "\n" " ")"
 check 'has "TRIAL INDETERMINATE: the 4.9 boot id did not change" && has "panic: not row 1a (the poll at T_disp + 6 min: none)" && [ "$(fv back)" = unknown ] && lastv armed' "BOOT0 again after the silent deadline: unresolved, RECOVERY left to the handoff"
+check '[ "$(fv t_r1a)" -ge $(( $(fv t_disp) + 30 )) ] && [ "$(fv t_r1a)" -le $(( $(fv t_disp) + 33 )) ]' "(fix6) the capture loop polls in the deadline second, not up to 10 s later: t_r1a - t_disp = $(( $(fv t_r1a) - $(fv t_disp) )) s"
 # item 2: the deadline poll of the follow reads BOOT0, then the next get-state and boot id read are lost:
 # row 1a stands (the old code reread the boot id after the loop)
 T=fix6-follow-rr-loss; psetup fix6-follow-rr-loss; echo noop > "$PHONE/reboot_mode"; echo 12 > "$PHONE/rr_loss"; PT6=12 pgo
