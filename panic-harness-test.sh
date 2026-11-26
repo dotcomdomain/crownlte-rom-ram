@@ -186,16 +186,16 @@ base P0a; setf request=refused; setf rtj_fail=slot-check; sc; check 'is INCONCLU
 base P0a; setf request=not-launched; sc; check 'is INCONCLUSIVE 1' "not launched: $V"
 # row 1a; (fix2) the closure's E2 (4.9's own console after the handoff: no trial line) is needed too
 E2H=("[  602.284874] reboot: Restarting system")
-CLOS1="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
+CLOS1="closure=ok t_closure=1500 boot=$DAILYX closure_boot=c1 lk_xfer=ok lk_boot=c1 pmsg_xfer=ok pmsg_boot=c1"
 base P0a; setf still_boot0=1; setf back=unknown; SE2=(); SE1=(); sc; check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a without the handoff window: unresolved: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1 PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1 PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window: no trial boot: $V"
 base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=2 entry=1 mode4_partial=0 handoff_only=0" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
 check '! [[ $V == *"(row 1a)"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "(fix1) 1a entry pass: confirmed trial entry, scored on by rows 2-9: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=missing" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
+base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=missing" CLOS=$CLOS1; SE2=(); SE1=(); sc; HANDOFF=; CLOS=
 check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a window unreadable: unresolved: $V"
-base P0a; setf still_boot0=1; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1; SE2=(); sc; HANDOFF=; CLOS=
-check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "1a with the pack's nonce in E1: confirmed entry (no t_still: the return time is not established): $V"
+base P0a; setf still_boot0=1; setf t_still=1361; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 entry=0 mode4_partial=0 handoff_only=1" CLOS=$CLOS1; SE2=(); sc; HANDOFF=; CLOS=
+check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "1a with the pack's nonce in E1: confirmed entry (still on BOOT0 at its deadline: not back): $V"
 # row 2
 base P0a; SE2+=("[ 140.0] trial panic reset: commit on CPU1: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0"); sc
 check 'is FAIL 2 && [[ $C == "CAUSE FAIL"* ]]' "commit without live exposure: $V / $C"
@@ -318,15 +318,15 @@ T=fix1-1a
 A64=$(printf 'a%.0s' {1..64})
 base P1; SE2P1=("${SE2[@]}")
 r1a() { base "$1"; setf still_boot0=1; setf t_still=1361; setf back=unknown; setf t_back=; setf e2_xfer=; setf e7_xfer=; SE2=(); SE1=(); SE7=(); }
-CLOSE="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok"
+CLOSE="closure=ok t_closure=1500 boot=$DAILYX closure_boot=c1 lk_xfer=ok lk_boot=c1 pmsg_xfer=ok pmsg_boot=c1"
 HOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=normal-swreset pattern=other entry=0 mode4_partial=0 handoff_only=1"
 r1a P0a; HANDOFF=$HOFF; sc; HANDOFF=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no verified fenced closure"* ]]' "1a handoff-only window without the closure record: unresolved: $V"
 r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "1a handoff-only window with the verified closure: no trial boot: $V"
-r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$A64 lk_xfer=ok pmsg_xfer=ok" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$A64 closure_boot=c1 lk_xfer=ok lk_boot=c1 pmsg_xfer=ok pmsg_boot=c1" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure whose BOOT is not the run's daily image: unresolved: $V"
-r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=fail pmsg_xfer=ok" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX closure_boot=c1 lk_xfer=fail lk_boot=c1 pmsg_xfer=ok pmsg_boot=c1" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a closure window not saved whole: unresolved: $V"
 r1a P0a; HANDOFF="w1=pass w2=pass w3=pass w4=pass w5=pass passes=1 classes=other pattern=other entry=0 mode4_partial=0 handoff_only=0" CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *unresolved* ]]' "1a a window whose pass is not a handoff pass (and no entry): unresolved, not 'no trial boot': $V"
@@ -338,7 +338,7 @@ r1a P0a; HANDOFF="${e7two[*]}" CLOS=$CLOSE; SE1=("[ 1.0] panic-test: pack $N" "[
 check 'is INCONCLUSIVE 8' "1a entry, not back by T_disp + 6 min, panic in E1: row 8: $V"
 r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS=$CLOSE PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is PASS 5 && [[ $V == *"row 1a"* ]]' "1a P1 entry, fire at 1400, closure at 1500 (<= T_write + 3 min): scored by row 5: $V"
-r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS="closure=ok t_closure=1700 boot=$DAILYX lk_xfer=ok pmsg_xfer=ok" PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS="closure=ok t_closure=1700 boot=$DAILYX closure_boot=c1 lk_xfer=ok lk_boot=c1 pmsg_xfer=ok pmsg_boot=c1" PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 5 && [[ $V == *"not established"* ]]' "1a P1 entry, closure after T_write + 3 min: the return time is not established: $V"
 r1a P0b; sett arm=armed; HANDOFF="${e7two[*]}" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
 check 'is FAIL 6' "1a P0b armed, entry after T_disp + 6 min: live exposure, not back: $V"
@@ -399,7 +399,7 @@ for k in final_boot=b2 boot_evid_end=b2 boot_seen=b2 final_pair=unbound boot1=; 
 done
 base N2; setf final_boot=; sc; check '! [[ $V == "RETURNED PASS"* ]]' "no final pair boot recorded: $V"
 # (fix2, finding 6) row 1a: "no trial boot" never without a whole E2; the pack's nonce in E2 is a trial line
-r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX lk_xfer=ok pmsg_xfer=fail" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+r1a P0a; HANDOFF=$HOFF CLOS="closure=ok t_closure=1500 boot=$DAILYX closure_boot=c1 lk_xfer=ok lk_boot=c1 pmsg_xfer=fail pmsg_boot=c1" PMSGH=1; SE2=("${E2H[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && [[ $V == *"E2 (pmsg) is not available whole"* ]]' "1a handoff-only window, the closure's E2 transfer failed: unresolved: $V"
 r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=(); sc; HANDOFF=; CLOS=; PMSGH=
 check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "1a handoff-only window, no E2 file at all: unresolved: $V"
@@ -426,7 +426,45 @@ check '! is FAIL 2' "no boot1 and no e2_boot: E2 is not bound (an empty id binds
 base P0b; setf e7_boot=a1; SE7=("${e7three[@]}"); sc; check '! is FAIL 3 && [[ $V == "RETURNED INCONCLUSIVE"* ]]' "three passes in an unbound E7: not row 3's FAIL: $V"
 base P0a; setf e7_xfer=fail; setf e7_boot=mismatch; sc; check '[[ $SO != *"NOTE E7 (last_kmsg) is not bound"* ]]' "no binding note for a transfer that already failed: $V"
 r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); SE1=(); setf e2_boot=; setf e7_boot=; sc; HANDOFF=; CLOS=; PMSGH=
-check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "row 1a: the closure's evidence is bound by its fence, not by e2_boot/e7_boot: $V"
+check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "row 1a: the closure's evidence is bound to the closure's boot (lk_boot, pmsg_boot), not by e2_boot/e7_boot: $V"
+T=fix6-score
+# (fix6, items 1, 2) row 1a only from run-trial.sh's deadline poll: t_still at or after T_disp + 6 min (1360)
+for ts in 1359 "" x; do
+	r1a P0a; setf t_still=$ts; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+	check 'is INCONCLUSIVE 1a && [[ $V == *"not a deadline answer"* ]] && ! [[ $V == *"no trial boot"* ]]' "row 1a recorded with t_still '$ts' (an earlier sighting, or none): unresolved, never 'no trial boot': $V"
+done
+r1a P0a; setf t_still=1360; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "row 1a from the poll exactly at T_disp + 6 min: $V"
+r1a P0a; setf t_still=1359; HANDOFF="${e7two[*]}" CLOS=$CLOSE; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && [[ $SO != *"confirmed trial entry"* ]]' "an early row 1a record never goes on to rows 2-9: $V"
+# (fix6, item 3) the closure's evidence bound to the closure's boot (closure_boot; lk_boot, pmsg_boot)
+r1a P0a; HANDOFF=$HOFF CLOS=${CLOSE/lk_boot=c1/lk_boot=mismatch} PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]] && [[ $SO == *"NOTE E7 (closure last_kmsg) is not bound to the closure'"'"'s boot (pulled on mismatch, the closure'"'"'s boot c1)"* ]]' "the closure's last_kmsg read across a boot change: not evidence: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=${CLOSE/pmsg_boot=c1/pmsg_boot=mismatch} PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"E2 (pmsg) is not available whole"* ]] && [[ $SO == *"NOTE E2 (closure pmsg) is not bound"* ]]' "verify and E7 on boot A, the pmsg on boot B (a reset in between): no E2, unresolved: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=${CLOSE/lk_boot=c1/lk_boot=c2} PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "the closure's last_kmsg recorded on another boot than the closure's: not evidence: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=${CLOSE/ closure_boot=c1/} PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no verified fenced closure"* ]]' "a closure without its boot id (an older record): not a verified closure: $V"
+r1a P0a; HANDOFF=$HOFF CLOS="${CLOSE/closure_boot=c1/closure_boot=mismatch} lk_boot=mismatch pmsg_boot=mismatch" PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no verified fenced closure"* ]]' "a closure whose boot id is recorded as mismatch: not a verified closure: $V"
+CX=${CLOSE/ lk_boot=c1/}; r1a P0a; HANDOFF=$HOFF CLOS=${CX/ pmsg_boot=c1/} PMSGH=1; SE2=("${E2H[@]}"); SE1=(); sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && ! [[ $V == *"no trial boot"* ]]' "closure transfers recorded without their boot facts: not evidence: $V"
+r1a P0a; HANDOFF="${e7two[*]}" CLOS=${CLOSE/lk_boot=c1/lk_boot=mismatch}; sc; HANDOFF=; CLOS=
+check 'is INCONCLUSIVE 1a && [[ $SO != *"confirmed trial entry"* ]]' "an entry pass in an unbound closure window confirms nothing: $V"
+r1a P1; sett t_write1=1400; HANDOFF="${e7two[*]}" CLOS=${CLOSE/pmsg_boot=c1/pmsg_boot=mismatch} PMSGH=1; SE2=("${SE2P1[@]}"); sc; HANDOFF=; CLOS=; PMSGH=
+check '! [[ $V == "RETURNED PASS"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "a row 1a P1 entry whose closure pmsg is unbound: no PASS: $V"
+# (fix6, item 4) any recorded evidence boot mismatch: never a PASS, P0x included (P0x needs no E2)
+base P0x; setf e7_boot=mismatch; sc; check 'is INCONCLUSIVE 7' "P0x with e7_boot=mismatch: not PASS (E7 missing): $V"
+for kv in e2_boot=mismatch e2_boot=a1 e2_boot=; do
+	base P0x; setf "$kv"; sc
+	check 'is INCONCLUSIVE 7 && [[ $V == *"evidence is not bound to its boot"* ]]' "P0x with $kv: not PASS: $V"
+done
+base P0x; SF=("${SF[@]/e2_boot=b1/}"); sc; check 'is INCONCLUSIVE 7 && [[ $V == *"evidence is not bound to its boot"* ]]' "P0x with an E2 transfer recorded but no e2_boot: not PASS: $V"
+base P0x; sc; check 'is PASS 7' "P0x with both pulls bound: PASS: $V"
+base P0x; SF=("${SF[@]/e2_xfer=ok/}"); SF=("${SF[@]/e2_boot=b1/}"); sc; check 'is PASS 7' "P0x with no E2 pull recorded at all (no mismatch recorded): $V"
+for st in P0a P0b P8 N1 N2 P1 P4; do base $st; setf e2_xfer=fail; setf e2_boot=mismatch; sc; check '! [[ $V == "RETURNED PASS"* ]]' "$st with a failed E2 pull across a boot change: no PASS: $V"; done
+base P0b; SE7=("${e7three[@]}"); setf e2_boot=mismatch; sc; check 'is FAIL 3' "a FAIL from the bound E7 stands beside an unbound E2: $V"
 # (fix5, item 5) the one readability rule: panic-score.pl --readable
 printf '%s\n' "$AF0" > "$W/rd.txt"; check '[ "$(perl "$SC" --readable "$W/rd.txt")" = readable ]' "--readable: a complete after-checks file"
 printf '%s\n' "${AF0/battery=Charging/battery=unreadable}" > "$W/rd.txt"; RO=$(perl "$SC" --readable "$W/rd.txt"); RRC=$?

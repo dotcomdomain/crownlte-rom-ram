@@ -68,7 +68,10 @@
 # the usual exit 3; the fenced closure is restore-after-hang.sh --status --panic <trial-dir>.
 # (fix2) The deadline decision is made from the first-seen return time against the deadline, after a
 # fresh poll, never from the order of the polls; 4.9 still on BOOT0 at the deadline is A10.3 row 1a
-# (no force restart: the capture is stopped, the fenced handoff follows); T_back only from a poll
+# (no force restart: the capture is stopped, the fenced handoff follows). (fix6) Row 1a is decided by
+# one function only (pt_row1a): one fresh poll that starts at or after T_disp + 6 min, its outcome
+# recorded once; an earlier BOOT0 sighting never decides it, and no answer at that poll (transport
+# lost, or no boot id read) is not row 1a (the A10.4 force-restart step). T_back only from a poll
 # that saw the new boot id, sys.boot_completed 1 and 4.9. The final RECOVERY verification and BOOT
 # pin are one pair bound to one boot id (pt_final_pair), and the PASS needs the return evidence
 # from that same boot. P1/P4 take the A9.3 baseline only from the verdict record of the P0a PASS
@@ -648,49 +651,102 @@ pt_a93_pre() {
 # (fix5, item 3) The whole window is polled (pt_seen_back at least once, then every 2 s until
 # T_disp + 6 min): a return to Lineage on a new boot (new boot id, sys.boot_completed 1, 4.9) ends the
 # follow with PT_FBACK=1, and the caller goes on to the return checks and the normal restore
-# (pt_follow_back) instead of leaving RECOVERY armed. No force restart either way.
+# (pt_follow_back) instead of leaving RECOVERY armed. (fix6) At the deadline the row 1a decision is
+# pt_row1a's (its one fresh poll, or the outcome it recorded already); not row 1a: the run is
+# unresolved (back unknown) and the A10.4 step is printed once (pt_dl_note), as on the other paths.
 pt_follow_6min() {
-  local dl=$((T_DISP + PT_T6)) ts
-  log "panic: following boot $BOOT0 until T_disp + 6 min (A10.3 row 1a; no force restart; a return to Lineage on a new boot ends the follow)"
+  local dl=$((T_DISP + PT_T6))
+  log "panic: following boot $BOOT0 until T_disp + 6 min (row 1a of A10.3 is decided by the first poll at or after that deadline; a return to Lineage on a new boot ends the follow)"
   while :; do
     pt_seen_back
     if [ -n "$T_BACK" ] && [ "$T_BACK_BOOT" != "$BOOT0" ]; then
-      PT_FBACK=1; pt_fact "$PF" still_boot0 0; pt_fact "$PF" follow_back "$T_BACK_BOOT"
+      PT_FBACK=1; pt_fact "$PF" follow_back "$T_BACK_BOOT"
       log "panic: back on Lineage on the new boot $T_BACK_BOOT during the follow (the reboot came late): the return checks and the normal restore follow"
       return 0
     fi
-    [ "$(date -u +%s)" -lt "$dl" ] && [ -z "$STOPSIG" ] || break
+    [ "$(date -u +%s)" -le "$dl" ] && [ -z "$STOPSIG" ] || break	# (fix6) on past the deadline second: pt_dl_note decides "after" it
     sleep 2 & wait $!
   done
   if [ -n "$STOPSIG" ]; then pt_fact "$PF" back unknown; return 0; fi
-  ts=$(date -u +%s)	# (fix1) the boot id read below answers for a moment at or after this one
-  rtj_bootv
-  if [ "$RTJ_BOOT" = "$BOOT0" ]; then
-    pt_fact "$PF" still_boot0 1; pt_fact "$PF" t_still "$ts"
-    rtj_state "$BOOT0" "$NR" && pt_fact "$PF" req_state "${RTJ_ID:-none}"
-    log "panic: 4.9 still answers with boot $BOOT0 at T_disp + 6 min (A10.3 row 1a: no trial boot so far; unresolved until the fenced closure and its E7 window: after the handoff, restore-after-hang.sh --status --panic $D, then perl panic-score.pl $D)"
+  if pt_row1a; then
+    log "panic: A10.3 row 1a: no trial boot so far; unresolved until the fenced closure and its E7 window: after the handoff, restore-after-hang.sh --status --panic $D, then perl panic-score.pl $D"
   else
-    pt_fact "$PF" still_boot0 0; pt_fact "$PF" back unknown
-    log "panic: the 4.9 boot id is '${RTJ_BOOT:-unreadable}' at T_disp + 6 min, not $BOOT0: the run is unresolved (collect the return evidence: run sheet)"
+    pt_fact "$PF" back unknown
+    log "panic: not row 1a (the poll at T_disp + 6 min: $PT_R1A): the run is unresolved (collect the return evidence: run sheet)"
+    PT_DLTAIL="then, once the phone is back on 4.9 with a new boot id, restore-after-hang.sh unless this tool's final verdict below verified RECOVERY (Download Mode per the run sheet)"
+    pt_dl_note
   fi
 }
+# (fix6, items 1, 2) THE A10.3 row 1a decision (design r8 A10.3 row 1a), in one place: pt_r1a_take is
+# its only writer and takes the FIRST poll (pt_poll) made at or after T_disp + 6 min, whichever loop
+# made it (the capture, the follow window, the return wait, the return checks' boot id reads); a poll
+# made earlier never decides it, and the outcome is recorded once (later polls change nothing).
+# pt_poll: the transport (get-state), then the boot id (rt-journal.sh rtj_bootv); its moment PT_PT is
+# the transport's answer (or failure), so the boot id read follows it; PT_PC, its class:
+#   boot0  the transport answered and the boot id read is BOOT0: row 1a (still_boot0=1, t_still = the
+#          poll's moment; PT_ROW1A=1: the capture stops, no force restart, the fenced handoff follows)
+#   other  another readable boot id: the phone left boot BOOT0, not row 1a
+#   noid   the transport answered but no boot id came back (the read failed, timed out or was not a
+#          boot id): not a BOOT0 answer, so not row 1a. Row 1a needs 4.9 to answer WITH the boot id
+#          recorded before dispatch: only that id shows the phone never left Lineage (a trial or a new
+#          4.9 boot can answer the transport too), so an answer without it counts as no answer
+#   none   no transport: not answered, not row 1a (the A10.4 force-restart step, pt_dl_note)
+# Recorded: r1a_poll, t_r1a, still_boot0 (1 or 0), t_still (row 1a). pt_row1a: the decision, polling
+# once itself if the deadline passed and no poll since has decided it: 0 row 1a, 1 not row 1a, 2 the
+# deadline still ahead (nothing decided).
+PT_R1A=; PT_R1AT=; PT_PC=; PT_PT=
+pt_poll() {
+  local up=0
+  RTJ_BOOT=; online 5 || up=1
+  PT_PT=$(date -u +%s)	# the poll's moment: the transport's answer (or its failure)
+  if [ "$up" = 1 ]; then PT_PC=none
+  elif ! rtj_bootv; then PT_PC=noid
+  elif [ "$RTJ_BOOT" = "$BOOT0" ]; then PT_PC=boot0
+  else PT_PC=other; fi
+  pt_r1a_take
+}
+pt_r1a_take() {
+  [ -z "$PT_R1A" ] && [ "$PT_PT" -ge $((T_DISP + PT_T6)) ] || return 0
+  PT_R1A=$PT_PC; PT_R1AT=$PT_PT
+  pt_fact "$PF" r1a_poll "$PT_R1A"; pt_fact "$PF" t_r1a "$PT_R1AT"
+  local at="the poll of $(date -u -d "@$PT_R1AT" +%H:%M:%SZ) (the first at or after T_disp + 6 min)" b=$RTJ_BOOT
+  if [ "$PT_R1A" = boot0 ]; then
+    PT_ROW1A=1; pt_fact "$PF" still_boot0 1; pt_fact "$PF" t_still "$PT_R1AT"
+    rtj_state "$BOOT0" "$NR" && pt_fact "$PF" req_state "${RTJ_ID:-none}"
+    RTJ_BOOT=$b
+    log "A10.3 row 1a: 4.9 answers with boot $BOOT0 (the boot before the request) at $at: NO force restart; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
+    return 0
+  fi
+  pt_fact "$PF" still_boot0 0
+  case "$PT_R1A" in
+  none) log "A10.3: no transport at $at: not row 1a (an earlier answer with boot $BOOT0 does not count)" ;;
+  noid) log "A10.3: the transport answered at $at but no boot id could be read: not a BOOT0 answer, not row 1a" ;;
+  *) log "A10.3: 4.9 answers with boot $b, not $BOOT0, at $at: not row 1a" ;;
+  esac
+}
+pt_row1a() {
+  [ -z "$PT_R1A" ] && [ "$(date -u +%s)" -ge $((T_DISP + PT_T6)) ] && pt_poll
+  case "$PT_R1A" in boot0) return 0 ;; '') return 2 ;; *) return 1 ;; esac
+}
+# pt_bootid: a boot id read of the return checks (RTJ_BOOT); in panic mode it is a pt_poll, so that it
+# too can be the first poll at or after the deadline; without --panic-step 18f's rtj_bootv
+pt_bootid() { if [ -n "$PSTEP" ]; then pt_poll; [ -n "$RTJ_BOOT" ]; else rtj_bootv; fi; }
 # (fix1, finding 4) pt_seen_back: the 4.9 return, first sighting: the transport online, a readable
 # boot id other than BOOT0, sys.boot_completed 1 and kernel 4.9.*; T_BACK = the PC UTC when all of
 # them were seen (once). PT_NEWBOOT=1 once a new 4.9 boot id answered at all; (fix2) PT_SAME=1 when
 # the LATEST poll saw BOOT0 answering (the transport only dropped: the 18f checks below decide).
 # (fix2, finding 3) T_BACK comes only from here: a poll that saw all of them.
-# (fix5, item 2) PT_B0T: the PC UTC of the latest poll that read BOOT0 as the boot id, kept while later
-# polls only lose the transport or read no boot id, cleared by a poll that reads another boot id. The
-# deadline decision (pt_dl_note) takes row 1a from it: a lost transport alone never turns a BOOT0
-# sighting into the force-restart step. (fix5, item 3) PT_FBACK=1: the row 1a follow saw the return.
-T_BACK=; T_BACK_BOOT=; PT_NEWBOOT=0; PT_SAME=0; PT_NOTED=; PT_ROW1A=0; PT_B0T=; PT_FBACK=0
+# (fix6) A BOOT0 sighting here steers the flow (PT_SAME); for row 1a it counts only through
+# pt_r1a_take (the first poll at or after the deadline; the fix5 PT_B0T, an earlier sighting kept for
+# the deadline, is gone). (fix5, item 3) PT_FBACK=1: the row 1a
+# follow saw the return. PT_DLTAIL: the end of pt_dl_note's A10.4 line on a path that exits.
+T_BACK=; T_BACK_BOOT=; PT_NEWBOOT=0; PT_SAME=0; PT_NOTED=; PT_ROW1A=0; PT_FBACK=0
+PT_DLTAIL="this tool keeps waiting for the return and restores RECOVERY after it (else restore-after-hang.sh; Download Mode per the run sheet)"
 pt_seen_back() {
   [ -z "$T_BACK" ] || return 0
   PT_SAME=0
-  online 5 || return 1
-  rtj_bootv || return 1
-  [ "$RTJ_BOOT" = "$BOOT0" ] && { PT_SAME=1; PT_B0T=$(date -u +%s); return 1; }
-  PT_B0T=
+  pt_poll	# (fix6) the first poll at or after T_disp + 6 min also decides row 1a (pt_r1a_take)
+  case $PT_PC in none|noid) return 1 ;; boot0) PT_SAME=1; return 1 ;; esac
   PT_NEWBOOT=1
   local b=$RTJ_BOOT
   rtj_q 10 shell getprop sys.boot_completed && [ "$RTJ_Q" = 1 ] || return 1
@@ -728,10 +784,9 @@ pt_a103_dl() {
 # pt_dl_note: (fix2, findings 2, 3) the deadline decision, made once the run's deadline has passed,
 # from a fresh poll and the first-seen return time against the deadline (never from the order of
 # the polls): back by then (T_back <= deadline): nothing; first seen after it: the late return, at
-# once; 4.9 still answering with BOOT0 at the latest poll: A10.3 row 1a, NO force restart
-# (PT_ROW1A=1: the capture is stopped and the run goes to the fenced handoff); (fix5, item 2) also when
-# the latest poll that read a boot id read BOOT0 and the polls since only lost the transport
-# (PT_B0T); otherwise the A10.4 force-restart step. Said once.
+# once; (fix6) A10.3 row 1a decided by pt_row1a (its one poll at or after T_disp + 6 min, called here
+# too): NO force restart (PT_ROW1A=1: the capture is stopped and the run goes to the fenced handoff);
+# otherwise (not row 1a, or the row 1a deadline still ahead) the A10.4 force-restart step. Said once.
 pt_dl_note() {
   [ -z "$PT_NOTED" ] || return 0
   pt_a103_dl
@@ -743,17 +798,8 @@ pt_dl_note() {
     log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)): first seen back at $(date -u -d "@$T_BACK" +%H:%M:%SZ), after it (scored as not back by the deadline). No force restart: the phone is back; this tool restores RECOVERY"
     return 0
   fi
-  if [ "$PT_SAME" = 1 ]; then
-    PT_ROW1A=1
-    log "A10.3 row 1a: 4.9 still answers with boot $BOOT0 (the boot before the request) at $PT_DLWHAT: NO force restart; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
-    return 0
-  fi
-  if [ -n "$PT_B0T" ]; then
-    PT_ROW1A=1
-    log "A10.3 row 1a: 4.9 last answered with boot $BOOT0 (the boot before the request) at $(date -u -d "@$PT_B0T" +%H:%M:%SZ), no other boot id since; the latest poll lost the transport, which alone never leads to a force restart: NO force restart at $PT_DLWHAT; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
-    return 0
-  fi
-  log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go: \"hold Power + Volume Down; release as soon as the screen goes black\" (fix3: A0 run-sheet rule); this tool keeps waiting for the return and restores RECOVERY after it (else restore-after-hang.sh; Download Mode per the run sheet)"
+  pt_row1a && return 0
+  log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go: \"hold Power + Volume Down; release as soon as the screen goes black\" (fix3: A0 run-sheet rule); $PT_DLTAIL"
 }
 # (panic r8 A9.3) after every return to 4.9 (last_kmsg and pmsg are already saved): battery status,
 # the RTC alarm state (/proc/driver/rtc alarm_IRQ, alrm_pending; (fix2) the alarm's time and date),
@@ -906,9 +952,10 @@ SDL=$((CAPT0 + SECS + CAP_MARGIN + 2 * CAP_GRACE + 15))
 if [ -n "$PSTEP" ]; then
   # (fix1, finding 4) the return is polled during the capture too (every 10 s): its first sighting
   # is T_back, and a deadline that passes without it prints the A10.4 step at once
-  PNEXT=0
+  # (fix6) and once more as soon as the row 1a deadline (T_disp + 6 min) has come, not up to 10 s later
+  PNEXT=0; R1A_S=$((SECONDS + T_DISP + PT_T6 - $(date -u +%s)))
   while [ -n "$SUP" ] && kill -0 "$SUP" 2>/dev/null && [ "$SECONDS" -lt "$SDL" ] && [ -z "$STOPSIG" ]; do
-    if [ "$SECONDS" -ge "$PNEXT" ]; then PNEXT=$((SECONDS + 10)); pt_seen_back; pt_dl_note; fi
+    if [ "$SECONDS" -ge "$PNEXT" ] || { [ -z "$PT_R1A" ] && [ "$SECONDS" -ge "$R1A_S" ]; }; then PNEXT=$((SECONDS + 10)); pt_seen_back; pt_row1a; pt_dl_note; fi
     [ "$PT_ROW1A" = 1 ] && break
     sleep 0.2 & wait $!
   done
@@ -990,7 +1037,7 @@ if [ -n "$PSTEP" ]; then
   while :; do
     pt_a103_dl; PDL=$((SECONDS + PT_DL + 60 - $(date -u +%s))); [ "$PDL" -le "$DL" ] || DL=$PDL
     [ "$SECONDS" -lt "$DL" ] || break
-    pt_seen_back; pt_dl_note	# (fix2) the deadline decision from the first-seen time, whichever came first
+    pt_seen_back; pt_row1a; pt_dl_note	# (fix2) the deadline decision from the first-seen time, whichever came first; (fix6) row 1a: pt_row1a
     [ -n "$T_BACK" ] && { back=1; break; }
     [ "$PT_SAME" = 1 ] && { back=1; break; }
     sleep 1 & wait $!
@@ -1005,9 +1052,10 @@ while :; do
   sleep 1 & wait $!
 done
 fi
-# (fix5, item 2) after a row 1a decision (4.9 last answered with BOOT0) the run stays row 1a: the fenced
-# handoff decides, it is not scored "not back"
-[ "$back" = 1 ] || { [ -n "$PSTEP" ] && { if [ "$PT_ROW1A" = 1 ] && [ -n "$PT_B0T" ]; then pt_fact "$PF" still_boot0 1; pt_fact "$PF" t_still "$PT_B0T"; log "panic: A10.3 row 1a (4.9 last answered with boot $BOOT0 at $(date -u -d "@$PT_B0T" +%H:%M:%SZ)): not scored as not back; the fenced handoff decides (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
+# (fix5, item 2) after a row 1a decision the run stays row 1a: the fenced handoff decides, it is not
+# scored "not back"; (fix6) the decision is pt_row1a's (recorded at T_disp + 6 min, or made now if the
+# deadline passed after the last poll), never an earlier sighting
+[ "$back" = 1 ] || { [ -n "$PSTEP" ] && { if pt_row1a; then log "panic: A10.3 row 1a (4.9 answered with boot $BOOT0 at the poll of $(date -u -d "@$PT_R1AT" +%H:%M:%SZ)): not scored as not back; the fenced handoff decides (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
   else pt_fact "$PF" back 0; pt_fact "$PF" t_unseen "$(date -u +%s)"; fi; }; log "PHONE DID NOT RETURN (hang?)"; exit 3; }
 # (fix5, item 3) the return checks run once more (panic mode, once) when the row 1a follow after BOOT0
 # answering again saw the late reboot's return
@@ -1023,26 +1071,30 @@ kernel; K1=$KERNEL
 log "kernel $K1"
 
 # (fix5, item 4) panic mode: the boot id right before and right after each evidence pull (E2, E7)
-[ -n "$PSTEP" ] && { rtj_bootv; PT_EB0=$RTJ_BOOT; }
+[ -n "$PSTEP" ] && { pt_bootid; PT_EB0=$RTJ_BOOT; }
 ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$D/first-return-pmsg.bin"; E2RC=$?
 # (panic r8 A9.3, A10.1) E7 next to E2, before anything else that could reboot; (fix1, finding 10)
 # each checked whole against the phone's own sha256 (a failed or partial transfer: not evidence)
 if [ -n "$PSTEP" ]; then
   # (fix2, finding 8) a transfer command that failed disqualifies its output, whatever its hash
   if [ "$E2RC" = 0 ] && pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$D/first-return-pmsg.bin"; then pt_fact "$PF" e2_xfer ok; else pt_fact "$PF" e2_xfer fail; log "E2: the pmsg transfer is not whole (INCONCLUSIVE evidence)"; fi
-  rtj_bootv; PT_EB1=$RTJ_BOOT; pt_evboot e2 "$PT_EB0" "$PT_EB1"
+  pt_bootid; PT_EB1=$RTJ_BOOT; pt_evboot e2 "$PT_EB0" "$PT_EB1"
   if ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$D/panic/last_kmsg-after.bin" 2>/dev/null && pt_xcheck /proc/last_kmsg "$D/panic/last_kmsg-after.bin"; then pt_fact "$PF" e7_xfer ok
   else pt_fact "$PF" e7_xfer fail; log "E7: the last_kmsg transfer is not whole (INCONCLUSIVE evidence)"; fi
-  rtj_bootv; pt_evboot e7 "$PT_EB1" "$RTJ_BOOT"
+  pt_bootid; pt_evboot e7 "$PT_EB1" "$RTJ_BOOT"
 fi
 ab 30 shell "su -c 'cat /proc/reset_reason 2>/dev/null; tr \" \" \"\\n\" < /proc/cmdline | grep -i rst_stat'" > "$D/reset-reason.txt"
 BOOT1=
-for try in 1 2 3; do rtj_bootv; BOOT1=$RTJ_BOOT; [[ $BOOT1 =~ $BOOTID_RE ]] && break; sleep 5 & wait $!; done
+for try in 1 2 3; do pt_bootid; BOOT1=$RTJ_BOOT; [[ $BOOT1 =~ $BOOTID_RE ]] && break; sleep 5 & wait $!; done
 [ -n "$PSTEP" ] && pt_fact "$PF" back unknown	# until a new 4.9 boot is confirmed below
 if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable ('$BOOT1'): whether the trial ran is unknown"
+  PT_U0=$UNCERTAIN; UNCERTAIN=1
+  # (fix6, item 2) panic mode: an answer without a boot id is no BOOT0 answer; the row 1a decision is
+  # still pt_row1a's, at T_disp + 6 min (the follow), and a late return seen in the follow is checked
+  [ -n "$PSTEP" ] && pt_follow_6min
+  if [ "$PT_FBACK" = 1 ] && [ "$RPASS" = 1 ]; then pt_follow_back "$PT_U0"; continue; fi
   log "RECOVERY STILL ARMED: a new boot cannot be confirmed, so RECOVERY is not restored from here (run sheet)"
-  UNCERTAIN=1
   exit 3
 elif [ "$BOOT0" = "$BOOT1" ]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id did not change (before $BOOT0, after $BOOT1): the trial did not run, and the reboot request may still be pending"
@@ -1064,7 +1116,7 @@ if [ -n "$PSTEP" ]; then
   # sighting of another boot than this one leaves the return time unresolved
   # (fix2, finding 3) T_back only from a poll that saw the new boot id, sys.boot_completed 1 and 4.9:
   # a fresh one now if none did (never the time of this line); none at all: not back on Lineage
-  if [ -z "$T_BACK" ]; then pt_seen_back; pt_dl_note; fi
+  if [ -z "$T_BACK" ]; then pt_seen_back; pt_row1a; pt_dl_note; fi
   if [ -z "$T_BACK" ]; then
     pt_fact "$PF" back 0; pt_fact "$PF" t_unseen "$(date -u +%s)"
     log "panic: boot $BOOT1 was never seen with sys.boot_completed 1 on 4.9: not back on Lineage (A10.3: no return time)"

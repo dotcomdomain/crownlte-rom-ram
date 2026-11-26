@@ -338,12 +338,13 @@ mut rt-panic-no-reserve $R 's#^  pt_reserve "\$PT_NONCE" "\$EXPH" "\$PSTEP" || {
 mut rt-panic-no-postflash-boot $R 's#^if \[ -n "\$PSTEP" \] \&\& ! pt_bootpin "\$BOOT0"; then#if false; then#'
 mut rt-panic-postflash-boot-uncertain $R '/SERIES STOP: BOOT is not verified as the daily image after the flash/{n;s#^  exit 1$#  UNCERTAIN=1; exit 3#}'
 mut rt-panic-no-exit7 $R 's#^    \[ "\$vr" = 0 \] \&\& \[ "\$pbad" = 1 \] \&\& {#    false \&\& {#'
-mut rt-panic-no-capture-poll $R 's#^    if \[ "\$SECONDS" -ge "\$PNEXT" \]; then PNEXT=\$((SECONDS + 10)); pt_seen_back; pt_dl_note; fi$#    :#'
-mut rt-panic-tback-fallback $R 's#^  if \[ -z "\$T_BACK" \]; then pt_seen_back; pt_dl_note; fi$#  if [ -z "$T_BACK" ]; then T_BACK=$(date -u +%s); T_BACK_BOOT=$BOOT1; fi#'
+mut rt-panic-no-capture-poll $R 's#^    if \[ "\$SECONDS" -ge "\$PNEXT" \] || { \[ -z "\$PT_R1A" \] \&\& \[ "\$SECONDS" -ge "\$R1A_S" \]; }; then PNEXT=\$((SECONDS + 10)); pt_seen_back; pt_row1a; pt_dl_note; fi$#    :#'
+mut rt6-capture-r1a-late $R 's#^    if \[ "\$SECONDS" -ge "\$PNEXT" \] || { \[ -z "\$PT_R1A" \] \&\& \[ "\$SECONDS" -ge "\$R1A_S" \]; }; then#    if [ "$SECONDS" -ge "$PNEXT" ]; then#'
+mut rt-panic-tback-fallback $R 's#^  if \[ -z "\$T_BACK" \]; then pt_seen_back; pt_row1a; pt_dl_note; fi$#  if [ -z "$T_BACK" ]; then T_BACK=$(date -u +%s); T_BACK_BOOT=$BOOT1; fi#'
 mut rt-panic-unseen-unrecorded $R 's#^    pt_fact "\$PF" back 0; pt_fact "\$PF" t_unseen "\$(date -u +%s)"$#    pt_fact "$PF" back 0#'
 # (fix2, findings 2, 3) the deadline decision
 mut rt-panic-dl-order $R 's#^  \[ -z "\$PT_NOTED" \] || return 0$#  [ -z "$T_BACK" ] \&\& [ -z "$PT_NOTED" ] || return 0#'
-mut rt-panic-row1a-force $R 's#^  if \[ "\$PT_SAME" = 1 \]; then$#  if false; then#'
+mut rt-panic-row1a-force $R 's#^  pt_row1a \&\& return 0$#  :#'
 mut rt-panic-row1a-no-stop $R 's#^    \[ "\$PT_ROW1A" = 1 \] \&\& break$#    :#'
 mut rt-panic-no-dl-note $R 's#^pt_dl_note() {$#pt_dl_note() { return 0;#'
 mut rt-panic-dl-no-twrite $R 's#^  if \[ -n "\$tw" \] \&\& \[ "\$cancel" = 0 \]; then PT_DL=#  if false; then PT_DL=#'
@@ -353,7 +354,7 @@ mut rt-panic-e2rc-ignored $R 's#^  if \[ "\$E2RC" = 0 \] \&\& pt_xcheck#  if pt_
 mut rt-panic-alarm-date-unrecorded $R 's#; pt_fact "\$af" rtc_alrm_date "\${dt:-unreadable}"##'
 mut rt-panic-record-no-after $R 's#pt_record "\$PT_NONCE" "\$PSTEP" "\$EXPH" "\$prt" "\$prc" "\$pah" "\$PT_DIRABS"#pt_record "$PT_NONCE" "$PSTEP" "$EXPH" "$prt" "$prc" "-" "$PT_DIRABS"#'
 mut rt-panic-evid-boot-unrecorded $R 's#^  if rtj_bootv; then pt_fact "\$PF" boot_evid_end "\$RTJ_BOOT";#  if false; then :;#'
-mut rt-panic-no-tstill $R 's#pt_fact "\$PF" still_boot0 1; pt_fact "\$PF" t_still "\$ts"#pt_fact "$PF" still_boot0 1#'
+mut rt-panic-no-tstill $R 's#pt_fact "\$PF" still_boot0 1; pt_fact "\$PF" t_still "\$PT_R1AT"#pt_fact "$PF" still_boot0 1#'
 mut rt-panic-sameboot-no-follow $R 's#^  \[ -n "\$PSTEP" \] \&\& pt_follow_6min\t\# (fix1) A10.3 row 1a, as on the other paths that stay on BOOT0#  :#'
 mut rt-panic-usb-old $R "s#rtj_q 30 shell \"su -c '\\\$(pt_usb_sh)'\" ||#rtj_q 30 shell \"su -c 'ls /sys/bus/usb/drivers/usb-storage /sys/bus/usb/drivers/uas 2>/dev/null; echo @usbok'\" ||#"
 # ---- (fix1) restore-after-hang.sh --status --panic: the fenced closure ----
@@ -370,10 +371,8 @@ mut rt-panic-no-follow-refused $R 's#^  \[ -n "\$PSTEP" \] \&\& \[ "\$PT_REQ" = 
 mut rt-panic-no-wait-extension $R 's#^    pt_a103_dl; PDL=\$((SECONDS + PT_DL + 60 - \$(date -u +%s))); \[ "\$PDL" -le "\$DL" \] || DL=\$PDL$#    :#'
 mut rt-panic-back0-unrecorded $R 's#^  else pt_fact "\$PF" back 0; pt_fact "\$PF" t_unseen "\$(date -u +%s)"; fi; }; #  else :; fi; }; #'
 # ---- (fix5) Sol harness R3: items 2-4 ----
-mut rt-panic-b0t-unset $R 's#{ PT_SAME=1; PT_B0T=\$(date -u +%s); return 1; }#{ PT_SAME=1; return 1; }#'
-mut rt-panic-b0t-row1a-off $R 's#^  if \[ -n "\$PT_B0T" \]; then$#  if false; then#'
-mut rt-panic-b0t-not-cleared $R 's#^  PT_B0T=$#  :#'
-mut rt-panic-row1a-gone-back0 $R 's#if \[ "\$PT_ROW1A" = 1 \] \&\& \[ -n "\$PT_B0T" \]; then pt_fact "\$PF" still_boot0 1;#if false; then pt_fact "$PF" still_boot0 1;#'
+# (fix6: the fix5 PT_B0T mutants rt-panic-b0t-unset, -b0t-row1a-off, -b0t-not-cleared and
+# rt-panic-row1a-gone-back0 are gone with their lines; see the fix6 mutants)
 mut rt-panic-follow-no-poll $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_seen_back$#    :#'
 mut rt-panic-follow-back-ignored $R 's#^    if \[ -n "\$T_BACK" \] \&\& \[ "\$T_BACK_BOOT" != "\$BOOT0" \]; then$#    if false; then#'
 mut rt-panic-follow-back-c-exit $R 's#^    \[ "\$PT_FBACK" = 1 \] || {#    false || {#'
@@ -382,10 +381,28 @@ mut rt-panic-follow-back-d-exit $R 's#if \[ "\$PT_FBACK" = 1 \] \&\& \[ "\$RPASS
 mut rt-panic-follow-back-uncertain $R 's#^  UNCERTAIN=\$1; CRIT=return; REQ=1$#  UNCERTAIN=1; CRIT=return; REQ=1#'
 mut rt-panic-follow-back-grace $R 's#^\[ "\$PT_FBACK" = 1 \] \&\& { gone=1; DL=\$SECONDS; }$#:#'
 mut rt-panic-follow-refused-unscored $R 's#^  \[ "\$PT_FBACK" = 1 \] \&\& { pt_fact "\$PF" back unknown;#  false \&\& { pt_fact "$PF" back unknown;#'
-mut rt-panic-evboot-pre-missing $R 's#^\[ -n "\$PSTEP" \] \&\& { rtj_bootv; PT_EB0=\$RTJ_BOOT; }$#PT_EB0=#'
-mut rt-panic-evboot-e2-post-missing $R 's#^  rtj_bootv; PT_EB1=\$RTJ_BOOT; pt_evboot e2#  PT_EB1=$PT_EB0; pt_evboot e2#'
-mut rt-panic-evboot-e7-post-missing $R 's#^  rtj_bootv; pt_evboot e7 "\$PT_EB1" "\$RTJ_BOOT"$#  pt_evboot e7 "$PT_EB1" "$PT_EB1"#'
+mut rt-panic-evboot-pre-missing $R 's#^\[ -n "\$PSTEP" \] \&\& { pt_bootid; PT_EB0=\$RTJ_BOOT; }$#PT_EB0=#'
+mut rt-panic-evboot-e2-post-missing $R 's#^  pt_bootid; PT_EB1=\$RTJ_BOOT; pt_evboot e2#  PT_EB1=$PT_EB0; pt_evboot e2#'
+mut rt-panic-evboot-e7-post-missing $R 's#^  pt_bootid; pt_evboot e7 "\$PT_EB1" "\$RTJ_BOOT"$#  pt_evboot e7 "$PT_EB1" "$PT_EB1"#'
 mut rt-panic-evboot-any $R 's#^  if \[\[ \$2 =~ \$BOOTID_RE \]\] \&\& \[ "\$2" = "\$3" \]; then#  if [[ $2 =~ $BOOTID_RE ]]; then#'
+
+# ---- (fix6) Sol harness R4: the one row 1a decision (pt_poll, pt_r1a_take, pt_row1a) and the closure ----
+mut rt6-r1a-early $R 's#^  \[ -z "\$PT_R1A" \] \&\& \[ "\$PT_PT" -ge \$((T_DISP + PT_T6)) \] || return 0$#  [ -z "$PT_R1A" ] || return 0#'
+mut rt6-r1a-last-wins $R 's#^  \[ -z "\$PT_R1A" \] \&\& \[ "\$PT_PT" -ge \$((T_DISP + PT_T6)) \] || return 0$#  [ "$PT_PT" -ge $((T_DISP + PT_T6)) ] || return 0#'
+mut rt6-r1a-none-is-b0 $R 's#^  if \[ "\$up" = 1 \]; then PT_PC=none$#  if [ "$up" = 1 ]; then PT_PC=boot0#'
+mut rt6-r1a-noid-is-b0 $R 's#^  elif ! rtj_bootv; then PT_PC=noid$#  elif ! rtj_bootv; then PT_PC=boot0#'
+mut rt6-seen-back-no-decide $R 's#^  pt_poll\t\# (fix6) the first poll at or after T_disp + 6 min also decides row 1a (pt_r1a_take)$#  T_DISP0=$T_DISP; T_DISP=9999999999; pt_poll; T_DISP=$T_DISP0#'
+mut rt6-bootid-plain $R 's#^pt_bootid() { if \[ -n "\$PSTEP" \]; then pt_poll; \[ -n "\$RTJ_BOOT" \]; else rtj_bootv; fi; }$#pt_bootid() { rtj_bootv; }#'
+mut rt6-follow-no-a104 $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_dl_note$#    :#'
+mut rt6-exit-row1a-off $R 's#^\[ "\$back" = 1 \] || { \[ -n "\$PSTEP" \] \&\& { if pt_row1a; then#[ "$back" = 1 ] || { [ -n "$PSTEP" ] \&\& { if false; then#'
+mut rt6-unread-no-follow $R 's#^  \[ -n "\$PSTEP" \] \&\& pt_follow_6min$#  :#'
+mut rt6-unread-follow-back-ignored $R '/the 4.9 boot id after the return is unreadable/,/^elif/s#if \[ "\$PT_FBACK" = 1 \] \&\& \[ "\$RPASS" = 1 \]; then#if false; then#'
+mut rah6-refuse-files-off $H 's#^    \[ -e "\$PDIR/panic/\$f" \] \&\& { log "status: refused:#    false \&\& { log "status: refused:#'
+mut rah6-refuse-closure-off $H "s#^  if grep -qx 'closure=ok' \"\\\$PF\" 2>/dev/null; then#  if false; then#"
+mut rah6-cbind-any $H 's#^  if \[\[ \$2 =~ \$RTJ_BOOTID_RE \]\] \&\& \[ "\$2" = "\$CB" \] \&\& \[ "\$3" = "\$CB" \]; then#  if true; then#'
+mut rah6-cbind-before-only $H 's# \&\& \[ "\$2" = "\$CB" \] \&\& \[ "\$3" = "\$CB" \]; then# \&\& [ "$2" = "$CB" ]; then#'
+mut rah6-lk-no-after-read $H 's#^    rtj_bootv; cb1=\$RTJ_BOOT; rah_cbind lk "\$cb0" "\$cb1"$#    cb1=$cb0; rah_cbind lk "$cb0" "$cb1"#'
+mut rah6-pmsg-no-after-read $H 's#^    rtj_bootv; rah_cbind pmsg "\$cb1" "\$RTJ_BOOT"$#    rah_cbind pmsg "$cb1" "$cb1"#'
 
 mut rt-panic-no-lastkmsg $R 's#^  if ab 120 shell "su -c .cat /proc/last_kmsg." > "\$D/panic/last_kmsg-after.bin" 2>/dev/null \&\& #  if #'
 mut rt-panic-e7-wrong-id $R 's#window "\$D/panic/last_kmsg-after.bin" "\$NR"#window "$D/panic/last_kmsg-after.bin" "$NF"#'

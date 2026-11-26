@@ -192,14 +192,14 @@ mut s-after-keys-no-battery $S 's#^my @AFTER_KEYS = qw(battery #my @AFTER_KEYS =
 mut s-e2-unbound-ok $S 's#^my \$e2bound = .*;$#my $e2bound = 1;#'
 mut s-e7-unbound-ok $S 's#^my \$e7bound = .*;$#my $e7bound = 1;#'
 mut s-e2bound-unused $S "s#if (\$e2xfer eq 'ok' \&\& \$e2bound \&\& defined#if (\$e2xfer eq 'ok' \&\& defined#"
-mut s-e7bound-unused $S "s#(\$F{e7_xfer} // '') eq 'ok' \&\& \$e7bound);#(\$F{e7_xfer} // '') eq 'ok');#"
-mut s-bound-any-boot $S "s#^my \$e2bound = \$r1a || (\$b1f ne '' \&\& (\$F{e2_boot} // '') eq \$b1f);#my \$e2bound = \$r1a || ((\$F{e2_boot} // '') ne 'mismatch');#"
-mut s-bound-empty-boot1 $S "s#^my \$e2bound = \$r1a || (\$b1f ne '' \&\& #my \$e2bound = \$r1a || (#"
-mut s-bound-r1a-too $S 's#^my \$e2bound = \$r1a || #my $e2bound = #'
+mut s-e7bound-unused $S "s#// '') eq 'ok' \&\& \$e7bound;#// '') eq 'ok';#"
+mut s-bound-any-boot $S "s#: (\$b1f ne '' \&\& (\$F{e2_boot} // '') eq \$b1f);#: ((\$F{e2_boot} // '') ne 'mismatch');#"
+mut s-bound-empty-boot1 $S "s#: (\$b1f ne '' \&\& (\$F{e2_boot}#: ((\$F{e2_boot}#"
+mut s-bound-r1a-too $S "s#^my \$e2bound = \$r1a ? (\$closure_ok \&\& (\$C{pmsg_boot} // '') eq \$cboot)#my \$e2bound = \$r1a ? (\$b1f ne '' \&\& (\$F{e2_boot} // '') eq \$b1f)#"
 mut s-after-missing-equal $S 's#^\treturn \$miss ? undef : 1;#\treturn 1;#'
 mut s-closure-any $S "s#^my \$closure_ok = (\$C{closure} // '') eq 'ok' \&\& #my \$closure_ok = 1 || #"
-mut s-closure-boot-unchecked $S "s# \&\& (\$C{boot} // '') eq \$R{daily};#;#"
-mut s-1a-no-advance $S 's#^\tif (\$entry || \$trial_lines) {#\tif (0) {#'
+mut s-closure-boot-unchecked $S "s# \&\& (\$C{boot} // '') eq \$R{daily} \&\&\$# \&\&#"
+mut s-1a-no-advance $S 's#^	} elsif ($entry || $trial_lines) {#	} elsif (0) {#'
 mut s-1a-handoff-any $S "s#^\t} elsif (\$w14 \&\& (\$E{handoff_only} // '') eq '1' \&\& #\t} elsif (\$w14 \&\& #"
 mut s-tstill-ignored $S 's#^\t\treturn .no. if defined \$tstill \&\& \$dl <= \$tstill;#\t\t1;#'
 mut s-closure-time-ignored $S 's#return .yes. if \$closure_ok \&\& defined \$tclos \&\& \$tclos <= \$dl;#return "yes" if $closure_ok;#'
@@ -245,6 +245,18 @@ mut t-root-unchecked $T 's#ident \&\& \[ "\$IB" = "\$B" \] \&\& \[ "\$IN" = "\$N
 # (fix3, item 4) the P0x prompt in the owner's A0 run-sheet words
 mut t-p0x-prompt-old $T 's#Give the owner the go now: \\"hold Power + Volume Down; release as soon as the screen goes black\\". At the press#Give the owner the go now; at the press#'
 mut t-kernel-unchecked $T 's#^\[\[ \$IK == 6.12.\* \]\] || {#true || {#'
+# ---- (fix6) panic-score.pl: row 1a only from the deadline poll; the closure's evidence on its boot; a
+# recorded evidence boot mismatch never a PASS ----
+mut s6-1a-early-ok $S 's#^\tmy \$atdl = defined \$tstill \&\& \$tstill >= \$tdisp + \$T6;$#\tmy $atdl = 1;#'
+mut s6-1a-any-tstill $S 's#^\tmy \$atdl = defined \$tstill \&\& \$tstill >= \$tdisp + \$T6;$#\tmy $atdl = defined $tstill \&\& $tstill >= $tdisp;#'
+mut s6-1a-gt $S 's#\$tstill >= \$tdisp + \$T6;$#$tstill > $tdisp + $T6;#'
+mut s6-closure-noboot-ok $S "s#^\t\$cboot ne '' \&\& \$cboot ne 'mismatch';\$#\t1;#"
+mut s6-closure-mismatch-boot-ok $S "s#^\t\$cboot ne '' \&\& \$cboot ne 'mismatch';\$#\t\$cboot ne '';#"
+mut s6-r1a-lk-unbound-ok $S "s#(\$closure_ok \&\& (\$C{lk_boot} // '') eq \$cboot)#(\$closure_ok)#"
+mut s6-r1a-pmsg-unbound-ok $S "s#(\$closure_ok \&\& (\$C{pmsg_boot} // '') eq \$cboot)#(\$closure_ok)#"
+mut s6-evmis-off $S "s#^if (\$verdict eq 'PASS' \&\& @evmis) {.*\$#1;#"
+mut s6-evmis-xfer-only-boot $S 's# if defined \$ef->{"\${k}_boot"} || defined \$ef->{"\${k}_xfer"};$# if defined $ef->{"${k}_boot"};#'
+
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '
 	d="$1/$2"; RT_STOP_AT_FAIL=1 timeout "$3" bash "$d/panic-harness-test.sh" "$d" "$d/tw" > "$d/test.log" 2>&1; rc=$?

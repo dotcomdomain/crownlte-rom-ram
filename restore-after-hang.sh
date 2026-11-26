@@ -87,6 +87,8 @@ case "${1:-}" in
 # in its own call); then /proc/last_kmsg and the pmsg are saved whole (sha256 on both sides) as
 # panic/last_kmsg-handoff.bin and panic/pmsg-handoff.bin (once; never overwritten), the E7 window
 # goes to panic/e7-handoff.txt, and panic/closure.txt records the closure for panic-score.pl.
+# (fix6) Once per run: refused when a closure is recorded or its evidence exists; each evidence read
+# is bound to the closure's boot (closure_boot; lk_boot, pmsg_boot: the boot id before and after it).
 # Reads only on the phone, like --status; it writes only into <trial dir>/panic on the PC.
 --status) STATUS=1
 	if [ $# = 3 ] && [ "$2" = --panic ]; then PDIR=$3; elif [ $# != 1 ]; then log "$USAGE"; exit 3; fi ;;
@@ -106,7 +108,20 @@ if [ -n "$PDIR" ]; then
   PRID=$(sed -n 's/^reboot_id=\([A-Za-z0-9_]\{1,64\}\)\r\{0,1\}$/\1/p' "$PDIR/panic/facts.txt" 2>/dev/null | tail -1)
   PC0=$(sed -n 's/^c0=\([0-9]\{1,\}\)\r\{0,1\}$/\1/p' "$PDIR/panic/facts.txt" 2>/dev/null | tail -1)
   [ -n "$PT_DAILY" ] && [ -n "$PRID" ] && [ -d "$PDIR/panic" ] || { log "status: refused: $PDIR/panic has no run record (daily, reboot_id)"; exit 3; }
+  # (fix6, item 3) a closure is recorded once: a run that recorded "closure ok", or left any closure
+  # evidence file, is never closed again (no new stamp over retained evidence). A closure that ended
+  # "not-clear" (nothing collected) may be run again
+  for f in last_kmsg-handoff.bin pmsg-handoff.bin e7-handoff.txt; do
+    [ -e "$PDIR/panic/$f" ] && { log "status: refused: $PDIR/panic/$f exists: this run's closure evidence is recorded already and is never restamped (to close again, move panic/closure.txt and the *-handoff files aside by hand first)"; exit 3; }
+  done
+  if grep -qx 'closure=ok' "$PF" 2>/dev/null; then log "status: refused: $PF records a closure already: never restamped (to close again, move it and the *-handoff files aside by hand first)"; exit 3; fi
 fi
+# (fix6, item 3) rah_cbind <lk|pmsg> <boot id before the read> <boot id after it>: <key>_boot = CB (the
+# boot the closure verified RECOVERY and BOOT on) when both reads are CB, else "mismatch"
+rah_cbind() {
+  if [[ $2 =~ $RTJ_BOOTID_RE ]] && [ "$2" = "$CB" ] && [ "$3" = "$CB" ]; then pt_fact "$PF" "$1_boot" "$CB"
+  else pt_fact "$PF" "$1_boot" mismatch; log "panic: the boot id was '${2:-unreadable}' before and '${3:-unreadable}' after the $1 read, not the closure's boot $CB: not closure evidence"; fi
+}
 ab() { rtj_adb "$@"; }
 # left <deadline> <cap>: the seconds a call may take before the deadline, at most <cap>
 left() { local r=$(($1 - SECONDS)); [ "$r" -gt "$2" ] && r=$2; echo "$r"; }
@@ -235,17 +250,20 @@ if [ -n "$STATUS" ]; then
       log "status: NOT clear: BOOT is not verified as the daily image ($PT_WHY): Download Mode and Odin daily-boot.tar (A10.4)"; exit 3
     fi
     log "BOOT $PT_BOOTV (the daily image, rt-op.sh bootsha)"
+    # (fix6, item 3) one closure per run, never restamped (checked at the start: rah_closure_once); each
+    # evidence read is bound to the boot the closure verified: the boot id right before and right after
+    # it must both be CB (lk_boot / pmsg_boot = CB, else "mismatch"; panic-score.pl takes only CB)
     pt_fact "$PF" t_closure "$(date -u +%s)"; pt_fact "$PF" closure_boot "$CB"; pt_fact "$PF" boot "$PT_BOOTV"
-    if [ -e "$PDIR/panic/last_kmsg-handoff.bin" ]; then
-      log "panic: $PDIR/panic/last_kmsg-handoff.bin exists already: kept (the first closure's evidence)"
-    elif ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$PDIR/panic/last_kmsg-handoff.bin" 2>/dev/null && pt_xcheck /proc/last_kmsg "$PDIR/panic/last_kmsg-handoff.bin"; then
+    rtj_bootv; cb0=$RTJ_BOOT
+    if ab 120 shell "su -c 'cat /proc/last_kmsg'" > "$PDIR/panic/last_kmsg-handoff.bin" 2>/dev/null && pt_xcheck /proc/last_kmsg "$PDIR/panic/last_kmsg-handoff.bin"; then
       pt_fact "$PF" lk_xfer ok
       perl "$TOOLS/panic-e7.pl" window "$PDIR/panic/last_kmsg-handoff.bin" "$PRID" "${PC0:--}" > "$PDIR/panic/e7-handoff.txt" 2>/dev/null
       log "E7 (closure window): $(grep -E '^(w[1-5]|passes|pattern|entry|handoff_only)=' "$PDIR/panic/e7-handoff.txt" | tr '\n' ' ')"
-    else pt_fact "$PF" lk_xfer fail; rm -f "$PDIR/panic/last_kmsg-handoff.bin"; log "panic: /proc/last_kmsg was not saved whole (removed: a closure on this boot may save it again)"; fi
-    if [ -e "$PDIR/panic/pmsg-handoff.bin" ]; then :
-    elif ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$PDIR/panic/pmsg-handoff.bin" && pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$PDIR/panic/pmsg-handoff.bin"; then pt_fact "$PF" pmsg_xfer ok
-    else pt_fact "$PF" pmsg_xfer fail; rm -f "$PDIR/panic/pmsg-handoff.bin"; fi
+    else pt_fact "$PF" lk_xfer fail; rm -f "$PDIR/panic/last_kmsg-handoff.bin"; log "panic: /proc/last_kmsg was not saved whole (removed; not evidence)"; fi
+    rtj_bootv; cb1=$RTJ_BOOT; rah_cbind lk "$cb0" "$cb1"
+    if ab 60 shell "su -c 'cat /sys/fs/pstore/pmsg-ramoops-0 2>/dev/null'" > "$PDIR/panic/pmsg-handoff.bin" && pt_xcheck /sys/fs/pstore/pmsg-ramoops-0 "$PDIR/panic/pmsg-handoff.bin"; then pt_fact "$PF" pmsg_xfer ok
+    else pt_fact "$PF" pmsg_xfer fail; rm -f "$PDIR/panic/pmsg-handoff.bin"; log "panic: the pmsg was not saved whole (removed; not evidence)"; fi
+    rtj_bootv; rah_cbind pmsg "$cb1" "$RTJ_BOOT"
     pt_fact "$PF" closure ok
     log "status: nothing open, RECOVERY the normal image, BOOT the daily image (panic closure recorded: perl panic-score.pl $PDIR)"; exit 0
   fi

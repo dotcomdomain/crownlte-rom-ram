@@ -9,7 +9,7 @@
 #   panic/facts.txt        run-trial.sh: step nonce reset t_disp boot0 request (refused|request)
 #                          rtj_fail still_boot0 t_still back t_back t_unseen boot_seen boot1
 #                          boot_evid_end e6 boot_after boot_flash final_pair final_boot boot_final
-#                          (fix5) e2_boot e7_boot
+#                          (fix5) e2_boot e7_boot (fix6) r1a_poll t_r1a
 #                          a93_pre c0 recovery_verified e2_xfer e7_xfer p0a_after p0a_nonce
 #   panic/run.txt          ledger (the ledger directory), daily (daily_boot_sha256)
 #   <ledger>/<nonce>       the durable intent and outcome lines of panic-trial.sh (A8.4)
@@ -19,7 +19,8 @@
 #   panic/e7.txt           panic-e7.pl window on panic/last_kmsg-after.bin
 #   first-return-pmsg.bin  E2 (the trial's console zone as 4.9 reads it)
 #   panic/closure.txt      restore-after-hang.sh --status --panic: the fenced closure (closure ok,
-#                          t_closure, boot, lk_xfer, pmsg_xfer); with it panic/e7-handoff.txt (the
+#                          t_closure, boot, lk_xfer, pmsg_xfer; (fix6) closure_boot, lk_boot,
+#                          pmsg_boot); with it panic/e7-handoff.txt (the
 #                          window of panic/last_kmsg-handoff.bin) and panic/pmsg-handoff.bin (E2)
 #   serial-ready.bin, serial-ready.at-stop.bin, panic/trial/binding.out   E1
 #   panic/after-checks.txt and panic/p0a-after-checks.txt   the A9.3 after-checks (P1, P4); (fix2)
@@ -37,6 +38,10 @@
 # agreed and is boot1); unbound they are missing evidence, so never a PASS or a FAIL item (INCONCLUSIVE);
 # a series-stop item (E6 read and not 0, arm exit
 # 92-94, BOOT not the daily image or unreadable at any check) turns a PASS into INCONCLUSIVE.
+# (fix6) Row 1a only from run-trial.sh's deadline poll (still_boot0=1 with t_still at or after
+# T_disp + 6 min); the closure's E7/E2 count only when read on the closure's boot (lk_boot, pmsg_boot =
+# closure_boot); and any recorded evidence boot mismatch (E2/E7 of the return, or of the closure) turns
+# a PASS into INCONCLUSIVE in every step (a FAIL comes only from evidence that is bound).
 use strict; use warnings;
 use Time::Local qw(timegm);
 use Digest::SHA qw(sha256_hex);
@@ -118,17 +123,28 @@ my $p4cancel = grep { $_->{out} eq 'errno' && $_->{why} eq 'p4 store returns' &&
 
 # ---- row 1a: the run never left boot BOOT0 by T_disp + 6 min; the evidence comes from the closure
 my $r1a = ($F{still_boot0} // '') eq '1';
-my $closure_ok = ($C{closure} // '') eq 'ok' && defined num($C{t_closure}) && ($R{daily} // '') =~ /^[0-9a-f]{64}$/ && ($C{boot} // '') eq $R{daily};
+# (fix6, item 3) the closure verified RECOVERY and BOOT on closure_boot; its evidence counts only when
+# read on that boot (lk_boot / pmsg_boot: the boot id before and after the read, both closure_boot)
+my $cboot = $C{closure_boot} // '';
+my $closure_ok = ($C{closure} // '') eq 'ok' && defined num($C{t_closure}) && ($R{daily} // '') =~ /^[0-9a-f]{64}$/ && ($C{boot} // '') eq $R{daily} &&
+	$cboot ne '' && $cboot ne 'mismatch';
 # ---- (fix5, item 4) the return evidence's boot: E2 and E7 count only when the boot id read right before
 # and right after each pull was one boot (run-trial.sh records it as e2_boot / e7_boot, "mismatch"
-# otherwise) and that boot is boot1, the return's boot; anything else is not evidence (row 1a: the
-# closure's evidence, bound by its own fence)
+# otherwise) and that boot is boot1, the return's boot; anything else is not evidence; (fix6) row 1a:
+# the closure's evidence, bound to closure_boot the same way
 my $b1f = $F{boot1} // '';
-my $e2bound = $r1a || ($b1f ne '' && ($F{e2_boot} // '') eq $b1f);
-my $e7bound = $r1a || ($b1f ne '' && ($F{e7_boot} // '') eq $b1f);
-for (['E2 (pmsg)', 'e2', $e2bound], ['E7 (last_kmsg)', 'e7', $e7bound]) {
+my $e2bound = $r1a ? ($closure_ok && ($C{pmsg_boot} // '') eq $cboot) : ($b1f ne '' && ($F{e2_boot} // '') eq $b1f);
+my $e7bound = $r1a ? ($closure_ok && ($C{lk_boot} // '') eq $cboot) : ($b1f ne '' && ($F{e7_boot} // '') eq $b1f);
+# (fix6, item 4) a recorded binding failure (a boot fact that is not the evidence's boot, or a transfer
+# recorded without its boot fact) is never a PASS, in every step
+my @evmis;
+my ($ef, $eb, $ew) = $r1a ? (\%C, $cboot, "the closure's boot") : (\%F, $b1f, "the return's boot");
+for ($r1a ? (['E2 (closure pmsg)', 'pmsg', $e2bound], ['E7 (closure last_kmsg)', 'lk', $e7bound]) : (['E2 (pmsg)', 'e2', $e2bound], ['E7 (last_kmsg)', 'e7', $e7bound])) {
 	my ($n, $k, $ok) = @$_;
-	push @note, "$n is not bound to the return's boot (pulled on " . ($F{"${k}_boot"} // 'an unrecorded boot') . ", the return's boot " . ($b1f eq '' ? 'unknown' : $b1f) . "): not evidence" if !$ok && ($F{"${k}_xfer"} // '') eq 'ok';
+	next if $ok;
+	my $on = $ef->{"${k}_boot"} // 'an unrecorded boot'; my $want = $eb eq '' ? 'unknown' : $eb;
+	push @evmis, "$n was not read on $ew (read on $on, $ew $want)" if defined $ef->{"${k}_boot"} || defined $ef->{"${k}_xfer"};
+	push @note, "$n is not bound to $ew (pulled on $on, $ew $want): not evidence" if ($ef->{"${k}_xfer"} // '') eq 'ok';
 }
 # ---- E2: accepted only from a whole transfer and with this boot's token ------------------------------
 my ($e2file, $e2xfer) = $r1a ? ("$P/pmsg-handoff.bin", ($C{pmsg_xfer} // '')) : ("$D/first-return-pmsg.bin", ($F{e2_xfer} // ''));
@@ -149,7 +165,7 @@ for my $f ("$D/serial-ready.bin", "$D/serial-ready.at-stop.bin", "$P/trial/bindi
 my $e1panic = ($e1 =~ /Kernel panic/) ? 1 : 0;
 # ---- E7: the return's window, or (row 1a) the closure's; only from a whole transfer -------------------
 my %E = $r1a ? facts("$P/e7-handoff.txt") : facts("$P/e7.txt");
-my $e7xfer = $r1a ? (($C{lk_xfer} // '') eq 'ok' && $closure_ok) : (($F{e7_xfer} // '') eq 'ok' && $e7bound);
+my $e7xfer = (($r1a ? $C{lk_xfer} : $F{e7_xfer}) // '') eq 'ok' && $e7bound;
 %E = () unless $e7xfer;
 my $e7have = ($E{w1} // '') ne '';
 my $w14 = $e7have && $E{w1} eq 'pass' && ($E{w2} // '') eq 'pass' && ($E{w3} // '') eq 'pass' && ($E{w4} // '') eq 'pass';
@@ -335,9 +351,13 @@ elsif ($r1a) {
 	# (fix1, finding 3) row 1a, decided by evidence after the fenced closure, never by a boot id change:
 	# a confirmed trial entry goes on to rows 2-9 against the original T_disp
 	# (fix2, finding 6) this pack's nonce in a whole E2 counts as a trial line even without the token
+	# (fix6, items 1, 2) only run-trial.sh's deadline poll records row 1a: t_still at or after T_disp + 6 min
+	my $atdl = defined $tstill && $tstill >= $tdisp + $T6;
 	my $trial_lines = ($e1 =~ /panic-test: pack \Q$nonce\E/) || $e2acc || ($nonce ne '' && grep { /\Q$nonce\E/ } @e2);
 	my $entry = $e7have && $E{w1} eq 'pass' && ($E{entry} // 0) =~ /^[1-9]/;
-	if ($entry || $trial_lines) {
+	if (!$atdl) {
+		done('INCONCLUSIVE', '1a', 'unresolved: row 1a is recorded without a BOOT0 answer at or after T_disp + 6 min (t_still ' . ($F{t_still} // 'missing') . '): not a deadline answer; the series pauses');
+	} elsif ($entry || $trial_lines) {
 		$r1a_entry = 1;
 		push @note, 'row 1a: confirmed trial entry (' . ($entry ? 'an entry pass in the closure window' : 'trial lines in E1/E2') . '): scored under rows 2-9 against the original T_disp';
 	} elsif (!$closure_ok) {
@@ -410,6 +430,8 @@ else {
 $why .= ' (row 1a: a confirmed trial entry)' if $r1a_entry;
 push @note, map { "SERIES STOP: $_" } @stop;
 if ($verdict eq 'PASS' && @stop) { ($verdict, $why) = ('INCONCLUSIVE', 'every A10.2 item present, but the series stops: ' . join('; ', @stop)); }
+# (fix6, item 4) a recorded evidence boot mismatch: never a PASS (P0x included)
+if ($verdict eq 'PASS' && @evmis) { ($verdict, $why) = ('INCONCLUSIVE', 'every A10.2 item present, but evidence is not bound to its boot: ' . join('; ', @evmis)); }
 my $cause = $verdict eq 'FAIL' ? 'FAIL' : 'INCONCLUSIVE';
 my $cwhy = $verdict eq 'FAIL' ? 'RETURNED is FAIL' : 'no pre-bounce witness and the sboot counter coverage is not established in this series (A10.2)';
 my @out = ("RETURNED $verdict (row $row): $why", "CAUSE $cause: $cwhy", map { "NOTE $_" } @note);
