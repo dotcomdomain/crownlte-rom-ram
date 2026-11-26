@@ -156,6 +156,8 @@ my $e6 = num($F{e6}); my $e6ok = defined $e6 && $e6 == 0;
 my $daily_ok = sub { my $k = shift; return ($F{$k} // '') eq 'ok'; };
 # ---- series-stop items (A8.4 exit 92-94, A9.3/A10.4 E6 and BOOT); each also keeps a PASS from it
 push @stop, "E6 (PARAM env[0] after the return) is $e6, not 0 (A1.4)" if defined $e6 && $e6 != 0;
+# (fix3, item 1) the raw env block read whole after the return but without its 0xcafe0003 magic
+push @stop, "E6: PARAM's raw env block has no 0xcafe0003 magic after the return (A1.4: sboot falls back to the factory copy, REBOOT_MODE 4)" if ($F{e6} // '') eq 'nomagic';
 push @stop, "the arm command exited $arm_code (slot mismatch or read failure, A8.4)" if $arm eq 'not-sent' && $arm_code =~ /^9[234]$/;
 push @stop, "BOOT is not the daily image after the flash ($F{boot_flash}): no trial boot" if defined $F{boot_flash};
 push @stop, "BOOT is not the daily image after the return ($F{boot_after})" if defined $F{boot_after} && $F{boot_after} ne 'ok';

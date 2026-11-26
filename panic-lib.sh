@@ -27,7 +27,9 @@
 PT_STEPS="P0a P0x P0b P8 N1 N2 P1 P4"
 # ODIN-ALLOWLIST.txt is pinned: a change to it (e.g. the boot.img -> BOOT mapping established) is a
 # deliberate, reviewed change of this digest.
-PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-5564f05968276a09956906da14309c588ec71292e90c486e268e1871e0f7e326}	# the draft: daily-boot.tar mapping pending
+# (fix3, item 3) both mappings established (daily-boot.tar: boot.img -> BOOT from the stock PIT
+# CROWNLTE_EUR_OPEN.pit, sha256 e9777131...f594; the allowlist's comment holds the evidence)
+PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-f35b6a085591622850ad7b023e909a02ffe82d1d9cf1e09d8bc5f6f76909748b}
 # check-panic-pack.sh as reviewed (Sol R10): gekko /mnt/ssd/r13-opus at 6f42e71f7
 PT_CHECKER_COMMIT=6f42e71f7dc6a3c52122fbf2b02c9197181dba9c
 PT_CHECKER_SHA256=7b7c08f030770a830641fb0ac81fb47032a45a56b96519bb94cf88ae3d06a476
@@ -524,17 +526,35 @@ pt_mounts_ok() {
 	[ "$n" -gt 0 ] || { PT_WHY="/proc/mounts read as empty"; return 1; }
 	return 0
 }
-# pt_param_parse <od output (29 words, hex)>: PT_E0 PT_E2 PT_E4 PT_E28 (as hex words); 1 unless
-# exactly 29 8-digit hex words
+# (fix3, item 1; design r8 A1.4 as corrected 2026-11-25) PARAM env: sboot's LIVE env is the raw block
+# at PARAM offset 0x700000 (4 KiB block 1792): magic 0xcafe0003 at offset 0, the int array at offset
+# 0x200. (adv-env.img at the start of PARAM is the factory fallback copy, REBOOT_MODE 4 forever; it is
+# never read.) PT_PARAM_CMD (on 4.9, root): ONE read of that block, od's first 628 bytes as 32-bit
+# words, of which only line 1 (the magic and 3 header words) and lines 33-40 (words 0..28 of the int
+# array at 0x200) are kept: 4 + 29 words. No single quote in it (it runs inside su -c '...').
+PT_PARAM_CMD='dd if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1 2>/dev/null | od -An -tx4 -v -N 628 | sed -n "1p;33,40p"'
+PT_PARAM_MAGIC=cafe0003
+# pt_param_parse <PT_PARAM_CMD output>: PT_E0 PT_E2 PT_E4 PT_E28 (hex words of the int array);
+# PT_PARAM_BAD = magic | short. 1 (PT_WHY set) unless exactly 9 lines (8 of 4 words, the last of 1:
+# 33 words), every word 8 lowercase hex digits, and the first word is the magic 0xcafe0003 (fail closed:
+# sboot falls back to the factory copy without it). The magic's actual value is never printed.
 pt_param_parse() {
-	local -a w
-	read -r -a w <<< "$(tr -d '\r' <<< "$1" | tr '\n' ' ')"
-	[ "${#w[@]}" = 29 ] || return 1
-	local x; for x in "${w[@]}"; do [[ $x =~ ^[0-9a-f]{8}$ ]] || return 1; done
-	PT_E0=${w[0]:-}; PT_E2=${w[2]:-}; PT_E4=${w[4]:-}; PT_E28=${w[28]:-}
+	local -a w=() l=()
+	local x n=0 line
+	PT_E0=; PT_E2=; PT_E4=; PT_E28=; PT_PARAM_BAD=short
+	while IFS= read -r line; do
+		line=${line%$'\r'}; [ -n "${line//[[:space:]]/}" ] || continue
+		read -r -a l <<< "$line"; n=$((n + 1))
+		# od's layout: 4 words per line; line 9 (word 28 of the int array) holds 1
+		[ "${#l[@]}" = "$([ "$n" = 9 ] && echo 1 || echo 4)" ] || { PT_WHY="PARAM's raw env block: od line $n has ${#l[@]} words"; return 1; }
+		w+=("${l[@]}")
+	done <<< "$1"
+	[ "$n" = 9 ] && [ "${#w[@]}" = 33 ] || { PT_WHY="PARAM's raw env block was not read whole ($n lines, ${#w[@]} words; 9 and 33 expected)"; return 1; }
+	for x in "${w[@]}"; do [[ $x =~ ^[0-9a-f]{8}$ ]] || { PT_WHY="PARAM's raw env block: a word is not 8 hex digits"; return 1; }; done
+	[ "${w[0]-}" = "$PT_PARAM_MAGIC" ] || { PT_PARAM_BAD=magic; PT_WHY="PARAM's raw env block at 0x700000 has no 0xcafe0003 magic (sboot would use the factory fallback copy, A1.4)"; return 1; }
+	# ("-": never unset after the checks above; it keeps a weakened check from aborting under set -u)
+	PT_PARAM_BAD=; PT_E0=${w[4]-}; PT_E2=${w[6]-}; PT_E4=${w[8]-}; PT_E28=${w[32]-}
 }
-# PT_PARAM_CMD: on 4.9 (root), PARAM's adv-env.img int array at offset 0x400, words 0..28 only
-PT_PARAM_CMD="tar -xOf /dev/block/by-name/PARAM adv-env.img | od -An -tx4 -v -j 1024 -N 116"
 # pt_fact <file> <key> <value>: one fact line (the scorer takes the last line of a key)
 pt_fact() { printf '%s=%s\n' "$2" "$3" >> "$1"; }
 

@@ -1,7 +1,12 @@
-# odin-ui.ps1 (panic r8 A3.4 item 4, A10.4): Odin3 v3.14.1 by UI Automation, restores only.
+# odin-ui.ps1 (panic r8 A3.4 item 4, A10.4): Odin3 v3.14.1, restores only. (fix3, item 2) UI
+# Automation shows every Odin control as a Pane with no Value/Toggle/Invoke pattern (control map of
+# 2026-11-25, panic-harness-staging\odin-controls-win32-20261125.txt), so Odin's controls are found
+# as child windows by GetDlgCtrlID, text fields and names are read with WM_GETTEXT, checkboxes with
+# BM_GETCHECK, and the AP and Start buttons are pressed by posting BM_CLICK (as
+# rollback\odin-click.ps1 does). Only the Windows file dialog of setap still uses UI Automation.
 #   launch               start Odin
-#   status               dump every control (id, type, name, value, toggle): with Odin open and NO
-#                        phone attached, this dump fixes the control IDs below (A10 preflight)
+#   status               dump every child window of Odin (id, class, text, BM_GETCHECK): with Odin
+#                        open and NO phone attached it shows the control IDs below (A10 preflight)
 #   setap <name>         put <this dir>\<name> into the AP field; <name> must be an entry of
 #                        ODIN-ALLOWLIST.txt (this dir) whose file is there
 #   verify <name>        offline (no Odin): the allowlist entry and its archive (sha256, the single
@@ -12,10 +17,10 @@
 #                        is established; (fix1) that file is hashed FIRST (its sha256, its single tar
 #                        member (name, size) and the member's sha256 as listed); THEN the GUI state
 #                        is read once and checked: the AP path unchanged, BL, CP and CSC empty,
-#                        Re-Partition, Nand Erase and Auto Reboot unticked (each control's name is
-#                        checked too); then, immediately before pressing Start, every checked
-#                        control and the AP path are read again and must equal what was checked.
-#                        Anything else: refused, nothing pressed (exit 3).
+#                        Re-Partition, Nand Erase and Auto Reboot unticked (BM_GETCHECK 0; each
+#                        checkbox's WM_GETTEXT name is checked too); then, immediately before
+#                        pressing Start, every checked control and the AP path are read again and
+#                        must equal what was checked. Anything else: refused, nothing pressed (exit 3).
 # ODIN-ALLOWLIST.txt: '#' comments; one line per archive: <name> <tar sha256> <member> <member
 # bytes> <member sha256> <partition> <established|pending>. (fix1, finding 6) The file is pinned
 # here by its sha256 ($AllowSha256, the same pin as panic-lib.sh PT_ALLOWLIST_SHA256, which
@@ -31,23 +36,68 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $OdinDir = 'C:\Users\Patrick\Downloads\Codex Projects\kernel-upgrade\Odin3-v3.14.1'
 $Here = $PSScriptRoot
 $AllowFile = Join-Path $Here 'ODIN-ALLOWLIST.txt'
-# (fix1, finding 6) the pinned allowlist (the draft: daily-boot.tar mapping pending)
-$AllowSha256 = '5564f05968276a09956906da14309c588ec71292e90c486e268e1871e0f7e326'
-# Control IDs (AutomationId) of Odin3 v3.14.1: AP button 1036, AP field 1042, Start 1028 (used since
-# 2026-11-04). The others come from one `status` dump with Odin open and no phone attached
-# (A10 preflight): until they are filled in, check/start refuse. Each entry: id and the control's
-# expected Name (checked at start, so a wrong id cannot pass).
+# (fix1, finding 6) the pinned allowlist; (fix3, item 3) both mappings established (daily-boot.tar:
+# boot.img -> BOOT from the stock PIT CROWNLTE_EUR_OPEN.pit; the evidence is in the allowlist)
+$AllowSha256 = 'f35b6a085591622850ad7b023e909a02ffe82d1d9cf1e09d8bc5f6f76909748b'
+# (fix3, item 2) Control IDs (GetDlgCtrlID) of Odin3 v3.14.1 from the Win32 control map read
+# 2026-11-25 with Odin open and no phone attached: AP button 1036, AP field 1042, Start 1028; the
+# entries below with the expected WM_GETTEXT name of each checkbox (Odin's labels start with a
+# space; checked exactly, so a wrong id cannot pass). The file fields are Edits whose text is the
+# path (no name of their own). Auto Reboot must be UNTICKED (A3.4 item 4, A10.4: after the flash the
+# phone stays in Download Mode and the owner leaves it by the A10.4 force restart).
+$ApButton = '1036'; $ApField = '1042'; $StartButton = '1028'
 $Ids = @{
-  BL          = @{ Id = ''; Name = '' }	# the BL file field (an Edit): must be empty
-  CP          = @{ Id = ''; Name = '' }	# the CP file field
-  CSC         = @{ Id = ''; Name = '' }	# the CSC file field
-  RePartition = @{ Id = ''; Name = 'Re-Partition' }	# Options checkbox: unticked
-  NandErase   = @{ Id = ''; Name = 'Nand Erase' }	# Options checkbox: unticked
-  AutoReboot  = @{ Id = ''; Name = 'Auto Reboot' }	# Options checkbox: unticked
+  BL          = @{ Id = '1045'; Name = '' }	# the BL file field (an Edit): must be empty
+  CP          = @{ Id = '1043'; Name = '' }	# the CP file field: must be empty
+  CSC         = @{ Id = '1044'; Name = '' }	# the CSC file field: must be empty
+  RePartition = @{ Id = '1018'; Name = ' Re-Partition' }	# Options checkbox: unticked
+  NandErase   = @{ Id = '1051'; Name = ' Nand Erase' }	# Options checkbox: unticked
+  AutoReboot  = @{ Id = '1019'; Name = ' Auto Reboot' }	# Options checkbox: unticked
 }
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $PC = [System.Windows.Automation.PropertyCondition]
+Add-Type @"
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class OdinW32 {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, StringBuilder l, uint f, uint t, out IntPtr r);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  const uint SMTO = 0x0003, WAIT = 3000;	// SMTO_BLOCK | SMTO_ABORTIFHUNG, 3 s
+  public static IntPtr[] Children(IntPtr p) {
+    List<IntPtr> l = new List<IntPtr>();
+    EnumChildWindows(p, delegate(IntPtr h, IntPtr x) { l.Add(h); return true; }, IntPtr.Zero);
+    return l.ToArray();
+  }
+  public static IntPtr[] ChildrenById(IntPtr p, int id) {
+    List<IntPtr> l = new List<IntPtr>();
+    foreach (IntPtr h in Children(p)) { if (GetDlgCtrlID(h) == id) l.Add(h); }
+    return l.ToArray();
+  }
+  public static string Class(IntPtr h) { StringBuilder s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
+  // WM_GETTEXTLENGTH, then WM_GETTEXT, which must copy exactly that many characters; null when
+  // either call fails or times out
+  public static string Text(IntPtr h) {
+    IntPtr r;
+    if (SendMessageTimeout(h, 0x000E, IntPtr.Zero, IntPtr.Zero, SMTO, WAIT, out r) == IntPtr.Zero) return null;
+    long n = r.ToInt64(); if (n < 0 || n > 32767) return null;
+    StringBuilder s = new StringBuilder((int)n + 2);
+    if (SendMessageTimeout(h, 0x000D, (IntPtr)(n + 1), s, SMTO, WAIT, out r) == IntPtr.Zero) return null;
+    if (r.ToInt64() != n || s.Length != n) return null;
+    return s.ToString();
+  }
+  // BM_GETCHECK: 0 unticked, 1 ticked, 2 indeterminate; -1 when the call fails or times out
+  public static int Check(IntPtr h) {
+    IntPtr r;
+    if (SendMessageTimeout(h, 0x00F0, IntPtr.Zero, IntPtr.Zero, SMTO, WAIT, out r) == IntPtr.Zero) return -1;
+    return (int)r.ToInt64();
+  }
+}
+"@
 
 function Refuse([string]$why) { [Console]::Out.WriteLine("refused: $why (nothing pressed)"); exit 3 }
 function Get-Odin {
@@ -56,26 +106,31 @@ function Get-Odin {
   $c = New-Object $PC ($AE::ProcessIdProperty, $p.Id)
   return $AE::RootElement.FindFirst($TS::Children, $c)
 }
-function Find-ById($root, [string]$id) {
-  $c = New-Object $PC ($AE::AutomationIdProperty, $id)
-  return $root.FindAll($TS::Descendants, $c)
+# (fix3, item 2) Win32 access to Odin's controls. Find-Hwnds, Read-Text, Read-Check and Post-Click are
+# the only functions that touch Odin's controls (odin-ui-guitest.ps1 replaces them with mocks).
+function Odin-Hwnd($w) {
+  $h = [IntPtr]$w.Current.NativeWindowHandle
+  if ($h -eq [IntPtr]::Zero) { Refuse 'the Odin window has no window handle' }
+  return $h
 }
-function One-ById($root, [string]$id) {
-  $all = Find-ById $root $id
+# (unrolled on output: the caller collects the handles with @(...))
+function Find-Hwnds($w, [int]$id) { return [OdinW32]::ChildrenById((Odin-Hwnd $w), $id) }
+# One-Hwnd: the one child window of Odin with that control ID (none or several: refused)
+function One-Hwnd($w, [string]$id) {
+  if ($id -notmatch '^[1-9][0-9]*$') { Refuse "control ID '$id' is not a number" }
+  $all = @(Find-Hwnds $w ([int]$id))
   if ($all.Count -ne 1) { Refuse "control $id found $($all.Count) times, not once" }
   return $all[0]
 }
-function Get-Value($e) { try { return $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { Refuse "control $($e.Current.AutomationId) has no value" } }
-function Get-Toggle($e) { try { return [string]$e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState } catch { Refuse "control $($e.Current.AutomationId) is not a checkbox" } }
+function Read-Text($h) { $t = [OdinW32]::Text($h); if ($null -eq $t) { Refuse "WM_GETTEXT failed on window $h" }; return $t }
+function Read-Check($h) { $c = [OdinW32]::Check($h); if ($c -lt 0) { Refuse "BM_GETCHECK failed on window $h" }; return [string]$c }
+# BM_CLICK, posted (a modal file dialog or the flash must not block this script)
+function Post-Click($h) { if (-not [OdinW32]::PostMessage($h, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) { Refuse "BM_CLICK could not be posted to window $h" } }
 function Show-State($w) {
-  $all = $w.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($e in $all) {
-    $id = $e.Current.AutomationId; $n = $e.Current.Name; $t = $e.Current.ControlType.ProgrammaticName
-    $v = ''
-    try { $vp = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); $v = $vp.Current.Value } catch {}
-    $tg = ''
-    try { $tp = $e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); $tg = $tp.Current.ToggleState } catch {}
-    '{0,-6} {1,-28} name="{2}" value="{3}" toggle={4}' -f $id, $t, $n, $v, $tg
+  foreach ($h in [OdinW32]::Children((Odin-Hwnd $w))) {
+    $c = [OdinW32]::Class($h); $t = [OdinW32]::Text($h); $k = ''
+    if ($c -eq 'Button') { $k = [OdinW32]::Check($h) }
+    '{0,-6} {1,-14} text="{2}" check={3}' -f ([OdinW32]::GetDlgCtrlID($h)), $c, $t, $k
   }
 }
 # the allowlist: name -> entry
@@ -134,12 +189,13 @@ function Test-Tar($path, $ent) {
   } finally { $fs.Dispose() }
 }
 # Get-GuiState: one read of every control start checks: an ordered list of "<key>|<name>|<value>"
-# (AP: the field's value; BL, CP, CSC: name and value; the options: name and toggle state)
+# (AP and the BL, CP, CSC fields: no name, the field's WM_GETTEXT; the options: the checkbox's
+# WM_GETTEXT name and its BM_GETCHECK)
 function Get-GuiState($w) {
   $s = New-Object 'System.Collections.Generic.List[string]'
-  $s.Add('AP||' + (Get-Value (One-ById $w '1042')))
-  foreach ($k in 'BL', 'CP', 'CSC') { $c = One-ById $w $Ids[$k].Id; $s.Add("$k|$($c.Current.Name)|" + (Get-Value $c)) }
-  foreach ($k in 'RePartition', 'NandErase', 'AutoReboot') { $c = One-ById $w $Ids[$k].Id; $s.Add("$k|$($c.Current.Name)|" + (Get-Toggle $c)) }
+  $h = One-Hwnd $w $ApField; $v = Read-Text $h; $s.Add("AP||$v")
+  foreach ($k in 'BL', 'CP', 'CSC') { $h = One-Hwnd $w $Ids[$k].Id; $v = Read-Text $h; $s.Add("$k||$v") }
+  foreach ($k in 'RePartition', 'NandErase', 'AutoReboot') { $h = One-Hwnd $w $Ids[$k].Id; $n = Read-Text $h; $v = Read-Check $h; $s.Add("$k|$n|$v") }
   return ,$s.ToArray()
 }
 # Test-GuiState <state> <AP path>: the checks of A3.4 item 4 on one read of the GUI
@@ -152,8 +208,8 @@ function Test-GuiState($st, [string]$tar) {
         if ($Ids[$k].Name -ne '' -and $n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not $k" }
         if ($v -ne '') { Refuse "$k is not empty ('$v')" } }
       { $_ -in 'RePartition', 'NandErase', 'AutoReboot' } {
-        if ($n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not $($Ids[$k].Name)" }
-        if ($v -ne 'Off') { Refuse "$($Ids[$k].Name) is ticked ($v): untick it first" } }
+        if ($n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not '$($Ids[$k].Name)'" }
+        if ($v -cne '0') { Refuse "$($Ids[$k].Name.Trim()) is not unticked (BM_GETCHECK $v): untick it first" } }
       default { Refuse "unexpected control state '$k'" }
     }
   }
@@ -163,7 +219,7 @@ function Test-GuiState($st, [string]$tar) {
 function Test-Start($w) {
   foreach ($k in $Ids.Keys) { if ($Ids[$k].Id -eq '') { Refuse "control ID of $k not yet fixed from the status dump (A10 preflight)" } }
   $allow = Read-Allow
-  $ap = Get-Value (One-ById $w '1042')
+  $ap = Read-Text (One-Hwnd $w $ApField)
   $ent = $null
   foreach ($e in $allow.Values) { if ($ap -ceq (Join-Path $Here $e.Name)) { $ent = $e } }
   if (-not $ent) { Refuse "the AP field holds '$ap', not the full path of an allowlisted file in $Here" }
@@ -188,8 +244,8 @@ switch ($Action) {
     $tar = Join-Path $Here $Name
     if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { Refuse "$tar is missing" }
     $w = Get-Odin; if (-not $w) { throw 'Odin not running' }
-    $ap = One-ById $w '1036'
-    $ap.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # (fix3, item 2) the AP button by a posted BM_CLICK (it has no Invoke pattern)
+    Post-Click (One-Hwnd $w $ApButton)
     Start-Sleep 2
     $dlg = $null
     for ($i = 0; $i -lt 20 -and -not $dlg; $i++) {
@@ -204,7 +260,7 @@ switch ($Action) {
     $open = $dlg.FindFirst($TS::Descendants, (New-Object $PC ($AE::AutomationIdProperty, '1')))
     $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep 4
-    $v = Get-Value (One-ById $w '1042')
+    $v = Read-Text (One-Hwnd $w $ApField)
     "AP set: $v"
     if ($v -cne $tar) { Refuse "the AP field holds '$v', not $tar" }
   }
@@ -225,13 +281,12 @@ switch ($Action) {
   'start' {
     $w = Get-Odin; if (-not $w) { Refuse 'Odin not running' }
     $r = Test-Start $w; $ent = $r.Ent
-    $btn = One-ById $w '1028'
-    $inv = $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $btn = One-Hwnd $w $StartButton
     # (fix1, finding 6) immediately before Start: every checked control and the AP path, read again,
     # must equal the state that was checked
     $now = Get-GuiState $w
     if (($now -join "`n") -cne ($r.State -join "`n")) { Refuse 'the Odin controls changed after they were checked' }
-    $inv.Invoke()
-    "Start pressed: $($ent.Name) ($($ent.Member) -> $($ent.Part))"
+    Post-Click $btn
+    "Start pressed (BM_CLICK posted): $($ent.Name) ($($ent.Member) -> $($ent.Part))"
   }
 }

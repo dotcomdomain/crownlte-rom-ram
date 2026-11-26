@@ -454,12 +454,18 @@ shell)
 	*"sha256sum /proc/last_kmsg"*) if [ -e "$P/lk_xfer_bad" ] && [ -e "$P/rebooted_flag" ]; then echo "$(printf '0%.0s' {1..64})  /proc/last_kmsg"; else echo "$("$W_FBIN/../lastkmsg" | sha256sum | cut -c1-64)  /proc/last_kmsg"; fi ;;
 	*"sha256sum /sys/fs/pstore/pmsg-ramoops-0"*) if [ -e "$P/pmsg_xfer_bad" ]; then echo "$(printf '0%.0s' {1..64})  /sys/fs/pstore/pmsg-ramoops-0"; else echo "$(echo "[  602.284874] reboot: Restarting system" | sha256sum | cut -c1-64)  /sys/fs/pstore/pmsg-ramoops-0"; fi ;;
 	*"grep -ci alarm; echo @end"*) printf '0\n@end\n' ;;
-	*"tar -xOf /dev/block/by-name/PARAM adv-env.img"*) [ -e "$P/param_fail" ] && exit 1
+	# (fix3, item 1) panic-lib.sh PT_PARAM_CMD run for real on a sparse PARAM image whose raw env block
+	# at 0x700000 holds the magic (param_magic / param_magic_after: another one), env[0] (param_e0 /
+	# param_e0_after), env[2] 0x4f4c; the factory copy at the start holds REBOOT_MODE 4 (never read)
+	*"dd if=/dev/block/by-name/PARAM "*) [ -e "$P/param_fail" ] && exit 1
 		[ -e "$P/rec_change_at_param" ] && echo 5555555555555555555555555555555555555555555555555555555555555555 > "$P/RECOVERY"
 		[ -e "$P/boot_change_at_param" ] && echo dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd > "$P/BOOT"
 		[ -e "$P/boot_vanish_at_param" ] && rm -f "$P/BOOT"
 		w0=0; [ -e "$P/param_e0" ] && read -r w0 < "$P/param_e0"; [ -e "$P/param_e0_after" ] && [ -e "$P/rebooted_flag" ] && read -r w0 < "$P/param_e0_after"
-		printf ' %08x' $w0 3 0x4f4c 0 0 0 0 0 0 0 0x55ff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0; echo ;;
+		mg=cafe0003; [ -e "$P/param_magic" ] && read -r mg < "$P/param_magic"; [ -e "$P/param_magic_after" ] && [ -e "$P/rebooted_flag" ] && read -r mg < "$P/param_magic_after"
+		pb() { perl -e 'my $b = "\0" x 4096; substr($b, 0, 4) = pack("V", hex $ARGV[0]); substr($b, 0x200, 4) = pack("V", $ARGV[1]); substr($b, 0x208, 4) = pack("V", 0x4f4c); print $b' "$@"; }
+		pb cafe0003 4 > "$P/param.img"; truncate -s $((0x700000)) "$P/param.img"; pb "$mg" $((w0)) >> "$P/param.img"
+		ic=${c#su -c \'}; ic=${ic%\'}; sh -c "${ic//\/dev\/block\/by-name\/PARAM/$P/param.img}" ;;
 	"su -c 'cat /proc/last_kmsg'") "$W_FBIN/../lastkmsg" ;;
 	"su -c 'cat /sys/class/power_supply/battery/status'") echo Charging ;;
 	# (panic fix2) rtc_alarm_after: the alarm time after the reboot
@@ -2023,7 +2029,16 @@ T=panic-a93-sd; psetup panic-a93-sd; printf 'major\n 8 0 1 sda\n 179 0 1 mmcblk1
 T=panic-a93-usb; psetup panic-a93-usb; printf '/sys/bus/usb/drivers/usb-storage:\n1-1:1.0\n' > "$PHONE/usbls"; pgo; a93 "a USB interface is bound" "a usb-storage interface"
 T=panic-a93-param; psetup panic-a93-param; echo 4 > "$PHONE/param_e0"; pgo; a93 "PARAM env" "REBOOT_MODE 4 before the request"
 check 'has "A9.3: PARAM env\[0\]=4 "' "only the four PARAM values printed"
-T=panic-a93-paramread; psetup panic-a93-paramread; touch "$PHONE/param_fail"; pgo; a93 "PARAM.s adv-env.img could not be read" "PARAM unreadable"
+T=panic-a93-paramread; psetup panic-a93-paramread; touch "$PHONE/param_fail"; pgo; a93 "PARAM.s raw env block could not be read" "PARAM unreadable"
+# (fix3, item 1) the live raw env block at 0x700000 without its magic: no trial boot, the value not printed
+T=fix3-a93-magic; psetup fix3-a93-magic; echo 0badc0de > "$PHONE/param_magic"; pgo; a93 "PARAM.s raw env block at 0x700000 has no 0xcafe0003 magic" "no 0xcafe0003 magic at PARAM 0x700000"
+check '! grep -qi badc0de "$PHONE/out" && ! has "A9.3: PARAM env"' "the wrong magic is not printed, nor any env value"
+check 'grep -q "dd if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1" "$PHONE/calls.log" && ! grep -q "adv-env" "$PHONE/calls.log"' "the A9.3 read is the raw block at 0x700000, never adv-env.img"
+# after the return: E6 from a block without the magic is a series stop
+T=fix3-e6-magic; psetup fix3-e6-magic; echo 0 > "$PHONE/param_magic_after"; pgo
+check 'pf e6=nomagic && has "SERIES STOP: E6: PARAM.s raw env block at 0x700000 has no 0xcafe0003 magic" && has "NOTE SERIES STOP: E6: PARAM.s raw env block has no 0xcafe0003 magic" && ! has "RETURNED PASS" && lastv ok && [ "$(rec)" = $RESTORE ]' "E6 without the magic after the return: series stop, no PASS, RECOVERY restored (rc $RC): $(grep -E "E6|RETURNED" "$PHONE/out" | tr "\n" " ")"
+T=fix3-e6-four; psetup fix3-e6-four; echo 4 > "$PHONE/param_e0_after"; pgo
+check 'pf e6=4 && has "E6 env\[0\]=4" && has "NOTE SERIES STOP: E6 (PARAM env\[0\] after the return) is 4" && ! has "RETURNED PASS"' "E6 4 after the return (REBOOT_MODE save lost): series stop (rc $RC): $(grep -E "E6|RETURNED" "$PHONE/out" | tr "\n" " ")"
 T=panic-a93-c0; psetup panic-a93-c0; touch "$PHONE/lk_nobase"; pgo; a93 "the E7 baseline C0" "no baseline pass in last_kmsg"
 
 # rt-op.sh exec reboot-recovery: the slot check and the boundary refuse before "start" (row 1)
@@ -2081,6 +2096,7 @@ check '[ $RC = 4 ] && pf request=request && pf rtj_fail=withdrawn && pf still_bo
 T=panic-noreturn; psetup panic-noreturn; echo noreturn > "$PHONE/reboot_mode"; PT6=3 TRET=5 pgo
 check '[ $RC = 3 ] && pf back=0 && has "RETURNED FAIL (row 9)" && has "CAUSE FAIL" && retbefore && [ "$DUR" -ge 60 ]' "not back: row 9 after the A10.3 deadline (rc $RC, ${DUR}s): $(grep -E "RETURNED|DID NOT" "$PHONE/out" | tr "\n" " ")"
 check 'has "A10.3: NOT BACK on Lineage by T_disp + 6 min" && [ "$(grep -c "A10.3: NOT BACK" "$PHONE/out")" = 1 ]' "(fix1, finding 4) the A10.4 step printed once at the deadline"
+check 'has "the owner force-restarts after my go: \"hold Power + Volume Down; release as soon as the screen goes black\"" && ! has "7-10 s"' "(fix3, item 4) the force-restart step in the A0 run-sheet words"
 check 'pf recovery_verified=0 && pf boot_final=unbound && pf final_pair=unbound && lastv armed' "(fix1, finding 2) a final verdict that did not verify RECOVERY is recorded as such; (fix2) the final pair unbound (no 4.9)"
 
 # (fix1, finding 4) the return is seen during a long capture; T_back is its first sighting

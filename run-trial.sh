@@ -51,7 +51,8 @@
 # (a refusal), after the flash (no trial boot: the normal restore runs, the series stops), after
 # the return (A9.3) and after the final verdict (exit 7 when RECOVERY verified but BOOT did not).
 # The nonce is reserved (panic-ledger.ps1, CreateNew) before the push; right before the reboot
-# request the A9.3 checks run on 4.9 (partitions, usb-storage/uas, PARAM env[0,2,4,0x1c], E7
+# request the A9.3 checks run on 4.9 (partitions, usb-storage/uas, PARAM env[0,2,4,0x1c] from the
+# live raw env block at PARAM 0x700000 (fix3; refused without its 0xcafe0003 magic), E7
 # baseline C0 from /proc/last_kmsg); T_disp is taken; rt-op.sh exec reboot-recovery carries both
 # digests (the slot check and the E7 boundary under its lock). The in-trial half (binding, arm,
 # writes) is panic-trial.sh, started by the operator at "capture ... + reboot recovery". (fix1)
@@ -629,7 +630,9 @@ pt_a93_pre() {
   # (fix1, finding 7) an enumeration that fails or does not finish refuses (pt_usb_ok)
   rtj_q 30 shell "su -c '$(pt_usb_sh)'" || { PT_WHY="the usb-storage/uas drivers could not be listed"; return 1; }
   printf '%s\n' "$RTJ_Q" > "$uf"; pt_usb_ok "$uf" || return 1
-  rtj_q 30 shell "su -c '$PT_PARAM_CMD'" && pt_param_parse "$RTJ_Q" || { PT_WHY="PARAM's adv-env.img could not be read"; return 1; }
+  # (fix3, item 1) the LIVE raw env block at PARAM 0x700000 (A1.4 corrected); no magic: refused
+  rtj_q 30 shell "su -c '$PT_PARAM_CMD'" || { PT_WHY="PARAM's raw env block could not be read"; return 1; }
+  pt_param_parse "$RTJ_Q" || return 1
   log "A9.3: PARAM env[0]=$((16#$PT_E0)) env[2]=$(printf '%#x' $((16#$PT_E2))) env[4]=$((16#$PT_E4)) env[0x1c]=$((16#$PT_E28))"
   [ "$((16#$PT_E0))" = 0 ] && [ "$((16#$PT_E2))" = $((0x4f4c)) ] && [ "$((16#$PT_E4))" = 0 ] && [ "$((16#$PT_E28))" = 0 ] ||
     { PT_WHY="PARAM env[0,2,4,0x1c] is not 0, 0x4f4c, 0, 0 (A1.4)"; return 1; }
@@ -719,7 +722,7 @@ pt_dl_note() {
     log "A10.3 row 1a: 4.9 still answers with boot $BOOT0 (the boot before the request) at $PT_DLWHAT: NO force restart; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
     return 0
   fi
-  log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go (Power + Volume Down, 7-10 s); this tool keeps waiting for the return and restores RECOVERY after it (else restore-after-hang.sh; Download Mode per the run sheet)"
+  log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go: \"hold Power + Volume Down; release as soon as the screen goes black\" (fix3: A0 run-sheet rule); this tool keeps waiting for the return and restores RECOVERY after it (else restore-after-hang.sh; Download Mode per the run sheet)"
 }
 # (panic r8 A9.3) after every return to 4.9 (last_kmsg and pmsg are already saved): battery status,
 # the RTC alarm state (/proc/driver/rtc alarm_IRQ, alrm_pending; (fix2) the alarm's time and date),
@@ -746,7 +749,11 @@ pt_after() {
     [[ ${RTJ_Q//$'\r'/} =~ ^([0-9]+)$'\n'@end$ ]] && v=${BASH_REMATCH[1]}
   fi
   pt_fact "$af" rtc_dmesg "$v"
-  if rtj_q 30 shell "su -c '$PT_PARAM_CMD'" && pt_param_parse "$RTJ_Q"; then v=$((16#$PT_E0)); else v=unreadable; fi
+  # (fix3, item 1) E6 from the LIVE raw env block; a block read whole without the 0xcafe0003 magic is
+  # "nomagic" (sboot's next boot would fall back to the factory copy: a series stop in panic-score.pl)
+  PT_PARAM_BAD=short
+  if rtj_q 30 shell "su -c '$PT_PARAM_CMD'" && pt_param_parse "$RTJ_Q"; then v=$((16#$PT_E0))
+  elif [ "${PT_PARAM_BAD:-}" = magic ]; then v=nomagic; log "SERIES STOP: E6: $PT_WHY"; else v=unreadable; fi
   pt_fact "$af" e6 "$v"; pt_fact "$PF" e6 "$v"
   # (fix1, finding 5) BOOT in its own call (rt-op.sh bootsha)
   if pt_bootpin "$BOOT1"; then pt_fact "$PF" boot_after ok

@@ -259,6 +259,10 @@ base P0a; SE1=("[ 1.0] panic-test: pack $N" "[ 50.0] Kernel panic - not syncing:
 base P0a; sett e1_setup="standby token $TOK"; sc; check 'is INCONCLUSIVE 7' "P0a without not ready: no gate: $V"
 base P0a; sett e1_pack=0; sc; check 'is INCONCLUSIVE 7' "P0a without panic-test: pack: $V"
 base P0a; setf e6=4; sc; check 'is INCONCLUSIVE 7 && [[ $SO == *"SERIES STOP: E6"* ]]' "P0a E6 4: $V"
+# (fix3, item 1) the raw env block read whole after the return without its magic: a series stop
+base P0a; setf e6=nomagic; sc; check 'is INCONCLUSIVE 7 && [[ $SO == *"SERIES STOP: E6: PARAM'"'"'s raw env block has no 0xcafe0003 magic"* ]] && [[ $V == *"E6 0"* ]]' "P0a E6 nomagic: never PASS, a series stop: $V"
+base P8; setf e6=nomagic; sc; check 'is INCONCLUSIVE 5 && [[ $SO == *"SERIES STOP: E6: PARAM"* ]]' "P8 (no E6 item) with E6 nomagic: a series stop, never PASS: $V"
+base P0a; setf e6=unreadable; sc; check '[[ $SO != *"SERIES STOP: E6"* ]]' "an unreadable E6 alone is no series stop (fix2 behaviour): $V"
 base P0a; setf a93_pre=; sc; check 'is INCONCLUSIVE 7' "P0a without the A9.3 baseline: $V"
 base P0a; setf recovery_verified=0; sc; check 'is INCONCLUSIVE 7' "P0a RECOVERY not verified: $V"
 base P0a; SE2=(); sc; check 'is INCONCLUSIVE 7' "P0a no witness: $V"
@@ -550,9 +554,42 @@ printf '/dev/block/sda25 /data f2fs rw,lazytime 0 0\n' >> "$W/m.txt"; check '! p
 : > "$W/m.txt"; check '! pt_mounts_ok "$W/m.txt" && [[ $PT_WHY == *empty* ]]' "(fix1, finding 7) /proc/mounts read as empty: refused"
 printf '@pbfail mounts\n' > "$W/m.txt"; check '! pt_mounts_ok "$W/m.txt" && [[ $PT_WHY == *"could not be read"* ]]' "(fix1) /proc/mounts unreadable: refused"
 printf 'major\n 8 0 1 sda\n@pbfail partitions\n' > "$W/p.txt"; check '! pt_partitions_ok "$W/p.txt"' "(fix1) /proc/partitions read failed after a partial output: refused"
+T=fix3-param
+# (fix3, item 1) the LIVE raw env block at PARAM 0x700000. pblock <magic> <env0> <env2> <env4> <env0x1c>
+# [<word at 0x200 + 4*29> [<header word 1>]]: one 4 KiB block, zero but for the magic at 0 and env
+# words 0, 2, 4, 0x1c at 0x200 (the fixture: the phone's read-only dump of 2026-11-25 masked to just
+# these, no other device data); pfile <block> <file>: a sparse PARAM image with the block at 0x700000.
+pblock() { perl -e 'my @a = map { hex } @ARGV; my $b = "\0" x 4096; substr($b, 0, 4) = pack("V", $a[0]);
+	substr($b, 0x200 + 4 * $_->[0], 4) = pack("V", $a[$_->[1]]) for [0, 1], [2, 2], [4, 3], [28, 4];
+	substr($b, 0x200 + 4 * 29, 4) = pack("V", $a[5]) if @a > 5; substr($b, 4, 4) = pack("V", $a[6]) if @a > 6; print $b' "$@"; }
+pfile() { rm -f "$2"; truncate -s $((0x700000)) "$2" && cat "$1" >> "$2"; }
+# the command as the phone runs it (a POSIX sh; the PARAM node replaced by the test image)
+prun() { PO=$(sh -c "${PT_PARAM_CMD//\/dev\/block\/by-name\/PARAM/$1}"); }
+pblock cafe0003 0 4f4c 0 0 > "$W/pb.bin"
+check '[ "$(sha256sum < "$W/pb.bin" | cut -c1-64)" = fd56bcd253f7fb35ee5970296cbc81bbbfb063f8a39fff46bf552edb65d25aa1 ]' "the fixture block equals the 2026-11-25 dump's block masked to the magic and env[0,2,4,0x1c] (sha256 on the PC)"
+check '[[ $PT_PARAM_CMD == *"if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1"* ]] && [[ $PT_PARAM_CMD != *"'"'"'"* ]] && [[ $PT_PARAM_CMD != *adv-env* ]]' "one read of block 1792 (0x700000), no single quote, never adv-env.img"
+pfile "$W/pb.bin" "$W/param.img"; prun "$W/param.img"
+check 'pt_param_parse "$PO" && [ "$PT_E0 $PT_E2 $PT_E4 $PT_E28" = "00000000 00004f4c 00000000 00000000" ] && [ -z "$PT_PARAM_BAD" ]' "the fixture through the real command: env[0]=0 env[2]=0x4f4c env[4]=0 env[0x1c]=0 (${PT_WHY:-})"
+check '[ "$(wc -w <<< "$PO")" = 33 ] && [ "$(wc -l <<< "$PO")" = 9 ]' "the command returns only the magic line and words 0..28 (33 words, 9 lines)"
+pt_param_parse "$(sed 's/$/\r/' <<< "$PO")"; check '[ $? = 0 ] && [ "$PT_E2" = 00004f4c ]' "CRLF (adb shell) output parses"
+pblock cafe0003 4 4f4c 0 9 > "$W/pb2.bin"; pfile "$W/pb2.bin" "$W/param.img"; prun "$W/param.img"
+check 'pt_param_parse "$PO" && [ "$PT_E0 $PT_E28" = "00000004 00000009" ]' "REBOOT_MODE 4 and FORCE_UPLOAD 9 read from the right words"
+pblock cafe0003 0 4f4c 0 0 deadbeef 11111111 > "$W/pb3.bin"; pfile "$W/pb3.bin" "$W/param.img"; prun "$W/param.img"
+check 'pt_param_parse "$PO" && [[ $PO != *deadbeef* ]] && [ "$PT_E28" = 00000000 ]' "the word after env[0x1c] is never read; a header word does not matter"
+pblock 12345678 0 4f4c 0 0 > "$W/pb4.bin"; pfile "$W/pb4.bin" "$W/param.img"; prun "$W/param.img"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = magic ] && [[ $PT_WHY == *"no 0xcafe0003 magic"* ]] && [[ $PT_WHY != *12345678* ]] && [ -z "$PT_E0" ]' "another magic: refused, the value not printed ($PT_WHY)"
+# the factory copy (adv-env.img) at the start of PARAM, nothing at 0x700000: refused (no magic)
+{ pblock cafe0003 4 4f4c 0 0; } > "$W/pb5.bin"; truncate -s $((0x701000)) "$W/pb5.bin"; prun "$W/pb5.bin"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = magic ]' "a zero block at 0x700000 (only the factory copy at the start): refused"
+pfile "$W/pb.bin" "$W/param.img"; truncate -s $((0x700000 + 300)) "$W/param.img"; prun "$W/param.img"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ]' "a short read (PARAM ends 300 bytes into the block): refused ($PT_WHY)"
+prun "$W/no-such-param"; check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ]' "an unreadable PARAM (no output): refused"
 pw=$(printf '%08x ' 0 3 0x4f4c 0 0 0 0 0 0 0 0x55ff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 9)
-check 'pt_param_parse "$pw" && [ "$PT_E0 $PT_E2 $PT_E4 $PT_E28" = "00000000 00004f4c 00000000 00000009" ]' "PARAM words 0, 2, 4, 0x1c"
-check '! pt_param_parse "00000000 00000003" && ! pt_param_parse "$pw zzzzzzzz"' "PARAM: exactly 29 words"
+check '! pt_param_parse "$pw"' "fix2's 29-word adv-env output: refused"
+pfile "$W/pb.bin" "$W/param.img"; prun "$W/param.img"; PO0=$PO
+check '! pt_param_parse "$PO0'$'\n'' 00000000" && ! pt_param_parse "$(sed 1d <<< "$PO0")" && ! pt_param_parse "$(sed "1s/ [0-9a-f]*$//" <<< "$PO0")"' "an extra line, a missing magic line, a 3-word first line: refused"
+check '! pt_param_parse "$(sed "5s/^ [0-9a-f]*/ zzzzzzzz/" <<< "$PO0")" && ! pt_param_parse "$(sed "9s/$/ 00000000/" <<< "$PO0")" && ! pt_param_parse "$(sed "1s/cafe0003/CAFE0003/" <<< "$PO0")"' "a non-hex word, a 2-word last line, upper case: refused"
+check '! pt_param_parse "$(sed "1s/ [0-9a-f]*$//; 2s/^/ 00000000/" <<< "$PO0")" && [[ $PT_WHY == *"od line 1 has 3 words"* ]]' "33 words in 9 lines but not in od's layout (a word moved from line 1 to line 2): refused"
 T=lib-ledger
 # the fake powershell runs panic-ledger.ps1's contract (CreateNew = noclobber; append = existing only)
 cat > "$W/ps" <<'EOF'
@@ -896,6 +933,7 @@ T=trial-notsent; mkdev; armset on; DBOOT=$A64 ptrun P1
 check 'tf arm=not-sent && tf arm_code=92 && ! grep -q "^fire1=" "$TR/panic/trial-facts.txt"' "BOOT mismatch on the phone: not sent, exit 92"
 T=trial-P0x; mkdev; ( sleep 3; touch "$TR/press.flag" ) & ptrun P0x; wait
 check 'tf binding=ok && grep -q "^t_press=[0-9]*$" "$TR/panic/trial-facts.txt" && ! grep -q "arm: writing\|pt: rc=" "$DEV/st/adb.log"' "P0x: no write, the press recorded"
+check 'grep -q "Give the owner the go now: \"hold Power + Volume Down; release as soon as the screen goes black\"" "$TR/out"' "(fix3, item 4) the P0x operator prompt in the A0 run-sheet words"
 T=trial-P0x-nopress; mkdev; TDISP=$(( $(date -u +%s) - 357 )) ptrun P0x
 check 'tf binding=ok && ! grep -q "^t_press=" "$TR/panic/trial-facts.txt" && grep -q "no press recorded" "$TR/out"' "P0x without a press by the deadline"
 # binding refusals: no write

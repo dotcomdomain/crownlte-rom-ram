@@ -375,6 +375,10 @@ mut rt-panic-no-score $R 's#^      perl "\$TOOLS/panic-score.pl" "\$D" > "\$RTJ_
 mut rt-panic-score-after-verdict $R 's#^    cat "\$vf" >\&5$#    cat "$vf" >\&5; [ -s "${RTJ_TMPD:-/nonexistent}/score" ] \&\& cat "$RTJ_TMPD/score" >\&5#'
 mut rt-panic-after-boot-unchecked $R 's#^  if pt_bootpin "\$BOOT1"; then pt_fact "\$PF" boot_after ok#  if true; then pt_fact "$PF" boot_after ok#'
 mut rt-panic-e6-unrecorded $R 's#pt_fact "\$af" e6 "\$v"; pt_fact "\$PF" e6 "\$v"#pt_fact "$af" e6 "$v"#'
+# (fix3, items 1 and 4)
+mut rt-panic-param-magic-ignored $R 's#^  pt_param_parse "\$RTJ_Q" || return 1$#  pt_param_parse "$RTJ_Q" || { [ "$PT_PARAM_BAD" = magic ] \&\& PT_E0=0 PT_E2=4f4c PT_E4=0 PT_E28=0 || return 1; }#'
+mut rt-panic-e6-nomagic-unrecorded $R 's#^  elif \[ "\${PT_PARAM_BAD:-}" = magic \]; then v=nomagic;#  elif false; then v=nomagic;#'
+mut rt-panic-a104-text-old $R 's#the owner force-restarts after my go: \\"hold Power + Volume Down; release as soon as the screen goes black\\" (fix3: A0 run-sheet rule);#the owner force-restarts after my go (Power + Volume Down, 7-10 s);#'
 mut rt-panic-no-archive $R 's# supervisor.log ${PSTEP:+panic press.flag}; do# supervisor.log; do#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '

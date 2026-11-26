@@ -192,7 +192,8 @@ do_fire() {
 case "$STEP" in
 P0a|P0b) do_arm ;;
 P0x)
-	log "P0x: binding passed. Give the owner the go now; at the press, create $D/press.flag (touch it)"
+	# (fix3, item 4) the owner's A0 acceptance run-sheet rule, in the words the owner accepted
+	log "P0x: binding passed. Give the owner the go now: \"hold Power + Volume Down; release as soon as the screen goes black\". At the press, create $D/press.flag (touch it)"
 	# T_disp as run-trial.sh recorded it (read again: it is written just before the dispatch)
 	td=; while IFS= read -r l; do l=${l%$'\r'}; [[ $l == t_disp=* ]] && td=${l#t_disp=}; done < "$P/run.txt"
 	dl=$(( $(now) + WAIT ))

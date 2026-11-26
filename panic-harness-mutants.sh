@@ -73,7 +73,17 @@ mut l-partitions-mmc-ok $L 's#^\t\t\*) PT_WHY="/proc/partitions shows \$name (on
 mut l-partitions-any-sd $L 's#\[\[ " \$PT_UFS_DISKS " == \*" \$dsk "\* \]\] ||#true ||#'
 mut l-usb-unchecked $L 's#^pt_usb_ok() {$#pt_usb_ok() { return 0;#'
 mut l-mounts-rw-ok $L 's#\*,rw,\*) PT_WHY=#*,rwX,*) PT_WHY=#'
-mut l-param-count $L 's#^\t\[ "\${\#w\[@\]}" = 29 \] || return 1$#\t:#'
+# (fix3, item 1) the live raw env block at PARAM 0x700000
+mut l-param-count $L 's#^\t\[ "\$n" = 9 \] \&\& \[ "\${\#w\[@\]}" = 33 \] ||#\ttrue ||#'
+mut l-param-layout-unchecked $L 's#^\t\t\[ "\${\#l\[@\]}" = "\$(\[ "\$n" = 9 \] \&\& echo 1 || echo 4)" \] ||#\t\ttrue ||#'
+mut l-param-hex-unchecked $L 's#for x in "\${w\[@\]}"; do \[\[ \$x =~ ^\[0-9a-f\]{8}\$ \]\] ||#for x in "${w[@]}"; do true ||#'
+mut l-param-magic-unchecked $L 's#^\t\[ "\${w\[0\]-}" = "\$PT_PARAM_MAGIC" \] ||#\ttrue ||#'
+mut l-param-magic-kind $L 's#{ PT_PARAM_BAD=magic; PT_WHY="PARAM#{ PT_PARAM_BAD=short; PT_WHY="PARAM#'
+mut l-param-e28-word $L 's#PT_E28=\${w\[32\]-}#PT_E28=${w[31]-}#'
+mut l-param-e0-word $L 's#PT_E0=\${w\[4\]-}#PT_E0=${w[5]-}#'
+mut l-param-block-wrong $L 's#bs=4096 skip=1792 count=1#bs=4096 skip=0 count=1#'
+mut l-param-lines-wrong $L 's#sed -n "1p;33,40p"#sed -n "1p;2,9p"#'
+mut l-param-magic-printed $L 's#has no 0xcafe0003 magic (sboot#has no 0xcafe0003 magic (it is ${w[0]}; sboot#'
 # ---- (fix1) panic-lib.sh: findings 1, 6, 7 ----
 mut l-usb-ok-not-required $L 's#^\t\[ "\$ok" = 1 \] || { PT_WHY="the USB driver enumeration did not complete#\ttrue || { PT_WHY="the USB driver enumeration did not complete#'
 mut l-usb-fail-ignored $L 's#"@usbfail "\*) PT_WHY="the USB driver directories could not be listed (\${l\#@usbfail })"; return 1 ;;#"@usbfail "*) continue ;;#'
@@ -189,6 +199,8 @@ mut s-oneboot-seen-unchecked $S 's# \&\& (\$F{boot_seen} // ..) eq \$b1;#;#'
 mut s-p0a-sha-unchecked $S 's#return undef unless defined \$raw \&\& sha256_hex(\$raw) eq \$want;#return undef unless defined $raw;#'
 mut s-alarm-time-uncompared $S 's#qw(battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6)#qw(battery rtc_alarm_irq rtc_alrm_pending rtc_dmesg e6)#'
 mut s-alarm-time-any $S 's#return \$v =~ /^\[0-9\*\]{2}:\[0-9\*\]{2}:\[0-9\*\]{2}\$/ if \$k eq .rtc_alrm_time.;#return 1 if $k eq "rtc_alrm_time";#'
+# (fix3, item 1) E6 read whole without the magic: a series stop
+mut s-e6-nomagic-off $S 's#^push @stop, "E6: PARAM.s raw env block has no 0xcafe0003 magic.*$#1;#'
 mut s-p8-e6-required $S "s#^\t\tpush @miss, 'errno 19 refused: panic reset not ready' unless#\t\tpush @miss, 'E6 0' unless \$e6ok; push @miss, 'errno 19 refused: panic reset not ready' unless#"
 # ---- panic-trial.sh ----
 mut t-second-boot-ok $T "s#^if grep -q '^\[^ \]\* binding ' \"\\\$LEDF\"; then#if false; then#"
@@ -211,6 +223,8 @@ mut t-p1-fire-unarmed $T 's#^P1) do_arm; \[ "\$PT_OUT" = armed \] \&\& do_fire#P
 mut t-n2-same-nonce $T 's#do_fire 1 "\$(pt_other_nonce "\$NONCE") p1"#do_fire 1 "$NONCE p1"#'
 mut t-usb49-ok $T 's#if \[ "\$hrc" != 0 \] || \[ "\$E" = "\$USB49" \] || ! \[\[ \$E =~ \$NCM_RE \]\]; then#if [ "$hrc" != 0 ]; then#'
 mut t-root-unchecked $T 's#ident \&\& \[ "\$IB" = "\$B" \] \&\& \[ "\$IN" = "\$NONCE" \] \&\& \[ "\$IU" = 0 \] ||#true ||#'
+# (fix3, item 4) the P0x prompt in the owner's A0 run-sheet words
+mut t-p0x-prompt-old $T 's#Give the owner the go now: \\"hold Power + Volume Down; release as soon as the screen goes black\\". At the press#Give the owner the go now; at the press#'
 mut t-kernel-unchecked $T 's#^\[\[ \$IK == 6.12.\* \]\] || {#true || {#'
 # run the prepared mutants, JOBS at a time
 grep -v ' broken$' "$W/list" | xargs -P "$JOBS" -I{} bash -c '

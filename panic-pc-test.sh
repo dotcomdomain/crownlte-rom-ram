@@ -87,9 +87,12 @@ check '[ -n "$LIBPIN" ] && [ "$LIBPIN" = "$ODINPIN" ]' "odin-ui.ps1 and panic-li
 # the order of start's checks (static: no Odin here): the archive hashed before the GUI is read and
 # checked; every checked control read again right before Start is pressed
 ln() { grep -n -- "$1" "$SRC/odin-ui.ps1" | head -1 | cut -d: -f1; }
-check '[ "$(ln "^  Test-Tar \$tar \$ent")" -lt "$(ln "^  \$st = Get-GuiState \$w")" ] && [ "$(ln "^    \$now = Get-GuiState \$w")" -lt "$(ln "^    \$inv.Invoke()")" ] && [ "$(ln "if ((\$now -join")" -lt "$(ln "^    \$inv.Invoke()")" ]' "start: hash first, then the GUI; the GUI read again right before Start"
+# (fix3, item 2) Start is a posted BM_CLICK (Post-Click $btn), the only one in start
+check '[ "$(ln "^  Test-Tar \$tar \$ent")" -lt "$(ln "^  \$st = Get-GuiState \$w")" ] && [ "$(ln "^    \$now = Get-GuiState \$w")" -lt "$(ln "^    Post-Click \$btn$")" ] && [ "$(ln "if ((\$now -join")" -lt "$(ln "^    Post-Click \$btn$")" ] && [ "$(grep -c "^ *Post-Click " "$SRC/odin-ui.ps1")" = 2 ]' "start: hash first, then the GUI; the GUI read again right before Start (BM_CLICK posted)"
+check '! grep -q "InvokePattern\]::Pattern).Invoke()" <<< "$(grep -v "\$open.GetCurrentPattern" "$SRC/odin-ui.ps1")" && ! grep -q "ValuePattern\|TogglePattern" <<< "$(grep -v "\$fn.GetCurrentPattern" "$SRC/odin-ui.ps1")"' "(fix3) no UI Automation pattern on an Odin control (only the Windows file dialog of setap)"
 T=odin-gui
 O=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(win "$SRC/odin-ui-guitest.ps1")" -Src "$(win "$SRC/odin-ui.ps1")" 2>&1 | tr -d '\r')
-check '[[ $O == "parse ok"* ]] && ! grep -q "^FAIL" <<< "$O" && [ "$(grep -c "^ok " <<< "$O")" = 8 ]' "odin-ui.ps1 parses; Test-GuiState on synthetic GUI states: $(grep -v "^ok" <<< "$O" | tr "\n" " ")"
+# (fix3, item 2) the control table, the mocked HWND reads and the real Win32 reads on test windows
+check '[[ $O == "parse ok"* ]] && ! grep -q "^FAIL" <<< "$O" && [ "$(grep -c "^ok " <<< "$O")" = 29 ] && [ "$(tail -1 <<< "$O")" = "cases 29" ]' "odin-ui.ps1 parses; its control table, Get-GuiState/Test-GuiState on mocked and real Win32 windows: $(grep -v "^ok" <<< "$O" | tr "\n" " ")"
 echo "panic-pc-test: $([ "$fails" = 0 ] && echo PASS || echo "FAIL ($fails)") $checks checks"
 [ "$fails" = 0 ]
