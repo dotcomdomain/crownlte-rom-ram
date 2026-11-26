@@ -59,7 +59,9 @@ both behave as 18f. restore-after-hang.sh changes only `--status --panic`.
   transfer (INCONCLUSIVE), P0x bound and with no E2 pull at all (PASS), every step with a failed E2
   pull across a boot change, a bound E7 FAIL beside an unbound E2 (stays FAIL 3). Existing row 1a
   fixtures now carry `t_still` and the closure's boot facts.
-- run-trial-test.sh panic section (RT_PANIC_ONLY=1, gekko): PASS 142 checks (was 122). New mock
+- run-trial-test.sh panic section (RT_PANIC_ONLY=1): PASS 142 checks at bccdc1c (gekko; was 122),
+  143 at 017fc33 and 145 at 5c8de69 (WSL, the mutant baselines). Whole run-trial-test.sh (non-panic
+  part included) at 017fc33 in WSL: PASS 573. New mock
   hooks: `drop_until`, `rr_loss` (armed by a boot id read after a get-state at or past td+n; then the
   next get-state and boot id read fail), `bootid_fail_after_pmsg`. New cases: `fix6-early-b0-silent`
   (item 1: BOOT0 at td+16, no transport td+26..45, deadline td+30), `fix6-follow-rr-loss` (item 2,
@@ -76,3 +78,24 @@ both behave as 18f. restore-after-hang.sh changes only `--status --panic`.
   22 of 142, every fix6 case among them (the fixtures fire on the old code); the fast suite with
   5e5778a's panic-score.pl: FAIL 14, every new scorer case.
 - panic-pc-test.sh (PC): PASS 32 (its PowerShell files are unchanged).
+- 017fc33 (test only): `fix6-early-b0-silent` also checks that the capture loop's deadline poll lands
+  within 3 s of T_disp + 6 min. 5c8de69 (test only): `panic-1a` also resets the phone during the
+  closure's pmsg read (lk_boot bound, pmsg_boot mismatch, scored unresolved).
+
+## Mutants (new and retargeted, plus those of the changed functions), all KILLED-ASSERT
+
+- panic-harness-mutants.sh subset (gekko, at 017fc33): 26/26 (`s6-*` 9 new: t_still before/at the
+  deadline, closure_boot missing or `mismatch`, lk/pmsg unbound, the PASS downgrade, a transfer without
+  its boot fact; retargeted `s-e7bound-unused`, `s-bound-any-boot`, `s-bound-empty-boot1`,
+  `s-bound-r1a-too`, `s-closure-boot-unchecked`, `s-1a-no-advance`; 11 existing ones of the changed
+  lines). A first run found `s-closure-boot-unchecked` alive (two row 1a fixtures lacked the closure's
+  boot facts, so they failed for that reason first): fixed in the fixtures before the commit.
+- run-trial-mutants.sh panic subset (WSL, MUT_TEST_ENV=RT_PANIC_ONLY=1, JOBS=16, MUT_WATCHDOG=4800, at
+  017fc33): 45/46: 11 `rt6-*` (the deadline check, last-wins, none/noid taken as BOOT0, pt_seen_back's
+  poll not deciding, plain boot id reads in the return checks, no A10.4 step in the follow, the exit
+  path, the BOOT1-unreadable follow and its late return, the capture loop's deadline poll), 6 `rah6-*`
+  (both refusals, the binding condition, the reads after last_kmsg and pmsg), 7 retargeted, 22 existing
+  ones of the changed paths. Survivor `rah6-pmsg-no-after-read` (no case reset the phone during the
+  closure's pmsg read): case added in 5c8de69; the six `rah6-*` again at 5c8de69: 6/6. Each first
+  failure is in the case aimed at the mutant (none by an unrelated timing check).
+
