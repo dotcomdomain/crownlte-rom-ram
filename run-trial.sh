@@ -1157,8 +1157,10 @@ if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   log "RECOVERY STILL ARMED: a new boot cannot be confirmed, so RECOVERY is not restored from here (run sheet)"
   exit 3
 elif [ "$BOOT0" = "$BOOT1" ]; then
+  # (fix7) BOOT0 read after a recorded return on another boot: rt-op.sh decides on exit; (R7 low)
+  # without the "did not run" line, which the recorded return contradicts
+  [ -z "$T_BACK" ] || { log "panic: a later read answered with the old boot id $BOOT1, but the return was already confirmed on the new boot $T_BACK_BOOT (T_back): that read does not undo it"; pt_back_exit; }
   log "TRIAL INDETERMINATE: the 4.9 boot id did not change (before $BOOT0, after $BOOT1): the trial did not run, and the reboot request may still be pending"
-  [ -z "$T_BACK" ] || pt_back_exit	# (fix7) BOOT0 read after a recorded return on another boot: rt-op.sh decides on exit
   PT_U0=$UNCERTAIN; UNCERTAIN=1
   [ -n "$PSTEP" ] && pt_follow_6min	# (fix1) A10.3 row 1a, as on the other paths that stay on BOOT0
   # (fix5, item 3) the follow saw the late reboot's return: the return checks once more, on that boot

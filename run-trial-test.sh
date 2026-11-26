@@ -2419,7 +2419,7 @@ check '[ $RC = 1 ] && grep -qx "k1-once 6.12.93-crownlte" "$PHONE/events" && has
 # BOOT0 read again after a return recorded on another boot: no follow, the exit's restore asks rt-op.sh,
 # which refuses it while the reboot is requested on that boot
 T=fix7-boot0-again; psetup fix7-boot0-again; echo "$BOOT0" > "$PHONE/boot_revert"; pgo
-check '[ $RC = 3 ] && grep -qx boot-revert "$PHONE/events" && has "TRIAL INDETERMINATE: the 4.9 boot id did not change" && has "RECOVERY is restored on exit" && ! has "following boot" && [ "$(fv back)" = unknown ] && lastv armed' "BOOT0 again after the recorded return: no follow; rt-op.sh decides on exit (rc $RC, ${DUR}s): $(grep -E "INDETERMINATE|confirmed|STILL|journal" "$PHONE/out" | tr "\n" " ")"
+check '[ $RC = 3 ] && grep -qx boot-revert "$PHONE/events" && has "a later read answered with the old boot id" && ! has "the trial did not run" && has "RECOVERY is restored on exit" && ! has "following boot" && [ "$(fv back)" = unknown ] && lastv armed' "BOOT0 again after the recorded return: no did-not-run line (R7), no follow; rt-op.sh decides on exit (rc $RC, ${DUR}s): $(grep -E "INDETERMINATE|confirmed|STILL|journal" "$PHONE/out" | tr "\n" " ")"
 # item 3: the transport answers just before the deadline, the boot id (BOOT0) just after it, then no transport:
 # a BOOT0 answer at the deadline (timed by its boot id reply): row 1a (the old code took the transport's time,
 # so the next poll, with no transport, decided "not row 1a")
@@ -2438,6 +2438,6 @@ check '[ $RC = 0 ] && ! has "force-restarts" && has "first seen back at" && [ "$
 # A return recorded, then BOOT0 read again by the first poll at or after T_disp + 20 (the BOOT1 read, after a
 # reset_reason read held past it): recorded as the row 1a poll, but no fenced-handoff line; pt_back_exit
 T=fix8-b0-after-back; psetup fix8-b0-after-back; echo "$BOOT0" > "$PHONE/boot_revert"; echo 20 > "$PHONE/rr_wait"; pgo
-check '[ $RC = 3 ] && grep -q "^rr-wait 2[1-9]$" "$PHONE/events" && grep -qx boot-revert "$PHONE/events" && [ -n "$(fv t_back_seen)" ] && [ "$(fv t_back_seen)" -lt $(( $(fv t_disp) + 20 )) ] && pf r1a_poll=boot0 && r1a_once && has "after the return was recorded on the new boot" && ! has "A10.3 row 1a: 4.9 answers" && ! has "fenced handoff" && has "RECOVERY is restored on exit" && ! has "following boot"' "BOOT0 at the row 1a deadline after a recorded return: no handoff line, the exit's restore decides (rc $RC, ${DUR}s): $(grep -E "A10.3|confirmed|handoff" "$PHONE/out" | tr "\n" " ")"
+check '[ $RC = 3 ] && grep -q "^rr-wait 2[1-9]$" "$PHONE/events" && grep -qx boot-revert "$PHONE/events" && [ -n "$(fv t_back_seen)" ] && [ "$(fv t_back_seen)" -lt $(( $(fv t_disp) + 20 )) ] && pf r1a_poll=boot0 && r1a_once && has "after the return was recorded on the new boot" && ! has "A10.3 row 1a: 4.9 answers" && ! has "fenced handoff" && has "RECOVERY is restored on exit" && ! has "following boot" && has "does not undo it" && ! has "the trial did not run"' "BOOT0 at the row 1a deadline after a recorded return: no handoff line, no did-not-run line (R7), the exit's restore decides (rc $RC, ${DUR}s): $(grep -E "A10.3|confirmed|handoff" "$PHONE/out" | tr "\n" " ")"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi
