@@ -16,9 +16,11 @@
 #                        path of an allowlisted file whose boot.img/recovery.img -> partition mapping
 #                        is established; (fix1) that file is hashed FIRST (its sha256, its single tar
 #                        member (name, size) and the member's sha256 as listed); THEN the GUI state
-#                        is read once and checked: the AP path unchanged, BL, CP and CSC empty,
-#                        Re-Partition, Nand Erase and Auto Reboot unticked (BM_GETCHECK 0; each
-#                        checkbox's WM_GETTEXT name is checked too); then, immediately before
+#                        is read once and checked: the AP path unchanged, BL, CP, CSC and (fix5)
+#                        USERDATA empty, (fix5) AP's enable checkbox ticked and those of BL, CP,
+#                        CSC and USERDATA unticked, Re-Partition, Nand Erase and Auto Reboot
+#                        unticked (BM_GETCHECK 0; each checkbox's WM_GETTEXT name is checked too:
+#                        Odin's labels, or empty for the enable boxes); then, immediately before
 #                        pressing Start, every checked control and the AP path are read again and
 #                        must equal what was checked. Anything else: refused, nothing pressed (exit 3).
 # ODIN-ALLOWLIST.txt: '#' comments; one line per archive: <name> <tar sha256> <member> <member
@@ -47,14 +49,26 @@ $AllowSha256 = '8dc52365cb9c80d3a643dbb9e2586ec3415c3308e9e06e9dfd1a00085a5bd5aa
 # path (no name of their own). Auto Reboot must be UNTICKED (A3.4 item 4, A10.4: after the flash the
 # phone stays in Download Mode and the owner leaves it by the A10.4 force restart).
 $ApButton = '1036'; $ApField = '1042'; $StartButton = '1028'
+# (fix5, item 1) also the USERDATA file field (1049, empty) and the enable checkbox beside each file
+# field (no text of their own in the map, so their WM_GETTEXT name must be empty): AP's 1031 TICKED
+# (Odin flashes a slot only while its box is ticked; setap's file choice ticks it), BL 1034, CP
+# 1032, CSC 1033 and USERDATA 1047 UNTICKED. Want: the BM_GETCHECK value start requires.
 $Ids = @{
   BL          = @{ Id = '1045'; Name = '' }	# the BL file field (an Edit): must be empty
   CP          = @{ Id = '1043'; Name = '' }	# the CP file field: must be empty
   CSC         = @{ Id = '1044'; Name = '' }	# the CSC file field: must be empty
-  RePartition = @{ Id = '1018'; Name = ' Re-Partition' }	# Options checkbox: unticked
-  NandErase   = @{ Id = '1051'; Name = ' Nand Erase' }	# Options checkbox: unticked
-  AutoReboot  = @{ Id = '1019'; Name = ' Auto Reboot' }	# Options checkbox: unticked
+  USERDATA    = @{ Id = '1049'; Name = '' }	# the USERDATA file field: must be empty
+  APOn        = @{ Id = '1031'; Name = ''; Want = '1' }	# AP's enable checkbox: ticked
+  BLOn        = @{ Id = '1034'; Name = ''; Want = '0' }	# BL's enable checkbox: unticked
+  CPOn        = @{ Id = '1032'; Name = ''; Want = '0' }	# CP's enable checkbox: unticked
+  CSCOn       = @{ Id = '1033'; Name = ''; Want = '0' }	# CSC's enable checkbox: unticked
+  USERDATAOn  = @{ Id = '1047'; Name = ''; Want = '0' }	# USERDATA's enable checkbox: unticked
+  RePartition = @{ Id = '1018'; Name = ' Re-Partition'; Want = '0' }	# Options checkbox: unticked
+  NandErase   = @{ Id = '1051'; Name = ' Nand Erase'; Want = '0' }	# Options checkbox: unticked
+  AutoReboot  = @{ Id = '1019'; Name = ' Auto Reboot'; Want = '0' }	# Options checkbox: unticked
 }
+$Fields = 'BL', 'CP', 'CSC', 'USERDATA'
+$Boxes = 'APOn', 'BLOn', 'CPOn', 'CSCOn', 'USERDATAOn', 'RePartition', 'NandErase', 'AutoReboot'
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $PC = [System.Windows.Automation.PropertyCondition]
@@ -190,30 +204,36 @@ function Test-Tar($path, $ent) {
   } finally { $fs.Dispose() }
 }
 # Get-GuiState: one read of every control start checks: an ordered list of "<key>|<name>|<value>"
-# (AP and the BL, CP, CSC fields: no name, the field's WM_GETTEXT; the options: the checkbox's
-# WM_GETTEXT name and its BM_GETCHECK)
+# (AP and the BL, CP, CSC, USERDATA fields: no name, the field's WM_GETTEXT; (fix5, item 1) the
+# five enable checkboxes and the options: the checkbox's WM_GETTEXT name and its BM_GETCHECK)
 function Get-GuiState($w) {
   $s = New-Object 'System.Collections.Generic.List[string]'
   $h = One-Hwnd $w $ApField; $v = Read-Text $h; $s.Add("AP||$v")
-  foreach ($k in 'BL', 'CP', 'CSC') { $h = One-Hwnd $w $Ids[$k].Id; $v = Read-Text $h; $s.Add("$k||$v") }
-  foreach ($k in 'RePartition', 'NandErase', 'AutoReboot') { $h = One-Hwnd $w $Ids[$k].Id; $n = Read-Text $h; $v = Read-Check $h; $s.Add("$k|$n|$v") }
+  foreach ($k in $Fields) { $h = One-Hwnd $w $Ids[$k].Id; $v = Read-Text $h; $s.Add("$k||$v") }
+  foreach ($k in $Boxes) { $h = One-Hwnd $w $Ids[$k].Id; $n = Read-Text $h; $v = Read-Check $h; $s.Add("$k|$n|$v") }
   return ,$s.ToArray()
 }
-# Test-GuiState <state> <AP path>: the checks of A3.4 item 4 on one read of the GUI
+# Test-GuiState <state> <AP path>: the checks of A3.4 item 4 on one read of the GUI; (fix5, item 1)
+# every expected control exactly once (a state without one refuses too)
 function Test-GuiState($st, [string]$tar) {
+  $seen = @{}
   foreach ($e in $st) {
     $p = $e.Split('|', 3); $k = $p[0]; $n = $p[1]; $v = $p[2]
-    switch ($k) {
-      'AP' { if ($v -cne $tar) { Refuse "the AP field holds '$v', not $tar" } }
-      { $_ -in 'BL', 'CP', 'CSC' } {
-        if ($Ids[$k].Name -ne '' -and $n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not $k" }
-        if ($v -ne '') { Refuse "$k is not empty ('$v')" } }
-      { $_ -in 'RePartition', 'NandErase', 'AutoReboot' } {
-        if ($n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not '$($Ids[$k].Name)'" }
-        if ($v -cne '0') { Refuse "$($Ids[$k].Name.Trim()) is not unticked (BM_GETCHECK $v): untick it first" } }
-      default { Refuse "unexpected control state '$k'" }
-    }
+    if ($seen.ContainsKey($k)) { Refuse "control state '$k' read twice" }
+    $seen[$k] = 1
+    if ($k -ceq 'AP') { if ($v -cne $tar) { Refuse "the AP field holds '$v', not $tar" } }
+    elseif ($k -cin $Fields) {
+      if ($n -cne '') { Refuse "control $($Ids[$k].Id) is '$n', not the $k field" }
+      if ($v -cne '') { Refuse "$k is not empty ('$v')" } }
+    elseif ($k -cin $Boxes) {
+      $lbl = if ($Ids[$k].Name -ne '') { $Ids[$k].Name.Trim() } else { "the $($k -replace 'On$', '') enable checkbox ($($Ids[$k].Id))" }
+      if ($n -cne $Ids[$k].Name) { Refuse "control $($Ids[$k].Id) is '$n', not '$($Ids[$k].Name)'" }
+      if ($v -cne $Ids[$k].Want) {
+        if ($Ids[$k].Want -ceq '1') { Refuse "$lbl is not ticked (BM_GETCHECK $v): Odin flashes AP only while it is ticked" }
+        Refuse "$lbl is not unticked (BM_GETCHECK $v): untick it first" } }
+    else { Refuse "unexpected control state '$k'" }
   }
+  foreach ($k in @('AP') + $Fields + $Boxes) { if (-not $seen.ContainsKey($k)) { Refuse "control state '$k' was not read" } }
 }
 # Test-Start: (fix1, finding 6) the allowlist (pinned), the AP field's file hashed FIRST, then one
 # read of the GUI checked; returns the entry and that checked state

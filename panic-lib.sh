@@ -53,9 +53,9 @@ PT_T15=${PANIC_T15:-900}
 PT_BOOTT=${PANIC_BOOT_SECS:-120}
 # (fix2) run-trial.sh's wait for sys.boot_completed after the return in panic mode (18f: 600 s)
 PT_BOOTC=${PANIC_BOOTC_SECS:-600}
-# (fix2, findings 4, 8) the A9.3 after-checks compared with P0a's (panic-score.pl after_equal: the same
-# keys and value shapes); the RTC alarm's time and date included
-PT_AFTER_KEYS="battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6"
+# (fix5, item 5) this file's directory: panic-score.pl beside it holds the one readability rule of
+# the A9.3 after-checks (pt_baseline_ok)
+PT_LIBDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # the phone's UFS LUNs (backup-full 2026-11-05: sda..sde); anything else in /proc/partitions but
 # loop, ram, zram and dm devices refuses (A9.3: no mmcblk, no extra sd*)
 PT_UFS_DISKS="sda sdb sdc sdd sde"
@@ -285,28 +285,21 @@ pt_ledger() { local n=$1; shift; pt_ps_ledger append "$n" "$(pt_utc) $*"; }
 # (fix2, finding 4) <dir> is the trial dir and <after> the sha256 of its panic/after-checks.txt: a P0a
 # PASS record is the only source of P1's and P4's A9.3 baseline
 pt_record() { pt_ps_ledger verdict "$1" "$(pt_utc) verdict $2 $1 $3 RETURNED $4 CAUSE $5 after $6 dir $7"; }
-# (fix2, findings 4, 8) pt_after_readable <key> <value>: a value read completely (never "unreadable")
-pt_after_readable() {
-	case "$1" in
-	battery) [[ $2 =~ ^[A-Za-z][A-Za-z\ ]*$ ]] ;;
-	rtc_alarm_irq|rtc_alrm_pending) [[ $2 =~ ^(yes|no)$ ]] ;;
-	rtc_alrm_time) [[ $2 =~ ^[0-9*]{2}:[0-9*]{2}:[0-9*]{2}$ ]] ;;
-	rtc_alrm_date) [[ $2 =~ ^[0-9*]{4}-[0-9*]{2}-[0-9*]{2}$ ]] ;;
-	rtc_dmesg|e6) [[ $2 =~ ^[0-9]+$ ]] ;;
-	*) return 1 ;;
-	esac
-}
 # (fix2, finding 4) pt_baseline_ok <after-checks file> <sha256>: the file has that sha256 and a readable
-# value for every compared key (its last line of each, as the scorer reads it)
+# value for every compared key (its last line of each, as the scorer reads it). (fix5, item 5) The
+# readability rule is the scorer's own: panic-score.pl --readable (beside this file) judges the file
+# with the very keys and rule its after_equal uses (a shell copy of the rule had let
+# battery=unreadable through), so a baseline that passes here is one the scorer can compare.
 pt_baseline_ok() {
-	local f=$1 want=$2 h k v
+	local f=$1 want=$2 h o
 	[ -f "$f" ] || { PT_WHY="the P0a A9.3 baseline $f is missing"; return 1; }
 	h=$(sha256sum < "$f" 2>/dev/null | cut -c1-64)
 	[ "$h" = "$want" ] || { PT_WHY="the P0a A9.3 baseline $f has sha256 '$h', not the recorded $want (a stale or changed attempt)"; return 1; }
-	for k in $PT_AFTER_KEYS; do
-		v=$(sed -n "s/^$k=//p" "$f" | tail -n 1); v=${v%$'\r'}
-		pt_after_readable "$k" "$v" || { PT_WHY="the P0a A9.3 baseline has no readable $k"; return 1; }
-	done
+	if ! o=$(perl "$PT_LIBDIR/panic-score.pl" --readable "$f" 2>&1) || [ "$o" != readable ]; then
+		if [[ $o =~ ^unreadable\ ([a-z0-9_]+)$ ]]; then PT_WHY="the P0a A9.3 baseline has no readable ${BASH_REMATCH[1]} (panic-score.pl's rule)"
+		else PT_WHY="the P0a A9.3 baseline could not be judged by panic-score.pl --readable ($(head -c 200 <<< "$o" | tr '\n' ' '))"; fi
+		return 1
+	fi
 }
 # (fix1, finding 1) pt_gate <step>: the A10.2 order and gates, from the ledger alone. The order is
 # P0a P0x P0b P8 N1 N2 P1 P4; a step runs only when every step before it has RETURNED PASS as its
@@ -530,27 +523,47 @@ pt_mounts_ok() {
 # (fix3, item 1; design r8 A1.4 as corrected 2026-11-25) PARAM env: sboot's LIVE env is the raw block
 # at PARAM offset 0x700000 (4 KiB block 1792): magic 0xcafe0003 at offset 0, the int array at offset
 # 0x200. (adv-env.img at the start of PARAM is the factory fallback copy, REBOOT_MODE 4 forever; it is
-# never read.) PT_PARAM_CMD (on 4.9, root): ONE read of that block, od's first 628 bytes as 32-bit
-# words, of which only line 1 (the magic and 3 header words) and lines 33-40 (words 0..28 of the int
-# array at 0x200) are kept: 4 + 29 words. No single quote in it (it runs inside su -c '...').
-PT_PARAM_CMD='dd if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1 2>/dev/null | od -An -tx4 -v -N 628 | sed -n "1p;33,40p"'
+# never read.) PT_PARAM_CMD (on 4.9, root): ONE read of that block (4096 bytes) as 32-bit words
+# (od -Ad -tx4 -v: 256 lines of a decimal offset and 4 words, then a line with the end offset), of
+# which only line 1 (offset 0: the magic and 3 header words), lines 33-39 and the offset and first
+# word of line 40 (offsets 512-624: words 0..28 of the int array at 0x200) are kept: 4 + 29 words.
+# (fix5, item 6) The read is checked whole: od's last line, the end offset (4096 exactly: od
+# counts the bytes it got, a partial last word included), then "@dd <dd's exit status>" as the last
+# line (dd's status goes through fd 3 and is printed after the whole pipeline ended; od and sed write
+# to fd 4, the command's stdout). No single quote in it (it runs inside su -c '...').
+PT_PARAM_CMD='{ r=$( { { dd if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1 2>/dev/null; echo $? >&3; } | od -Ad -tx4 -v | sed -n "1p;33,39p;40s/^\([0-9]* *[0-9a-f]*\).*/\1/p;\$p" >&4; } 3>&1 ); echo "@dd $r"; } 4>&1'
 PT_PARAM_MAGIC=cafe0003
 # pt_param_parse <PT_PARAM_CMD output>: PT_E0 PT_E2 PT_E4 PT_E28 (hex words of the int array);
-# PT_PARAM_BAD = magic | short. 1 (PT_WHY set) unless exactly 9 lines (8 of 4 words, the last of 1:
-# 33 words), every word 8 lowercase hex digits, and the first word is the magic 0xcafe0003 (fail closed:
+# PT_PARAM_BAD = magic | short. 1 (PT_WHY set) unless (fix5, item 6) the last line is "@dd 0", there
+# are exactly 11 lines, od's end offset is 4096 (the whole block), and the 9 data lines are od's
+# lines 1, 33-39 and 40 (their offsets 0, 512, 528, ... 624) with 4 words each but the last (1: 33
+# words), every word 8 lowercase hex digits, and the first word is the magic 0xcafe0003 (fail closed:
 # sboot falls back to the factory copy without it). The magic's actual value is never printed.
 pt_param_parse() {
-	local -a w=() l=()
-	local x n=0 line
+	local -a w=() l=() ls=()
+	local x i line
 	PT_E0=; PT_E2=; PT_E4=; PT_E28=; PT_PARAM_BAD=short
 	while IFS= read -r line; do
 		line=${line%$'\r'}; [ -n "${line//[[:space:]]/}" ] || continue
-		read -r -a l <<< "$line"; n=$((n + 1))
-		# od's layout: 4 words per line; line 9 (word 28 of the int array) holds 1
-		[ "${#l[@]}" = "$([ "$n" = 9 ] && echo 1 || echo 4)" ] || { PT_WHY="PARAM's raw env block: od line $n has ${#l[@]} words"; return 1; }
-		w+=("${l[@]}")
+		ls+=("$line")
 	done <<< "$1"
-	[ "$n" = 9 ] && [ "${#w[@]}" = 33 ] || { PT_WHY="PARAM's raw env block was not read whole ($n lines, ${#w[@]} words; 9 and 33 expected)"; return 1; }
+	# (fix5, item 6) dd's own exit status (the last line): anything but 0 is a failed read
+	x=; [ "${#ls[@]}" -gt 0 ] && x=${ls[${#ls[@]}-1]}
+	[[ $x =~ ^@dd\ ([0-9]+)$ ]] || { PT_WHY="PARAM's raw env block: no exit status of dd (the read did not finish)"; return 1; }
+	[ "${BASH_REMATCH[1]}" = 0 ] || { PT_WHY="PARAM's raw env block: dd exited ${BASH_REMATCH[1]}"; return 1; }
+	[ "${#ls[@]}" = 11 ] || { PT_WHY="PARAM's raw env block was not read whole (${#ls[@]} lines; 11 expected)"; return 1; }
+	# (fix5, item 6) the whole 4096-byte block: od's end offset
+	# ("-": a weakened line-count check must not abort under set -u)
+	x=${ls[9]-}
+	[[ $x =~ ^[0-9]{1,12}$ ]] && [ "$((10#$x))" = 4096 ] || { PT_WHY="PARAM's raw env block was not read whole (od's end offset is ${x//[^0-9]/}, not 4096)"; return 1; }
+	for i in 0 1 2 3 4 5 6 7 8; do
+		read -r -a l <<< "${ls[i]-}"
+		# od's layout: an offset and 4 words per line; line 9 (word 28 of the int array) holds 1
+		[ "$((${#l[@]} - 1))" = "$([ "$i" = 8 ] && echo 1 || echo 4)" ] || { PT_WHY="PARAM's raw env block: od line $((i + 1)) has $((${#l[@]} - 1)) words"; return 1; }
+		[[ ${l[0]} =~ ^[0-9]{1,12}$ ]] && [ "$((10#${l[0]}))" = "$([ "$i" = 0 ] && echo 0 || echo $((496 + 16 * i)))" ] || { PT_WHY="PARAM's raw env block: od line $((i + 1)) is not at its offset"; return 1; }
+		w+=("${l[@]:1}")
+	done
+	[ "${#w[@]}" = 33 ] || { PT_WHY="PARAM's raw env block was not read whole (${#w[@]} words; 33 expected)"; return 1; }
 	for x in "${w[@]}"; do [[ $x =~ ^[0-9a-f]{8}$ ]] || { PT_WHY="PARAM's raw env block: a word is not 8 hex digits"; return 1; }; done
 	[ "${w[0]-}" = "$PT_PARAM_MAGIC" ] || { PT_PARAM_BAD=magic; PT_WHY="PARAM's raw env block at 0x700000 has no 0xcafe0003 magic (sboot would use the factory fallback copy, A1.4)"; return 1; }
 	# ("-": never unset after the checks above; it keeps a weakened check from aborting under set -u)

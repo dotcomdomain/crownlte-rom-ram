@@ -128,7 +128,7 @@ base() { # <step>
 	local st=$1 reset=on setup="standby token $TOK"
 	case $st in P0a|P0x|P8) reset=off; setup="not ready: no gate token $TOK" ;; esac
 	SF=(step=$st nonce=$N reset=$reset t_disp=1000 boot0=b0 request=request back=1 t_back=1100 e6=0 boot_after=ok a93_pre=ok c0=42 recovery_verified=1 boot_final=ok e2_xfer=ok e7_xfer=ok
-		final_pair=bound final_boot=b1 boot1=b1 boot_seen=b1 boot_evid_end=b1)
+		final_pair=bound final_boot=b1 boot1=b1 boot_seen=b1 boot_evid_end=b1 e2_boot=b1 e7_boot=b1)
 	STF=(binding=ok token=$TOK "e1_setup=$setup" e1_pack=1 e1_panic=0 t_arm=1040)
 	SE7=("${e7two[@]}"); SE2=("${okwit[@]}"); SE1=("[    1.0] panic-test: pack $N")
 	case $st in
@@ -408,6 +408,35 @@ check '! [[ $V == *"(row 1a)"* ]] && [[ $SO == *"confirmed trial entry"* ]]' "1a
 # (fix2, finding 3) never seen back: "no" only for deadlines up to the end of the polling
 base P0a; setf back=0; setf t_back=; setf t_unseen=1500; sc; check 'is FAIL 9' "never seen back, polled past the deadline: $V"
 base P0a; setf back=0; setf t_back=; setf t_unseen=1300; sc; check 'is INCONCLUSIVE 7' "never seen back, but the polling ended before the deadline: unresolved: $V"
+T=fix5-score
+# (fix5, item 4) E2 and E7 count only when bound to boot1 (the boot id before and after each pull agreed
+# and is the return's boot)
+base P0a; setf e7_boot=mismatch; sc; check 'is INCONCLUSIVE 7 && [[ $V == *"E7 two-pass"* ]] && [[ $SO == *"NOTE E7 (last_kmsg) is not bound to the return'"'"'s boot (pulled on mismatch"* ]]' "a boot change around the E7 pull: E7 is not evidence: $V"
+base P0a; setf e2_boot=mismatch; sc; check 'is INCONCLUSIVE 7 && [[ $V == *"ordinary witness"* ]] && [[ $SO == *"NOTE E2 (pmsg) is not bound"* ]]' "a boot change around the E2 pull: E2 is not evidence: $V"
+# Sol R2-5: E2/E7 pulled on boot A, which then reset; boot_seen, boot1, boot_evid_end and final_boot all agree on B
+base P0a; setf e2_boot=a1; setf e7_boot=a1; sc; check 'is INCONCLUSIVE 7 && [[ $V == *"E7 two-pass"* ]] && [[ $V == *"ordinary witness"* ]] && [[ $SO == *"pulled on a1, the return'"'"'s boot b1"* ]]' "evidence of boot A scored with all four boot ids on B: never PASS: $V"
+base P0a; setf e2_boot=; setf e7_boot=; sc; check 'is INCONCLUSIVE 7' "evidence without a recorded boot (an older facts file): not evidence: $V"
+base P0a; setf boot1=; setf e2_boot=; setf e7_boot=; sc; check '! is PASS 7' "no boot1 at all: nothing bound: $V"
+for st in P0b P1 P4; do base $st; setf e7_boot=b2; sc; check '! [[ $V == "RETURNED PASS"* ]]' "$st with E7 from another boot: no PASS: $V"; done
+# an unbound E2/E7 is never a FAIL item either (rows 2, 3)
+base P0a; setf e2_boot=a1; SE2+=("[ 140.0] trial panic reset: commit on CPU1: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0"); sc
+check '! is FAIL 2 && is INCONCLUSIVE 7' "a route line in an unbound E2: not row 2's FAIL: $V"
+base P0a; setf boot1=; setf e2_boot=; SE2+=("[ 140.0] trial panic reset: commit on CPU1: INFORM normal, reset-disable clear, WDT-PMU disable 0x0 mask 0x0 pend 0x0"); sc
+check '! is FAIL 2' "no boot1 and no e2_boot: E2 is not bound (an empty id binds nothing): $V"
+base P0b; setf e7_boot=a1; SE7=("${e7three[@]}"); sc; check '! is FAIL 3 && [[ $V == "RETURNED INCONCLUSIVE"* ]]' "three passes in an unbound E7: not row 3's FAIL: $V"
+base P0a; setf e7_xfer=fail; setf e7_boot=mismatch; sc; check '[[ $SO != *"NOTE E7 (last_kmsg) is not bound"* ]]' "no binding note for a transfer that already failed: $V"
+r1a P0a; HANDOFF=$HOFF CLOS=$CLOSE PMSGH=1; SE2=("${E2H[@]}"); SE1=(); setf e2_boot=; setf e7_boot=; sc; HANDOFF=; CLOS=; PMSGH=
+check 'is INCONCLUSIVE 1a && [[ $V == *"no trial boot"* ]]' "row 1a: the closure's evidence is bound by its fence, not by e2_boot/e7_boot: $V"
+# (fix5, item 5) the one readability rule: panic-score.pl --readable
+printf '%s\n' "$AF0" > "$W/rd.txt"; check '[ "$(perl "$SC" --readable "$W/rd.txt")" = readable ]' "--readable: a complete after-checks file"
+printf '%s\n' "${AF0/battery=Charging/battery=unreadable}" > "$W/rd.txt"; RO=$(perl "$SC" --readable "$W/rd.txt"); RRC=$?
+check '[ "$RO" = "unreadable battery" ] && [ $RRC = 1 ]' "--readable: battery=unreadable is not readable (rc $RRC: $RO)"
+for kv in battery= rtc_alarm_irq=maybe rtc_alrm_pending= rtc_alrm_time=7:30 rtc_alrm_date=unreadable rtc_dmesg=x e6=nomagic; do
+	printf '%s\n' "$AF0" "$kv" > "$W/rd.txt"; RO=$(perl "$SC" --readable "$W/rd.txt"); check '[ "$RO" = "unreadable ${kv%%=*}" ]' "--readable: the last $kv line counts: $RO"
+done
+printf '%s\n' "$AF0" | sed /^e6=/d > "$W/rd.txt"; check '[ "$(perl "$SC" --readable "$W/rd.txt")" = "unreadable e6" ]' "--readable: a missing key"
+check '[ "$(perl "$SC" --readable "$W/no-such-file")" = "unreadable battery" ] && ! perl "$SC" --readable "$W/no-such-file" > /dev/null && ! perl "$SC" --readable > /dev/null 2>&1' "--readable: no file, no argument"
+printf '%s\r\n' "${AF0//$'\n'/$'\r\n'}" > "$W/rd.txt"; check '[ "$(perl "$SC" --readable "$W/rd.txt")" = readable ]' "--readable: CRLF lines"
 
 # ---- panic-lib.sh ------------------------------------------------------------------------------------
 PANIC_ROLLBACK=$W/rb; PANIC_LEDGER_DIR=$W/ledger; PANIC_SSH=$W/ssh; PSH=$W/ps; CYG=$W/cygpath; TOOLS=$SRC
@@ -570,7 +599,7 @@ check '[ "$(sha256sum < "$W/pb.bin" | cut -c1-64)" = fd56bcd253f7fb35ee5970296cb
 check '[[ $PT_PARAM_CMD == *"if=/dev/block/by-name/PARAM bs=4096 skip=1792 count=1"* ]] && [[ $PT_PARAM_CMD != *"'"'"'"* ]] && [[ $PT_PARAM_CMD != *adv-env* ]]' "one read of block 1792 (0x700000), no single quote, never adv-env.img"
 pfile "$W/pb.bin" "$W/param.img"; prun "$W/param.img"
 check 'pt_param_parse "$PO" && [ "$PT_E0 $PT_E2 $PT_E4 $PT_E28" = "00000000 00004f4c 00000000 00000000" ] && [ -z "$PT_PARAM_BAD" ]' "the fixture through the real command: env[0]=0 env[2]=0x4f4c env[4]=0 env[0x1c]=0 (${PT_WHY:-})"
-check '[ "$(wc -w <<< "$PO")" = 33 ] && [ "$(wc -l <<< "$PO")" = 9 ]' "the command returns only the magic line and words 0..28 (33 words, 9 lines)"
+check '[ "$(( $(sed -n 1,9p <<< "$PO" | wc -w) - 9 ))" = 33 ] && [ "$(wc -l <<< "$PO")" = 11 ] && [ "$(sed -n 1,9p <<< "$PO" | cut -d" " -f1 | tr "\n" " ")" = "0000000 0000512 0000528 0000544 0000560 0000576 0000592 0000608 0000624 " ] && [ "$(sed -n 10,11p <<< "$PO" | tr "\n" " ")" = "0004096 @dd 0 " ]' "(fix5) the command returns only the magic line and words 0..28 (33 words in 9 lines at offsets 0, 512-624), od's end offset and dd's status: $(tr "\n" "|" <<< "$PO")"
 pt_param_parse "$(sed 's/$/\r/' <<< "$PO")"; check '[ $? = 0 ] && [ "$PT_E2" = 00004f4c ]' "CRLF (adb shell) output parses"
 pblock cafe0003 4 4f4c 0 9 > "$W/pb2.bin"; pfile "$W/pb2.bin" "$W/param.img"; prun "$W/param.img"
 check 'pt_param_parse "$PO" && [ "$PT_E0 $PT_E28" = "00000004 00000009" ]' "REBOOT_MODE 4 and FORCE_UPLOAD 9 read from the right words"
@@ -583,12 +612,30 @@ check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = magic ] && [[ $PT_WHY == *"
 check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = magic ]' "a zero block at 0x700000 (only the factory copy at the start): refused"
 pfile "$W/pb.bin" "$W/param.img"; truncate -s $((0x700000 + 300)) "$W/param.img"; prun "$W/param.img"
 check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ]' "a short read (PARAM ends 300 bytes into the block): refused ($PT_WHY)"
-prun "$W/no-such-param"; check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ]' "an unreadable PARAM (no output): refused"
+prun "$W/no-such-param"; check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ] && [[ $PT_WHY == *"dd exited 1"* ]]' "an unreadable PARAM (dd fails, no data): refused ($PT_WHY)"
+# (fix5, item 6) the whole 4 KiB block, and dd's own exit status
+pfile "$W/pb.bin" "$W/param.img"; truncate -s $((0x700000 + 1024)) "$W/param.img"; prun "$W/param.img"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ] && [[ $PT_WHY == *"end offset is 0001024, not 4096"* ]]' "(fix5) a 1 KiB prefix of the block (dd exits 0; the old 628-byte check passed it): refused ($PT_WHY)"
+pfile "$W/pb.bin" "$W/param.img"; truncate -s $((0x700000 + 4094)) "$W/param.img"; prun "$W/param.img"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ] && [[ $PT_WHY == *"end offset is 0004094"* ]]' "(fix5) the block 2 bytes short (od pads the last word: only its end offset tells): refused ($PT_WHY)"
+pfile "$W/pb.bin" "$W/param.img"; truncate -s $((0x700000 + 640)) "$W/param.img"; prun "$W/param.img"
+check '! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ]' "(fix5) 640 bytes (od line 40 is the last data line): refused ($PT_WHY)"
+mkdir -p "$W/fdd"; printf '#!/bin/sh\n/bin/dd "$@"; exit 3\n' > "$W/fdd/dd"; chmod +x "$W/fdd/dd"
+pfile "$W/pb.bin" "$W/param.img"; PO=$(PATH=$W/fdd:$PATH sh -c "${PT_PARAM_CMD//\/dev\/block\/by-name\/PARAM/$W/param.img}")
+check '[[ $PO == *"@dd 3" ]] && [ "$(wc -l <<< "$PO")" = 11 ] && ! pt_param_parse "$PO" && [ "$PT_PARAM_BAD" = short ] && [[ $PT_WHY == *"dd exited 3"* ]] && [ -z "$PT_E0" ]' "(fix5) the whole block read, but dd exits 3: refused ($PT_WHY)"
+pfile "$W/pb.bin" "$W/param.img"; prun "$W/param.img"; PO0=$PO
+check '! pt_param_parse "$(sed \$d <<< "$PO0")" && [[ $PT_WHY == *"no exit status of dd"* ]]' "(fix5) no dd status line: refused"
+check '! pt_param_parse "$(sed "s/^@dd 0$/@dd 0x/" <<< "$PO0")" && ! pt_param_parse "$(sed "s/^0004096$/0004095/" <<< "$PO0")" && ! pt_param_parse "$(sed "s/^0004096$/0004096 x/" <<< "$PO0")" && ! pt_param_parse "$(sed "10d" <<< "$PO0")"' "(fix5) a malformed status, another end offset, a malformed or missing end offset line: refused"
+check '[ "$(sed -n 10p <<< "$PO0")" = 0004096 ] && pt_param_parse "$(sed "s/^0004096$/4096/" <<< "$PO0")"' "(fix5) the end offset is read as a number (its width is od's)"
+check '! pt_param_parse "$(sed "2s/^0000512/0000528/" <<< "$PO0")" && [[ $PT_WHY == *"od line 2 is not at its offset"* ]] && ! pt_param_parse "$(sed "1s/^0000000/0000016/" <<< "$PO0")" && ! pt_param_parse "$(sed "9s/^0000624/0000640/" <<< "$PO0")"' "(fix5) a data line at another offset (not od line 1, 33-40): refused"
+check '! pt_param_parse "$(sed "1i 0000000 00000000 00000000 00000000 00000000" <<< "$PO0")" && ! pt_param_parse "$(sed "10a 0000640" <<< "$PO0")" && [[ $PT_WHY == *"12 lines; 11 expected"* ]]' "(fix5) an extra data line; an extra line after the end offset: refused"
+cp "$W/pb.bin" "$W/pb6.bin"; perl -e 'print pack("V", 0xdeadbeef)' | dd of="$W/pb6.bin" bs=1 seek=4092 conv=notrunc 2>/dev/null; pfile "$W/pb6.bin" "$W/param.img"; prun "$W/param.img"
+check 'pt_param_parse "$PO" && [[ $PO != *deadbeef* ]]' "(fix5) the block's last words never come over (no content beyond words 0..28)"
 pw=$(printf '%08x ' 0 3 0x4f4c 0 0 0 0 0 0 0 0x55ff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 9)
 check '! pt_param_parse "$pw"' "fix2's 29-word adv-env output: refused"
 pfile "$W/pb.bin" "$W/param.img"; prun "$W/param.img"; PO0=$PO
 check '! pt_param_parse "$PO0'$'\n'' 00000000" && ! pt_param_parse "$(sed 1d <<< "$PO0")" && ! pt_param_parse "$(sed "1s/ [0-9a-f]*$//" <<< "$PO0")"' "an extra line, a missing magic line, a 3-word first line: refused"
-check '! pt_param_parse "$(sed "5s/^ [0-9a-f]*/ zzzzzzzz/" <<< "$PO0")" && ! pt_param_parse "$(sed "9s/$/ 00000000/" <<< "$PO0")" && ! pt_param_parse "$(sed "1s/cafe0003/CAFE0003/" <<< "$PO0")"' "a non-hex word, a 2-word last line, upper case: refused"
+check '! pt_param_parse "$(sed "5s/ [0-9a-f]*$/ zzzzzzzz/" <<< "$PO0")" && ! pt_param_parse "$(sed "9s/$/ 00000000/" <<< "$PO0")" && ! pt_param_parse "$(sed "1s/cafe0003/CAFE0003/" <<< "$PO0")"' "a non-hex word, a 2-word last line, upper case: refused"
 check '! pt_param_parse "$(sed "1s/ [0-9a-f]*$//; 2s/^/ 00000000/" <<< "$PO0")" && [[ $PT_WHY == *"od line 1 has 3 words"* ]]' "33 words in 9 lines but not in od's layout (a word moved from line 1 to line 2): refused"
 T=lib-ledger
 # the fake powershell runs panic-ledger.ps1's contract (CreateNew = noclobber; append = existing only)
@@ -656,6 +703,14 @@ check '! gate P1 && [[ $PT_WHY == *"stale or changed"* ]]' "a baseline file chan
 printf '%s\n' "${AF0/rtc_dmesg=0/rtc_dmesg=unreadable}" > "$W/p0a/panic/after-checks.txt"; P0AU=$(sha256sum < "$W/p0a/panic/after-checks.txt" | cut -c1-64)
 GAFTER=$P0AU GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
 check '! gate P1 && [[ $PT_WHY == *"no readable rtc_dmesg"* ]]' "a baseline with an unreadable value (P1 could never PASS): refused: ${PT_WHY:-}"
+# (fix5, item 5; Sol R2-4) battery=unreadable passed the shell's own copy of the rule: the gate now uses the scorer's
+printf '%s\n' "${AF0/battery=Charging/battery=unreadable}" > "$W/p0a/panic/after-checks.txt"; P0AU=$(sha256sum < "$W/p0a/panic/after-checks.txt" | cut -c1-64)
+GAFTER=$P0AU GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check '! gate P1 && [[ $PT_WHY == *"no readable battery (panic-score.pl'"'"'s rule)"* ]]' "(fix5) a baseline with battery=unreadable: refused (the scorer would reject it): ${PT_WHY:-}"
+check '! gate P4' "and P4"
+printf '%s\n' "$AF0" "e6=nomagic" > "$W/p0a/panic/after-checks.txt"; P0AU=$(sha256sum < "$W/p0a/panic/after-checks.txt" | cut -c1-64)
+GAFTER=$P0AU GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
+check '! gate P1 && [[ $PT_WHY == *"no readable e6"* ]]' "(fix5) the last line of a key counts (e6=nomagic after e6=0): ${PT_WHY:-}"
 GAFTER=$P0AS GDIR=$W/p0a-gone gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS
 check '! gate P1 && [[ $PT_WHY == *missing* ]]' "a baseline file that is gone: refused"
 printf '%s\n' "$AF0" > "$W/p0a/panic/after-checks.txt"; GAFTER=$P0AS GDIR=$W/p0a gres 1000000000000011 P0a 2026-11-26T01:30:00Z PASS

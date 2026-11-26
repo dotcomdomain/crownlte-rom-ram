@@ -20,7 +20,7 @@ $want = 'Test-GuiState', 'Get-GuiState', 'One-Hwnd', 'Find-Hwnds', 'Odin-Hwnd', 
 $fns = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) { if ($f.Name -in $want) { Invoke-Expression $f.Extent.Text } }
 $asg = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Parent -is [System.Management.Automation.Language.NamedBlockAst] }, $false)
-foreach ($a in $asg) { if ($a.Left.Extent.Text -in '$Ids', '$ApButton', '$ApField', '$StartButton') { Invoke-Expression $a.Extent.Text } }
+foreach ($a in $asg) { if ($a.Left.Extent.Text -in '$Ids', '$ApButton', '$ApField', '$StartButton', '$Fields', '$Boxes') { Invoke-Expression $a.Extent.Text } }
 $at = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Add-Type' -and $args[0].Extent.Text -like '*class OdinW32*' }, $true)
 foreach ($a in $at) { Invoke-Expression $a.Extent.Text }
 function Refuse([string]$why) { throw "refused: $why" }
@@ -30,19 +30,22 @@ function T($name, [scriptblock]$body, $want) {
 }
 
 # ---- the control table (Win32 map, odin-controls-win32-20261125.txt) ----
-$map = @{ BL = '1045|'; CP = '1043|'; CSC = '1044|'; RePartition = '1018| Re-Partition'; NandErase = '1051| Nand Erase'; AutoReboot = '1019| Auto Reboot' }
+# (fix5, item 1) with the USERDATA field and the five enable checkboxes (AP's ticked, the others unticked)
+$map = @{ BL = '1045||'; CP = '1043||'; CSC = '1044||'; USERDATA = '1049||'; APOn = '1031||1'; BLOn = '1034||0'; CPOn = '1032||0'; CSCOn = '1033||0'; USERDATAOn = '1047||0'
+  RePartition = '1018| Re-Partition|0'; NandErase = '1051| Nand Erase|0'; AutoReboot = '1019| Auto Reboot|0' }
 $tab = $true
-foreach ($k in $map.Keys) { if ("$($Ids[$k].Id)|$($Ids[$k].Name)" -cne $map[$k]) { $tab = $false } }
-Ok 'control table = the Win32 map (BL 1045, CP 1043, CSC 1044, Re-Partition 1018, Nand Erase 1051, Auto Reboot 1019, names with the leading space)' ($tab -and $Ids.Count -eq 6)
+foreach ($k in $map.Keys) { if ("$($Ids[$k].Id)|$($Ids[$k].Name)|$($Ids[$k].Want)" -cne $map[$k]) { $tab = $false } }
+Ok 'control table = the Win32 map (BL 1045, CP 1043, CSC 1044, USERDATA 1049; enable boxes AP 1031 ticked, BL 1034, CP 1032, CSC 1033, USERDATA 1047 unticked; Re-Partition 1018, Nand Erase 1051, Auto Reboot 1019 unticked, names with the leading space)' ($tab -and $Ids.Count -eq 12)
+Ok '(fix5) the fields and boxes start reads, in order' ((($Fields -join ',') -ceq 'BL,CP,CSC,USERDATA') -and (($Boxes -join ',') -ceq 'APOn,BLOn,CPOn,CSCOn,USERDATAOn,RePartition,NandErase,AutoReboot'))
 Ok 'AP button 1036, AP field 1042, Start 1028' ("$ApButton $ApField $StartButton" -eq '1036 1042 1028')
 
 # ---- mocked HWND reads ----
 $tar = 'C:\x\daily-boot.tar'
 function New-Fake {
   # id -> handles; handle -> text / check state
-  $script:FH = @{ 1042 = @(42); 1045 = @(45); 1043 = @(43); 1044 = @(44); 1018 = @(18); 1051 = @(51); 1019 = @(19) }
-  $script:FT = @{ 42 = $tar; 45 = ''; 43 = ''; 44 = ''; 18 = ' Re-Partition'; 51 = ' Nand Erase'; 19 = ' Auto Reboot' }
-  $script:FC = @{ 18 = 0; 51 = 0; 19 = 0 }
+  $script:FH = @{ 1042 = @(42); 1045 = @(45); 1043 = @(43); 1044 = @(44); 1049 = @(49); 1031 = @(31); 1034 = @(34); 1032 = @(32); 1033 = @(33); 1047 = @(47); 1018 = @(18); 1051 = @(51); 1019 = @(19) }
+  $script:FT = @{ 42 = $tar; 45 = ''; 43 = ''; 44 = ''; 49 = ''; 31 = ''; 34 = ''; 32 = ''; 33 = ''; 47 = ''; 18 = ' Re-Partition'; 51 = ' Nand Erase'; 19 = ' Auto Reboot' }
+  $script:FC = @{ 31 = 1; 34 = 0; 32 = 0; 33 = 0; 47 = 0; 18 = 0; 51 = 0; 19 = 0 }
 }
 function Find-Hwnds($w, [int]$id) { if ($script:FH.ContainsKey($id)) { return [IntPtr[]]@($script:FH[$id] | ForEach-Object { [IntPtr]$_ }) }; return [IntPtr[]]@() }
 function Read-Text($h) { $k = [int]$h.ToInt64(); if (-not $script:FT.ContainsKey($k) -or $null -eq $script:FT[$k]) { Refuse "WM_GETTEXT failed on window $h" }; return $script:FT[$k] }
@@ -50,7 +53,7 @@ function Read-Check($h) { $k = [int]$h.ToInt64(); if (-not $script:FC.ContainsKe
 $W0 = $null
 function G { $st = Get-GuiState $W0; Test-GuiState $st $tar }
 New-Fake; $st = Get-GuiState $W0
-Ok 'Get-GuiState: AP, BL, CP, CSC by WM_GETTEXT; the options by WM_GETTEXT name and BM_GETCHECK, in order' (($st -join ';') -ceq "AP||$tar;BL||;CP||;CSC||;RePartition| Re-Partition|0;NandErase| Nand Erase|0;AutoReboot| Auto Reboot|0") ($st -join ';')
+Ok 'Get-GuiState: AP, BL, CP, CSC, USERDATA by WM_GETTEXT; the enable boxes and the options by WM_GETTEXT name and BM_GETCHECK, in order' (($st -join ';') -ceq "AP||$tar;BL||;CP||;CSC||;USERDATA||;APOn||1;BLOn||0;CPOn||0;CSCOn||0;USERDATAOn||0;RePartition| Re-Partition|0;NandErase| Nand Erase|0;AutoReboot| Auto Reboot|0") ($st -join ';')
 New-Fake; T 'good state' { G } 'pass'
 New-Fake; $FT[42] = 'C:\x\other.tar'; T 'AP holds another file' { G } 'AP field'
 New-Fake; $FT[45] = 'C:\bl.tar'; T 'BL not empty' { G } 'BL is not empty'
@@ -67,6 +70,25 @@ New-Fake; $FH.Remove(1042); T 'AP field not found' { G } 'control 1042 found 0 t
 New-Fake; $FT[44] = $null; T 'WM_GETTEXT fails on CSC' { G } 'WM_GETTEXT failed'
 New-Fake; $FC[51] = -1; T 'BM_GETCHECK fails on Nand Erase' { G } 'BM_GETCHECK failed'
 New-Fake; T 'an unexpected entry in the state' { Test-GuiState ((Get-GuiState $W0) + 'X|y|z') $tar } 'unexpected'
+# (fix5, item 1) the USERDATA field and the enable checkboxes (Sol harness R3 #1: a leftover enabled USERDATA)
+New-Fake; $FT[49] = 'C:\ud.tar'; T 'USERDATA not empty' { G } 'USERDATA is not empty'
+New-Fake; $FC[47] = 1; T 'USERDATA enable box ticked (BM_GETCHECK 1)' { G } 'the USERDATA enable checkbox (1047) is not unticked'
+New-Fake; $FT[49] = 'C:\ud.tar'; $FC[47] = 1; T 'a leftover enabled USERDATA selection (field and box)' { G } 'USERDATA is not empty'
+New-Fake; $FC[34] = 1; T 'BL enable box ticked' { G } 'the BL enable checkbox (1034) is not unticked'
+New-Fake; $FC[32] = 1; T 'CP enable box ticked' { G } 'the CP enable checkbox (1032) is not unticked'
+New-Fake; $FC[33] = 2; T 'CSC enable box indeterminate' { G } 'the CSC enable checkbox (1033) is not unticked'
+New-Fake; $FC[31] = 0; T 'AP enable box unticked' { G } 'the AP enable checkbox (1031) is not ticked'
+New-Fake; $FC[31] = 2; T 'AP enable box indeterminate' { G } 'the AP enable checkbox (1031) is not ticked'
+New-Fake; $FT[47] = ' Auto Reboot'; T 'a named checkbox at the USERDATA enable id' { G } "control 1047 is ' Auto Reboot', not ''"
+New-Fake; $FH.Remove(1049); T 'USERDATA field not found' { G } 'control 1049 found 0 times'
+New-Fake; $FH.Remove(1031); T 'AP enable box not found' { G } 'control 1031 found 0 times'
+New-Fake; $FH[1047] = @(47, 48); T 'two windows with the USERDATA enable id' { G } 'control 1047 found 2 times'
+New-Fake; $FC[47] = -1; T 'BM_GETCHECK fails on the USERDATA enable box' { G } 'BM_GETCHECK failed'
+New-Fake; T 'a state without the USERDATA enable box' { Test-GuiState @((Get-GuiState $W0) | Where-Object { $_ -notlike 'USERDATAOn|*' }) $tar } "'USERDATAOn' was not read"
+New-Fake; T 'a state with an entry twice' { Test-GuiState ((Get-GuiState $W0) + 'BLOn||0') $tar } "'BLOn' read twice"
+New-Fake; T 'a file field entry with a name' { Test-GuiState @((Get-GuiState $W0) | ForEach-Object { if ($_ -ceq 'BL||') { 'BL|x|' } else { $_ } }) $tar } "control 1045 is 'x', not the BL field"
+New-Fake; $a = Get-GuiState $W0; $FT[49] = 'C:\ud.tar'; $b = Get-GuiState $W0
+Ok 'a USERDATA file chosen after the check is detected by the pre-Start comparison' (($a -join "`n") -cne ($b -join "`n"))
 # the pre-Start comparison as start does it
 New-Fake; $a = Get-GuiState $W0; $FC[19] = 1; $b = Get-GuiState $W0
 Ok 'a change after the check is detected (Auto Reboot ticked in between)' (($a -join "`n") -cne ($b -join "`n"))
@@ -92,14 +114,19 @@ public static class FakeOdin {
 $top = [FakeOdin]::Top()
 if ($top -eq [IntPtr]::Zero) { 'FAIL real: no window could be created'; "cases $($script:n + 1)"; exit 1 }
 try {
-  [void][FakeOdin]::Edit($top, 1042, $tar); [void][FakeOdin]::Edit($top, 1045, ''); [void][FakeOdin]::Edit($top, 1043, ''); [void][FakeOdin]::Edit($top, 1044, '')
+  [void][FakeOdin]::Edit($top, 1042, $tar); [void][FakeOdin]::Edit($top, 1045, ''); [void][FakeOdin]::Edit($top, 1043, ''); [void][FakeOdin]::Edit($top, 1044, ''); [void][FakeOdin]::Edit($top, 1049, '')
+  # (fix5) the enable boxes beside the file fields (no text), AP's ticked
+  $apon = [FakeOdin]::Box($top, 1031, ''); [FakeOdin]::SetCheck($apon, 1); [void][FakeOdin]::Box($top, 1034, ''); [void][FakeOdin]::Box($top, 1032, ''); [void][FakeOdin]::Box($top, 1033, ''); $udon = [FakeOdin]::Box($top, 1047, '')
   $opt = [FakeOdin]::Pane($top, 2000)	# the hidden Options tab
   [void][FakeOdin]::Box($opt, 1018, ' Re-Partition'); [void][FakeOdin]::Box($opt, 1051, ' Nand Erase'); $ar = [FakeOdin]::Box($opt, 1019, ' Auto Reboot')
   [void][FakeOdin]::Box($top, 1028, 'Start')
   $W0 = [pscustomobject]@{ Current = [pscustomobject]@{ NativeWindowHandle = [int]$top.ToInt64() } }
   T 'real windows: Get-GuiState + Test-GuiState pass on a correct GUI' { G } 'pass'
   $st = Get-GuiState $W0
-  Ok 'real windows: the state read by WM_GETTEXT/BM_GETCHECK (options found inside the hidden child)' (($st -join ';') -ceq "AP||$tar;BL||;CP||;CSC||;RePartition| Re-Partition|0;NandErase| Nand Erase|0;AutoReboot| Auto Reboot|0") ($st -join ';')
+  Ok 'real windows: the state read by WM_GETTEXT/BM_GETCHECK (options found inside the hidden child)' (($st -join ';') -ceq "AP||$tar;BL||;CP||;CSC||;USERDATA||;APOn||1;BLOn||0;CPOn||0;CSCOn||0;USERDATAOn||0;RePartition| Re-Partition|0;NandErase| Nand Erase|0;AutoReboot| Auto Reboot|0") ($st -join ';')
+  [FakeOdin]::SetCheck($udon, 1); T 'real windows: the USERDATA enable box ticked' { G } 'the USERDATA enable checkbox (1047) is not unticked'
+  [FakeOdin]::SetCheck($udon, 0); [FakeOdin]::SetCheck($apon, 0); T 'real windows: the AP enable box unticked' { G } 'the AP enable checkbox (1031) is not ticked'
+  [FakeOdin]::SetCheck($apon, 1)
   [FakeOdin]::SetCheck($ar, 1); T 'real windows: Auto Reboot ticked (BM_GETCHECK 1)' { G } 'Auto Reboot is not unticked'
   [FakeOdin]::SetCheck($ar, 0); T 'real windows: unticked again' { G } 'pass'
   $dup = [FakeOdin]::Edit($top, 1043, ''); T 'real windows: two windows with the CP id' { G } 'control 1043 found 2 times'; [void][FakeOdin]::DestroyWindow($dup)

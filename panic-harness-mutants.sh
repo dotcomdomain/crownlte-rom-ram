@@ -74,15 +74,22 @@ mut l-partitions-any-sd $L 's#\[\[ " \$PT_UFS_DISKS " == \*" \$dsk "\* \]\] ||#t
 mut l-usb-unchecked $L 's#^pt_usb_ok() {$#pt_usb_ok() { return 0;#'
 mut l-mounts-rw-ok $L 's#\*,rw,\*) PT_WHY=#*,rwX,*) PT_WHY=#'
 # (fix3, item 1) the live raw env block at PARAM 0x700000
-mut l-param-count $L 's#^\t\[ "\$n" = 9 \] \&\& \[ "\${\#w\[@\]}" = 33 \] ||#\ttrue ||#'
-mut l-param-layout-unchecked $L 's#^\t\t\[ "\${\#l\[@\]}" = "\$(\[ "\$n" = 9 \] \&\& echo 1 || echo 4)" \] ||#\t\ttrue ||#'
+mut l-param-count $L 's#^\t\[ "\${\#ls\[@\]}" = 11 \] ||#\ttrue ||#'
+mut l-param-layout-unchecked $L 's#^\t\t\[ "\$((\${\#l\[@\]} - 1))" = "\$(\[ "\$i" = 8 \] \&\& echo 1 || echo 4)" \] ||#\t\ttrue ||#'
 mut l-param-hex-unchecked $L 's#for x in "\${w\[@\]}"; do \[\[ \$x =~ ^\[0-9a-f\]{8}\$ \]\] ||#for x in "${w[@]}"; do true ||#'
 mut l-param-magic-unchecked $L 's#^\t\[ "\${w\[0\]-}" = "\$PT_PARAM_MAGIC" \] ||#\ttrue ||#'
 mut l-param-magic-kind $L 's#{ PT_PARAM_BAD=magic; PT_WHY="PARAM#{ PT_PARAM_BAD=short; PT_WHY="PARAM#'
 mut l-param-e28-word $L 's#PT_E28=\${w\[32\]-}#PT_E28=${w[31]-}#'
 mut l-param-e0-word $L 's#PT_E0=\${w\[4\]-}#PT_E0=${w[5]-}#'
 mut l-param-block-wrong $L 's#bs=4096 skip=1792 count=1#bs=4096 skip=0 count=1#'
-mut l-param-lines-wrong $L 's#sed -n "1p;33,40p"#sed -n "1p;2,9p"#'
+mut l-param-lines-wrong $L 's#sed -n "1p;33,39p;40s#sed -n "1p;2,8p;9s#'
+# (fix5, item 6) dd's exit status and the whole 4096-byte block
+mut l-param-dd-status-ignored $L 's#^\t\[ "\${BASH_REMATCH\[1\]}" = 0 \] || { PT_WHY="PARAM.s raw env block: dd exited#\ttrue || { PT_WHY="PARAM raw env block: dd exited#'
+mut l-param-dd-status-faked $L 's#count=1 2>/dev/null; echo \$? >\&3; }#count=1 2>/dev/null; echo 0 >\&3; }#'
+mut l-param-endoffset-unchecked $L 's#^\t\[\[ \$x =~ ^\[0-9\]{1,12}\$ \]\] \&\& \[ "\$((10\#\$x))" = 4096 \] ||#\ttrue ||#'
+mut l-param-od-N628 $L 's#od -Ad -tx4 -v |#od -Ad -tx4 -v -N 628 |#'
+mut l-param-line-offset-unchecked $L 's#^\t\t\[\[ \${l\[0\]} =~ ^\[0-9\]{1,12}\$ \]\] \&\& \[ "\$((10\#\${l\[0\]}))" = .*\] ||#\t\ttrue ||#'
+mut l-param-word29-sent $L 's#40s/^\\(\[0-9\]\* \*\[0-9a-f\]\*\\).\*/\\1/p#40p#'
 mut l-param-magic-printed $L 's#has no 0xcafe0003 magic (sboot#has no 0xcafe0003 magic (it is ${w[0]}; sboot#'
 # ---- (fix1) panic-lib.sh: findings 1, 6, 7 ----
 mut l-usb-ok-not-required $L 's#^\t\[ "\$ok" = 1 \] || { PT_WHY="the USB driver enumeration did not complete#\ttrue || { PT_WHY="the USB driver enumeration did not complete#'
@@ -112,7 +119,7 @@ mut l-record-not-createnew $L 's#^pt_record() { pt_ps_ledger verdict "\$1"#pt_re
 mut l-record-no-dir $L 's# after \$6 dir \$7"; }# after $6"; }#'
 mut l-gate-no-baseline $L 's#^\t\t\tcase "\$st" in P1|P4)$#\t\t\tcase "$st" in XX)#'
 mut l-gate-baseline-unpinned $L 's#^\t\[ "\$h" = "\$want" \] || { PT_WHY="the P0a A9.3 baseline#\ttrue || { PT_WHY="the P0a A9.3 baseline#'
-mut l-gate-baseline-unreadable-ok $L 's#pt_after_readable "\$k" "\$v" || { PT_WHY=#true || { PT_WHY=#'
+mut l-gate-baseline-unreadable-ok $L 's#^\tif ! o=\$(perl "\$PT_LIBDIR/panic-score.pl" --readable "\$f" 2>\&1) || \[ "\$o" != readable \]; then#\tif false; then#'
 mut l-gate-p0a-any-record $L 's#^\t\tif \[ -z "\${lt\[\$sp\]:-}" \] || \[\[ \$u > \${lt\[\$sp\]} \]\]; then lt\[\$sp\]=\$u; lv\[\$sp\]=\$v$#\t\t[ "$sp" = P0a ] \&\& { PT_P0A_NONCE=$b; PT_P0A_AFTER=$vah; PT_P0A_DIR=$vdir; }; if [ -z "${lt[$sp]:-}" ] || [[ $u > ${lt[$sp]} ]]; then lt[$sp]=$u; lv[$sp]=$v#'
 mut l-gate-afterdir-unchecked $L 's#^\t\t\t\t\[ "\$va" = after \] \&\& .* ||$#\t\t\t\ttrue ||#'
 # ---- panic-e7.pl ----
@@ -177,6 +184,18 @@ mut s-intent-ignored $S 's#^\tif (defined \$intent{\$k} || defined num(\$t)) {#\
 mut s-ledger-outcome-ignored $S 's#^\tif (defined \$lout{\$k}) {#\tif (0) {#'
 mut s-empty-fact-shadows $S "s#^sub nz { for (@_) { return \$_ if defined \$_ \&\& \$_ ne '' } return ''; }#sub nz { return \$_[0] // \$_[1] // ''; }#"
 mut s-readable-any $S 's#^sub readable { my (\$k, \$v) = @_;#sub readable { return 1; my ($k, $v) = @_;#'
+# (fix5, item 5) the one readability rule and its --readable mode
+mut s-readable-unreadable-ok $S "s#^sub readable { my (\$k, \$v) = @_; return 0 unless defined \$v \&\& \$v ne '' \&\& \$v ne 'unreadable';#sub readable { my (\$k, \$v) = @_; return 0 unless defined \$v \&\& \$v ne '';#"
+mut s-readable-mode-any $S 's#unless (readable(\$k, \$a{\$k})) {#if (0) {#'
+mut s-after-keys-no-battery $S 's#^my @AFTER_KEYS = qw(battery #my @AFTER_KEYS = qw(#'
+# (fix5, item 4) E2/E7 only when bound to the return's boot
+mut s-e2-unbound-ok $S 's#^my \$e2bound = .*;$#my $e2bound = 1;#'
+mut s-e7-unbound-ok $S 's#^my \$e7bound = .*;$#my $e7bound = 1;#'
+mut s-e2bound-unused $S "s#if (\$e2xfer eq 'ok' \&\& \$e2bound \&\& defined#if (\$e2xfer eq 'ok' \&\& defined#"
+mut s-e7bound-unused $S "s#(\$F{e7_xfer} // '') eq 'ok' \&\& \$e7bound);#(\$F{e7_xfer} // '') eq 'ok');#"
+mut s-bound-any-boot $S "s#^my \$e2bound = \$r1a || (\$b1f ne '' \&\& (\$F{e2_boot} // '') eq \$b1f);#my \$e2bound = \$r1a || ((\$F{e2_boot} // '') ne 'mismatch');#"
+mut s-bound-empty-boot1 $S "s#^my \$e2bound = \$r1a || (\$b1f ne '' \&\& #my \$e2bound = \$r1a || (#"
+mut s-bound-r1a-too $S 's#^my \$e2bound = \$r1a || #my $e2bound = #'
 mut s-after-missing-equal $S 's#^\treturn \$miss ? undef : 1;#\treturn 1;#'
 mut s-closure-any $S "s#^my \$closure_ok = (\$C{closure} // '') eq 'ok' \&\& #my \$closure_ok = 1 || #"
 mut s-closure-boot-unchecked $S "s# \&\& (\$C{boot} // '') eq \$R{daily};#;#"
@@ -184,7 +203,7 @@ mut s-1a-no-advance $S 's#^\tif (\$entry || \$trial_lines) {#\tif (0) {#'
 mut s-1a-handoff-any $S "s#^\t} elsif (\$w14 \&\& (\$E{handoff_only} // '') eq '1' \&\& #\t} elsif (\$w14 \&\& #"
 mut s-tstill-ignored $S 's#^\t\treturn .no. if defined \$tstill \&\& \$dl <= \$tstill;#\t\t1;#'
 mut s-closure-time-ignored $S 's#return .yes. if \$closure_ok \&\& defined \$tclos \&\& \$tclos <= \$dl;#return "yes" if $closure_ok;#'
-mut s-e2xfer-ignored $S "s#if (\$e2xfer eq 'ok' \&\& defined(my \$d = slurp(\$e2file))) {#if (defined(my \$d = slurp(\$e2file))) {#"
+mut s-e2xfer-ignored $S "s#if (\$e2xfer eq 'ok' \&\& \$e2bound \&\& defined(my \$d = slurp(\$e2file))) {#if (\$e2bound \&\& defined(my \$d = slurp(\$e2file))) {#"
 mut s-e7xfer-ignored $S 's#^%E = () unless \$e7xfer;#1;#'
 mut s-p0a-w5-ok $S "s#^\t\tpush @miss, 'E7 window passing W1-W5 (the P0x gate)' unless \$w15;#\t\t1;#"
 mut s-p4-first-firing $S 's#if (@ix \&\& \$e2a\[\$ix\[1\]\] =~ /panic-test#if (@ix \&\& (grep { /p4 firing/ } @e2a)[0] =~ /panic-test#'

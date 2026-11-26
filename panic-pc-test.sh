@@ -93,6 +93,6 @@ check '! grep -q "InvokePattern\]::Pattern).Invoke()" <<< "$(grep -v "\$open.Get
 T=odin-gui
 O=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(win "$SRC/odin-ui-guitest.ps1")" -Src "$(win "$SRC/odin-ui.ps1")" 2>&1 | tr -d '\r')
 # (fix3, item 2) the control table, the mocked HWND reads and the real Win32 reads on test windows
-check '[[ $O == "parse ok"* ]] && ! grep -q "^FAIL" <<< "$O" && [ "$(grep -c "^ok " <<< "$O")" = 29 ] && [ "$(tail -1 <<< "$O")" = "cases 29" ]' "odin-ui.ps1 parses; its control table, Get-GuiState/Test-GuiState on mocked and real Win32 windows: $(grep -v "^ok" <<< "$O" | tr "\n" " ")"
+check '[[ $O == "parse ok"* ]] && ! grep -q "^FAIL" <<< "$O" && [ "$(grep -c "^ok " <<< "$O")" = 49 ] && [ "$(tail -1 <<< "$O")" = "cases 49" ]' "odin-ui.ps1 parses; its control table, Get-GuiState/Test-GuiState on mocked and real Win32 windows: $(grep -v "^ok" <<< "$O" | tr "\n" " ")"
 echo "panic-pc-test: $([ "$fails" = 0 ] && echo PASS || echo "FAIL ($fails)") $checks checks"
 [ "$fails" = 0 ]

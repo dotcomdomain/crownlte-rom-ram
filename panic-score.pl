@@ -9,6 +9,7 @@
 #   panic/facts.txt        run-trial.sh: step nonce reset t_disp boot0 request (refused|request)
 #                          rtj_fail still_boot0 t_still back t_back t_unseen boot_seen boot1
 #                          boot_evid_end e6 boot_after boot_flash final_pair final_boot boot_final
+#                          (fix5) e2_boot e7_boot
 #                          a93_pre c0 recovery_verified e2_xfer e7_xfer p0a_after p0a_nonce
 #   panic/run.txt          ledger (the ledger directory), daily (daily_boot_sha256)
 #   <ledger>/<nonce>       the durable intent and outcome lines of panic-trial.sh (A8.4)
@@ -31,14 +32,15 @@
 # established).
 # (fix1) Every RETURNED PASS also needs the final fenced RECOVERY verification (8763860c) and BOOT =
 # daily_boot_sha256 at the final verdict (A10.4), (fix2) as one pair bound to one boot id, the boot of
-# the return evidence (boot_seen = boot1 = boot_evid_end = final_boot); a series-stop item (E6 read and not 0, arm exit
+# the return evidence (boot_seen = boot1 = boot_evid_end = final_boot); (fix5, item 4) E2 and E7 count
+# only when bound to boot1 (e2_boot, e7_boot: the boot id read right before and right after each pull
+# agreed and is boot1); unbound they are missing evidence, so never a PASS or a FAIL item (INCONCLUSIVE);
+# a series-stop item (E6 read and not 0, arm exit
 # 92-94, BOOT not the daily image or unreadable at any check) turns a PASS into INCONCLUSIVE.
 use strict; use warnings;
 use Time::Local qw(timegm);
 use Digest::SHA qw(sha256_hex);
 
-my $D = shift or die "usage: panic-score.pl <trial dir>\n";
-my $P = "$D/panic";
 my $NUM = qr/^[0-9]+$/;
 # A10.3's 6 min after T_disp, 3 min after T_write, 15 min after T_press; (fix2) PANIC_T6/T3/T15 as in
 # panic-lib.sh (the host test shortens them, so that the run's polling and this scoring agree); leave unset
@@ -46,6 +48,19 @@ my ($T6, $T3, $T15) = map { my ($e, $d) = @$_; (defined $ENV{$e} && $ENV{$e} =~ 
 sub facts { my %h; open(my $f, '<', $_[0]) or return %h; while (<$f>) { s/\r?\n\z//; $h{$1} = $2 if /^([A-Za-z0-9_]+)=(.*)$/ } return %h; }
 sub slurp { open(my $f, '<:raw', $_[0]) or return undef; local $/; my $d = <$f>; return $d; }
 sub num { my $v = shift; return (defined $v && $v =~ $NUM) ? $v : undef; }
+# (fix5, item 5) the A9.3 after-checks compared with P0a's (after_equal) and the one readability rule
+# for them (readable, below). "panic-score.pl --readable <after-checks file>" applies that rule for
+# run-trial.sh's P1/P4 baseline gate (panic-lib.sh pt_baseline_ok): prints "readable" (exit 0) or
+# "unreadable <key>" for the first key without a readable value (exit 1). Nothing else is read.
+my @AFTER_KEYS = qw(battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6);
+if (@ARGV && $ARGV[0] eq '--readable') {
+	die "usage: panic-score.pl --readable <after-checks file>\n" unless @ARGV == 2;
+	my %a = facts($ARGV[1]);
+	for my $k (@AFTER_KEYS) { unless (readable($k, $a{$k})) { print "unreadable $k\n"; exit 1; } }
+	print "readable\n"; exit 0;
+}
+my $D = shift or die "usage: panic-score.pl <trial dir>\n";
+my $P = "$D/panic";
 my %F = facts("$P/facts.txt");
 my %R = facts("$P/run.txt");
 my %T = facts("$P/trial-facts.txt");
@@ -104,10 +119,21 @@ my $p4cancel = grep { $_->{out} eq 'errno' && $_->{why} eq 'p4 store returns' &&
 # ---- row 1a: the run never left boot BOOT0 by T_disp + 6 min; the evidence comes from the closure
 my $r1a = ($F{still_boot0} // '') eq '1';
 my $closure_ok = ($C{closure} // '') eq 'ok' && defined num($C{t_closure}) && ($R{daily} // '') =~ /^[0-9a-f]{64}$/ && ($C{boot} // '') eq $R{daily};
+# ---- (fix5, item 4) the return evidence's boot: E2 and E7 count only when the boot id read right before
+# and right after each pull was one boot (run-trial.sh records it as e2_boot / e7_boot, "mismatch"
+# otherwise) and that boot is boot1, the return's boot; anything else is not evidence (row 1a: the
+# closure's evidence, bound by its own fence)
+my $b1f = $F{boot1} // '';
+my $e2bound = $r1a || ($b1f ne '' && ($F{e2_boot} // '') eq $b1f);
+my $e7bound = $r1a || ($b1f ne '' && ($F{e7_boot} // '') eq $b1f);
+for (['E2 (pmsg)', 'e2', $e2bound], ['E7 (last_kmsg)', 'e7', $e7bound]) {
+	my ($n, $k, $ok) = @$_;
+	push @note, "$n is not bound to the return's boot (pulled on " . ($F{"${k}_boot"} // 'an unrecorded boot') . ", the return's boot " . ($b1f eq '' ? 'unknown' : $b1f) . "): not evidence" if !$ok && ($F{"${k}_xfer"} // '') eq 'ok';
+}
 # ---- E2: accepted only from a whole transfer and with this boot's token ------------------------------
 my ($e2file, $e2xfer) = $r1a ? ("$P/pmsg-handoff.bin", ($C{pmsg_xfer} // '')) : ("$D/first-return-pmsg.bin", ($F{e2_xfer} // ''));
 my @e2; my $e2acc = 0; my $e2avail = 0;
-if ($e2xfer eq 'ok' && defined(my $d = slurp($e2file))) {
+if ($e2xfer eq 'ok' && $e2bound && defined(my $d = slurp($e2file))) {
 	$e2avail = 1;	# (fix2, finding 6) a whole transfer: E2 is available (whether or not accepted)
 	@e2 = map { s/\r\z//r } split /\n/, $d;
 	$e2acc = 1 if $tok ne '' && grep { /token \Q$tok\E\b/ } @e2;
@@ -123,7 +149,7 @@ for my $f ("$D/serial-ready.bin", "$D/serial-ready.at-stop.bin", "$P/trial/bindi
 my $e1panic = ($e1 =~ /Kernel panic/) ? 1 : 0;
 # ---- E7: the return's window, or (row 1a) the closure's; only from a whole transfer -------------------
 my %E = $r1a ? facts("$P/e7-handoff.txt") : facts("$P/e7.txt");
-my $e7xfer = $r1a ? (($C{lk_xfer} // '') eq 'ok' && $closure_ok) : (($F{e7_xfer} // '') eq 'ok');
+my $e7xfer = $r1a ? (($C{lk_xfer} // '') eq 'ok' && $closure_ok) : (($F{e7_xfer} // '') eq 'ok' && $e7bound);
 %E = () unless $e7xfer;
 my $e7have = ($E{w1} // '') ne '';
 my $w14 = $e7have && $E{w1} eq 'pass' && ($E{w2} // '') eq 'pass' && ($E{w3} // '') eq 'pass' && ($E{w4} // '') eq 'pass';
@@ -176,8 +202,8 @@ sub fire_ok { my ($i, $e, $w) = @_; my ($f) = grep { $_->{i} == $i } @fires; ret
 # evidence, never a FAIL item: A8.4)
 sub any_other_errno { my %ok = @_; for my $f (@fires) { next unless $f->{out} eq 'errno'; return 1 if !$ok{$f->{i}} || $f->{errno} ne $ok{$f->{i}}; } return 0; }
 # (fix1, finding 10) a readable after-check value: never "unreadable" or empty; numbers for counts
-# (fix2, finding 8) per key, the same shapes as panic-lib.sh pt_after_readable; the RTC alarm's time
-# and date are compared too
+# (fix2, finding 8) per key; the RTC alarm's time and date are compared too. (fix5, item 5) The one rule:
+# run-trial.sh's P1/P4 baseline gate uses it too (--readable above)
 sub readable { my ($k, $v) = @_; return 0 unless defined $v && $v ne '' && $v ne 'unreadable';
 	return $v =~ $NUM if $k eq 'rtc_dmesg' || $k eq 'e6'; return $v =~ /^(yes|no)$/ if $k eq 'rtc_alarm_irq' || $k eq 'rtc_alrm_pending';
 	return $v =~ /^[0-9*]{2}:[0-9*]{2}:[0-9*]{2}$/ if $k eq 'rtc_alrm_time'; return $v =~ /^[0-9*]{4}-[0-9*]{2}-[0-9*]{2}$/ if $k eq 'rtc_alrm_date';
@@ -189,7 +215,7 @@ sub after_equal {
 	my $raw = slurp("$P/p0a-after-checks.txt"); return undef unless defined $raw && sha256_hex($raw) eq $want;
 	my %a = facts("$P/after-checks.txt"); my %b = facts("$P/p0a-after-checks.txt");
 	my $miss = 0;
-	for my $k (qw(battery rtc_alarm_irq rtc_alrm_pending rtc_alrm_time rtc_alrm_date rtc_dmesg e6)) {
+	for my $k (@AFTER_KEYS) {
 		if (!readable($k, $a{$k}) || !readable($k, $b{$k})) { $miss = 1; next; }
 		return 0 if $a{$k} ne $b{$k};
 	}
