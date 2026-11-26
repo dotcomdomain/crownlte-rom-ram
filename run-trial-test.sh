@@ -348,6 +348,18 @@ get-state)
 	# (panic fix6) the time of the latest get-state (rr_loss); drop_until <n>: after the first drop, every
 	# get-state finds no device until T_disp + n; rr_loss: the get-state after the arming read finds none
 	date -u +%s > "$P/gs_time"
+	# (panic fix8) dl_straddle "<t3> <t6>": the first get-state at or after T_write + t3 - 1 (armed a second
+	# early) answers only after T_write + t3 (the fire deadline passes during that poll); the get-state
+	# after it is marked (.b, its time), and the boot id read after that one fails, only after T_disp + t6
+	if [ -e "$P/dl_straddle" ] && [ ! -e "$P/dl_straddle.b" ]; then
+		read -r s3 s6 < "$P/dl_straddle"; tw=$(sed -n 's/^t_write1=//p' "$P/trial/panic/trial-facts.txt" 2>/dev/null | tail -1)
+		td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1); now=$(date -u +%s)
+		if [ -e "$P/dl_straddle.a" ]; then echo $((now - td)) > "$P/dl_straddle.b"
+		elif [ -n "$tw" ] && [ -n "$td" ] && [ "$now" -ge $((tw + s3 - 1)) ]; then
+			touch "$P/dl_straddle.a"; while [ "$(date -u +%s)" -le $((tw + s3)) ]; do sleep 0.2; done
+			echo "dl-straddle-a gs=$((now - td)) reply=$(( $(date -u +%s) - td )) fire_dl=$((tw + s3 - td))" >> "$P/events"
+		fi
+	fi
 	if [ -e "$P/rr_loss.gs" ]; then rm -f "$P/rr_loss.gs"; echo getstate-lost >> "$P/events"; echo "error: no devices/emulators found" >&2; exit 1; fi
 	# (panic fix7) gs_none_msg: after the reboot, every get-state finds no device until the run has printed
 	# the text in PHONE/gs_none_msg. rr_drop <n>: from the reset_reason read after the reboot on (once), the
@@ -435,6 +447,12 @@ shell)
 				touch "$P/bid_straddle.done"; while [ "$(date -u +%s)" -le $((td + sd)) ]; do sleep 0.2; done
 				touch "$P/drop_forever" "$P/drop_done"; echo "bid-straddle gs=$((gt - td)) reply=$(( $(date -u +%s) - td ))" >> "$P/events"
 			fi
+		fi
+		# (panic fix8) dl_straddle: the boot id read after the marked get-state fails, after T_disp + t6
+		if [ -s "$P/dl_straddle.b" ] && [ ! -e "$P/dl_straddle.done" ]; then
+			touch "$P/dl_straddle.done"; read -r s3 s6 < "$P/dl_straddle"; td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1)
+			while [ "$(date -u +%s)" -le $((td + s6)) ]; do sleep 0.2; done
+			echo "dl-straddle-b gs=$(cat "$P/dl_straddle.b") reply=$(( $(date -u +%s) - td ))" >> "$P/events"; exit 1
 		fi
 		rd boot "" ;;
 	*"setsid sh /data/local/tmp/rt-op.sh exec "*)
@@ -556,6 +574,9 @@ shell)
 		# boot id reads as the file's content (BOOT0) from here on (once)
 		if [ -e "$P/rr_drop" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/rr_drop.done" ]; then touch "$P/rr_drop.done" "$P/rr_drop.on"; rm -f "$P/online"; echo rr-drop >> "$P/events"; fi
 		if [ -e "$P/boot_revert" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/boot_revert.done" ]; then touch "$P/boot_revert.done"; cp "$P/boot_revert" "$P/boot"; echo boot-revert >> "$P/events"; fi
+		# (panic fix8) rr_wait <n>: this read (after the reboot) answers only after T_disp + n (once)
+		if [ -e "$P/rr_wait" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/rr_wait.done" ]; then touch "$P/rr_wait.done"; td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1)
+			while [ "$(date -u +%s)" -le $((td + $(rd rr_wait 0))) ]; do sleep 0.2; done; echo "rr-wait $(( $(date -u +%s) - td ))" >> "$P/events"; fi
 		# (panic fix5, item 4) flip_at_rr: the phone resets after both evidence pulls, before BOOT1 is read (once)
 		if [ -e "$P/flip_at_rr" ] && [ ! -e "$P/flip_at_rr.done" ]; then touch "$P/flip_at_rr.done"; echo 5555aaaa-2222-3333-4444-$(printf %012d $RANDOM) > "$P/boot"; echo boot-flip-rr >> "$P/events"; fi ;;
 	*) echo "UNEXPECTED shell $c" >> "$P/calls.log"; exit 1 ;;
@@ -2404,5 +2425,19 @@ check '[ $RC = 3 ] && grep -qx boot-revert "$PHONE/events" && has "TRIAL INDETER
 # so the next poll, with no transport, decided "not row 1a")
 T=fix7-b0-straddle; psetup fix7-b0-straddle; echo noop > "$PHONE/reboot_mode"; echo "8 12" > "$PHONE/bid_straddle"; PT6=12 pgo
 check '[ $RC = 3 ] && grep -q "^bid-straddle gs=\([89]\|1[01]\) reply=1[3-9]$" "$PHONE/events" && pf r1a_poll=boot0 && pf still_boot0=1 && r1a_once && [ "$(fv t_still)" -gt $(( $(fv t_disp) + 12 )) ] && has "A10.3 row 1a: 4.9 answers with boot $BOOT0" && ! has "force-restarts" && has "RETURNED INCONCLUSIVE (row 1a)"' "a BOOT0 reply just after the deadline to a transport reply just before it: row 1a (rc $RC, ${DUR}s): $(grep bid-straddle "$PHONE/events") $(grep -E "A10.3|RETURNED" "$PHONE/out" | tr "\n" " ")"
+
+# ---- (fix8) Sol harness R6: the return record read again right before every force-restart / wait line ------
+# The fire deadline (T_write + 20) passes during a poll; pt_dl_note's own poll then straddles T_disp + 30 with
+# an unreadable boot id (no decision), and pt_row1a's poll right after it sees the new boot complete on 4.9: the
+# late note, no A10.4 step (the old code tested T_BACK only before pt_row1a and printed the force restart)
+T=fix8-dlnote-straddle; psetup fix8-dlnote-straddle; touch "$PHONE/fake_twrite"; echo "20 30" > "$PHONE/dl_straddle"; echo 30 > "$PHONE/bc_after"
+PT6=30 GOENV="PANIC_T3=20" pgo; GOENV=
+SB=$(sed -n 's/^dl-straddle-b gs=\([0-9]*\) reply=\([0-9]*\)$/\1 \2/p' "$PHONE/events"); read -r SBG SBR <<< "${SB:-99 0}"
+check 'grep -q "^dl-straddle-a " "$PHONE/events" && [ "$SBG" -lt 30 ] && [ "$SBR" -gt 30 ] && pf r1a_poll=other && r1a_once && [ "$(fv t_r1a)" -gt $(( $(fv t_disp) + 30 )) ]' "the sequence: fire deadline passed in a poll, pt_dl_note's poll at td+$SBG answered (no boot id) at td+$SBR, pt_row1a's poll decided: $(grep dl-straddle "$PHONE/events" | tr "\n" " ") $(grep -E "^(r1a_poll|t_r1a|t_disp)=" "$TD/panic/facts.txt" | tr "\n" " ")"
+check '[ $RC = 0 ] && ! has "force-restarts" && has "first seen back at" && [ "$(grep -c "A10.3: NOT BACK" "$PHONE/out")" = 1 ] && pf back=1 && [ "$(fv t_back)" -gt $(( $(fv t_disp) + 30 )) ] && [ "$(rec)" = $RESTORE ] && [ "$(nrestore)" = 1 ] && lastv ok' "the return written by pt_row1a's poll inside pt_dl_note: the late note, no force-restart step, the normal restore (rc $RC, ${DUR}s): $(grep -E "NOT BACK|back on Lineage|RETURNED" "$PHONE/out" | tr "\n" " ")"
+# A return recorded, then BOOT0 read again by the first poll at or after T_disp + 20 (the BOOT1 read, after a
+# reset_reason read held past it): recorded as the row 1a poll, but no fenced-handoff line; pt_back_exit
+T=fix8-b0-after-back; psetup fix8-b0-after-back; echo "$BOOT0" > "$PHONE/boot_revert"; echo 20 > "$PHONE/rr_wait"; pgo
+check '[ $RC = 3 ] && grep -q "^rr-wait 2[1-9]$" "$PHONE/events" && grep -qx boot-revert "$PHONE/events" && [ -n "$(fv t_back_seen)" ] && [ "$(fv t_back_seen)" -lt $(( $(fv t_disp) + 20 )) ] && pf r1a_poll=boot0 && r1a_once && has "after the return was recorded on the new boot" && ! has "A10.3 row 1a: 4.9 answers" && ! has "fenced handoff" && has "RECOVERY is restored on exit" && ! has "following boot"' "BOOT0 at the row 1a deadline after a recorded return: no handoff line, the exit's restore decides (rc $RC, ${DUR}s): $(grep -E "A10.3|confirmed|handoff" "$PHONE/out" | tr "\n" " ")"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi

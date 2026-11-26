@@ -666,6 +666,8 @@ pt_follow_6min() {
     sleep 2 & wait $!
   done
   if [ -z "$T_BACK" ] && [ -z "$STOPSIG" ]; then
+    # (fix8) pt_row1a is 0 only on a BOOT0 answer, and a BOOT0 poll never writes the return record: the
+    # test of T_BACK above still holds for the row 1a line
     if pt_row1a; then
       log "panic: A10.3 row 1a: no trial boot so far; unresolved until the fenced closure and its E7 window: after the handoff, restore-after-hang.sh --status --panic $D, then perl panic-score.pl $D"
       return 0
@@ -742,6 +744,9 @@ pt_r1a_take() {
     PT_ROW1A=1; pt_fact "$PF" still_boot0 1; pt_fact "$PF" t_still "$PT_R1AT"
     rtj_state "$BOOT0" "$NR" && pt_fact "$PF" req_state "${RTJ_ID:-none}"
     RTJ_BOOT=$b
+    # (fix8) the handoff line only while no return is recorded: after one (BOOT0 read again after a new
+    # 4.9 boot was confirmed, an anomaly) the return record decides the restore (the callers test it)
+    if [ -n "$T_BACK" ]; then log "A10.3: 4.9 answers with boot $BOOT0 (the boot before the request) at $at, after the return was recorded on the new boot $T_BACK_BOOT (an anomaly): recorded as the row 1a poll; no handoff from here: the return record decides the restore"; return 0; fi
     log "A10.3 row 1a: 4.9 answers with boot $BOOT0 (the boot before the request) at $at: NO force restart; the capture is stopped and the run goes to the fenced handoff (restore-after-hang.sh --reboot-first $NR, then --status --panic $D)"
     return 0
   fi
@@ -808,6 +813,9 @@ pt_a103_dl() {
 # once; (fix6) A10.3 row 1a decided by pt_row1a (its one poll at or after T_disp + 6 min, called here
 # too): NO force restart (PT_ROW1A=1: the capture is stopped and the run goes to the fenced handoff);
 # otherwise (not row 1a, or the row 1a deadline still ahead) the A10.4 force-restart step. Said once.
+# (fix8) The return record is read right before the line is chosen, after pt_row1a: pt_row1a's own poll
+# (made when pt_seen_back's poll here ended before T_disp + 6 min without a decision, e.g. an unreadable
+# boot id) may be the one that writes it; then the phone is back: the late note, never the A10.4 step.
 pt_dl_note() {
   [ -z "$PT_NOTED" ] || return 0
   pt_a103_dl
@@ -815,11 +823,11 @@ pt_dl_note() {
   pt_seen_back
   [ -n "$T_BACK" ] && [ "$T_BACK" -le "$PT_DL" ] && return 0
   PT_NOTED=1
+  if [ -z "$T_BACK" ]; then pt_row1a && return 0; fi
   if [ -n "$T_BACK" ]; then
     log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)): first seen back at $(date -u -d "@$T_BACK" +%H:%M:%SZ), after it (scored as not back by the deadline). No force restart: the phone is back; this tool restores RECOVERY"
     return 0
   fi
-  pt_row1a && return 0
   log "A10.3: NOT BACK on Lineage by $PT_DLWHAT ($(date -u -d "@$PT_DL" +%H:%M:%SZ)). A10.4: the owner force-restarts after my go: \"hold Power + Volume Down; release as soon as the screen goes black\" (fix3: A0 run-sheet rule); $PT_DLTAIL"
 }
 # (panic r8 A9.3) after every return to 4.9 (last_kmsg and pmsg are already saved): battery status,
@@ -1135,6 +1143,9 @@ pt_back_exit() {
   log "panic: the return was confirmed on the new boot $T_BACK_BOOT (T_back): RECOVERY is restored on exit as soon as 4.9 answers with its boot id (no follow; the run is unresolved)"
   exit 3
 }
+# (fix8) After each follow below, the return record alone decides whether "RECOVERY STILL ARMED" is
+# printed: with one, the return checks run once more (first pass), or (a later pass, never reached:
+# pt_back_exit ends that pass before any follow) the run exits as pt_back_exit, UNCERTAIN as it was
 if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   log "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable ('$BOOT1'): whether the trial ran is unknown"
   [ -z "$T_BACK" ] || pt_back_exit
@@ -1142,7 +1153,7 @@ if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   # (fix6, item 2) panic mode: an answer without a boot id is no BOOT0 answer; the row 1a decision is
   # still pt_row1a's, at T_disp + 6 min (the follow), and a late return seen in the follow is checked
   [ -n "$PSTEP" ] && pt_follow_6min
-  if [ -n "$T_BACK" ] && [ "$RPASS" = 1 ]; then pt_follow_back "$PT_U0"; continue; fi
+  if [ -n "$T_BACK" ]; then [ "$RPASS" = 1 ] || { UNCERTAIN=$PT_U0; pt_back_exit; }; pt_follow_back "$PT_U0"; continue; fi
   log "RECOVERY STILL ARMED: a new boot cannot be confirmed, so RECOVERY is not restored from here (run sheet)"
   exit 3
 elif [ "$BOOT0" = "$BOOT1" ]; then
@@ -1151,7 +1162,7 @@ elif [ "$BOOT0" = "$BOOT1" ]; then
   PT_U0=$UNCERTAIN; UNCERTAIN=1
   [ -n "$PSTEP" ] && pt_follow_6min	# (fix1) A10.3 row 1a, as on the other paths that stay on BOOT0
   # (fix5, item 3) the follow saw the late reboot's return: the return checks once more, on that boot
-  if [ -n "$T_BACK" ] && [ "$RPASS" = 1 ]; then pt_follow_back "$PT_U0"; continue; fi
+  if [ -n "$T_BACK" ]; then [ "$RPASS" = 1 ] || { UNCERTAIN=$PT_U0; pt_back_exit; }; pt_follow_back "$PT_U0"; continue; fi
   log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
   exit 3
 fi

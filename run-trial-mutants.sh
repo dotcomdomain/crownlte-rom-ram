@@ -344,7 +344,7 @@ mut rt-panic-tback-fallback $R 's#^  if \[ -z "\$T_BACK" \]; then pt_seen_back; 
 mut rt-panic-unseen-unrecorded $R 's#^    pt_fact "\$PF" back 0; pt_fact "\$PF" t_unseen "\$(date -u +%s)"$#    pt_fact "$PF" back 0#'
 # (fix2, findings 2, 3) the deadline decision
 mut rt-panic-dl-order $R 's#^  \[ -z "\$PT_NOTED" \] || return 0$#  [ -z "$T_BACK" ] \&\& [ -z "$PT_NOTED" ] || return 0#'
-mut rt-panic-row1a-force $R 's#^  pt_row1a \&\& return 0$#  :#'
+mut rt-panic-row1a-force $R 's#^  if \[ -z "\$T_BACK" \]; then pt_row1a \&\& return 0; fi$#  :#'	# (fix8) retargeted
 mut rt-panic-row1a-no-stop $R 's#^    \[ "\$PT_ROW1A" = 1 \] \&\& break$#    :#'
 mut rt-panic-no-dl-note $R 's#^pt_dl_note() {$#pt_dl_note() { return 0;#'
 mut rt-panic-dl-no-twrite $R 's#^  if \[ -n "\$tw" \] \&\& \[ "\$cancel" = 0 \]; then PT_DL=#  if false; then PT_DL=#'
@@ -378,7 +378,7 @@ mut rt-panic-follow-no-poll $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_seen_back$
 mut rt-panic-follow-back-ignored $R '/^pt_follow_6min() {$/,/^}$/s#^  if \[ -n "\$T_BACK" \]; then$#  if false; then#'
 mut rt-panic-follow-back-c-exit $R 's#^    \[ -n "\$T_BACK" \] || {#    false || {#'
 mut rt-panic-follow-back-b-exit $R 's#^   \[ -n "\$T_BACK" \] || {#   false || {#'
-mut rt-panic-follow-back-d-exit $R 's#^  if \[ -n "\$T_BACK" \] \&\& \[ "\$RPASS" = 1 \]; then pt_follow_back "\$PT_U0"; continue; fi$#  if false; then :; fi#'
+mut rt-panic-follow-back-d-exit $R 's#^  if \[ -n "\$T_BACK" \]; then \[ "\$RPASS" = 1 \] || { UNCERTAIN=\$PT_U0; pt_back_exit; }; pt_follow_back "\$PT_U0"; continue; fi$#  if false; then :; fi#'	# (fix8) retargeted
 mut rt-panic-follow-back-uncertain $R 's#^  UNCERTAIN=\$1; CRIT=return; REQ=1$#  UNCERTAIN=1; CRIT=return; REQ=1#'
 mut rt-panic-follow-back-grace $R 's#^\[ -n "\$T_BACK" \] \&\& { gone=1; DL=\$SECONDS; }$#:#'
 mut rt-panic-follow-refused-unscored $R 's#^  \[ -n "\$T_BACK" \] \&\& { pt_fact "\$PF" back unknown;#  false \&\& { pt_fact "$PF" back unknown;#'
@@ -397,7 +397,7 @@ mut rt6-bootid-plain $R 's#^pt_bootid() { if \[ -n "\$PSTEP" \]; then pt_poll; \
 mut rt6-follow-no-a104 $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_dl_note\t\# (fix7) .*$#    :#'
 mut rt6-exit-row1a-off $R 's#{ if \[ "\$PT_R1RC" = 0 \]; then log "panic: A10.3 row 1a#{ if false; then log "panic: A10.3 row 1a#'
 mut rt6-unread-no-follow $R 's#^  \[ -n "\$PSTEP" \] \&\& pt_follow_6min$#  :#'
-mut rt6-unread-follow-back-ignored $R '/the 4.9 boot id after the return is unreadable/,/^elif/s#^  if \[ -n "\$T_BACK" \] \&\& \[ "\$RPASS" = 1 \]; then pt_follow_back#  if false; then pt_follow_back#'
+mut rt6-unread-follow-back-ignored $R '/the 4.9 boot id after the return is unreadable/,/^elif/s#^  if \[ -n "\$T_BACK" \]; then \[ "\$RPASS" = 1 \]#  if false; then [ "$RPASS" = 1 ]#'	# (fix8) retargeted
 mut rah6-refuse-files-off $H 's#^    \[ -e "\$PDIR/panic/\$f" \] \&\& { log "status: refused:#    false \&\& { log "status: refused:#'
 mut rah6-refuse-closure-off $H "s#^  if grep -qx 'closure=ok' \"\\\$PF\" 2>/dev/null; then#  if false; then#"
 mut rah6-cbind-any $H 's#^  if \[\[ \$2 =~ \$RTJ_BOOTID_RE \]\] \&\& \[ "\$2" = "\$CB" \] \&\& \[ "\$3" = "\$CB" \]; then#  if true; then#'
@@ -420,6 +420,11 @@ mut rt7-back-exit-boot0-off $R 's#^  \[ -z "\$T_BACK" \] || pt_back_exit\t\# (fi
 mut rt7-back-exit-uncertain $R '/^pt_back_exit() {$/,/^}$/s#^  exit 3$#  UNCERTAIN=1; exit 3#'
 mut rt7-k1-uncertain $R 's#\[ -n "\$T_BACK" \] || UNCERTAIN=1; exit 3 ;; esac$#UNCERTAIN=1; exit 3 ;; esac#'
 mut rah7-guard-before-lock $H 's#^\[ -z "\$PDIR" \] || rah_closure_once\t\# (fix7, item 4) under the owner lock$#:#;s#^CRIT="the owner step"$#[ -z "$PDIR" ] || rah_closure_once; CRIT="the owner step"#'
+# ---- (fix8) Sol harness R6: the return record read again right before each force-restart / wait line ----
+# the old order: pt_dl_note tests a copy of T_BACK taken before pt_row1a (its poll's record is not seen)
+mut rt8-dlnote-tback-before-row1a $R '/^pt_dl_note() {$/,/^}$/{s#^  if \[ -z "\$T_BACK" \]; then pt_row1a \&\& return 0; fi$#  PT_TB0=$T_BACK; if [ -z "$T_BACK" ]; then pt_row1a \&\& return 0; fi#;s#^  if \[ -n "\$T_BACK" \]; then$#  if [ -n "$PT_TB0" ]; then#}'
+# the row 1a handoff line printed after a recorded return
+mut rt8-r1a-back-handoff $R 's#^    if \[ -n "\$T_BACK" \]; then log "A10.3: 4.9 answers with boot \$BOOT0#    if false; then log "A10.3: 4.9 answers with boot $BOOT0#'
 
 mut rt-panic-no-lastkmsg $R 's#^  if ab 120 shell "su -c .cat /proc/last_kmsg." > "\$D/panic/last_kmsg-after.bin" 2>/dev/null \&\& #  if #'
 mut rt-panic-e7-wrong-id $R 's#window "\$D/panic/last_kmsg-after.bin" "\$NR"#window "$D/panic/last_kmsg-after.bin" "$NF"#'
