@@ -41,8 +41,18 @@ run-trial-test.sh is unchanged (its mock gained hooks that only the new panic ca
   49 cases (USERDATA field, each enable box ticked/unticked/indeterminate, a named box, missing and
   duplicate ids, BM_GETCHECK failure, a missing or doubled state entry, a named field entry, the
   pre-Start comparison, and real hidden Win32 windows with the boxes).
-- Mutants: see the report of this round (panic-harness-mutants.sh subset, panic-pc-mutants.sh,
-  run-trial-mutants.sh panic subset).
+- Mutants (new mutants plus those of the changed functions), all KILLED-ASSERT, none by the
+  watchdog, each first failure in the case aimed at it:
+  - panic-harness-mutants.sh subset (gekko, at 146a537): 36/36 (`l-param-*` 16, `l-gate-baseline-*`
+    2, `s-readable-*`/`s-after-*` 6, the E2/E7 binding `s-e2*`/`s-e7*`/`s-bound-*` 9, rows 2/3 and
+    the E2 token 3). A first run found `l-param-count` alive (no case had an extra line after od's
+    end offset): the case was added before the commit.
+  - run-trial-mutants.sh panic subset (MUT_TEST_ENV=RT_PANIC_ONLY=1): 39/39 (16 new `rt-panic-b0t-*`,
+    `-follow-*`, `-evboot-*`, `-row1a-gone-back0`; 23 existing ones of the changed paths, incl.
+    `rt-panic-back0-unrecorded` retargeted). 20 ran on gekko (JOBS=4), 19 in WSL Ubuntu-24.04
+    (JOBS=10, MUT_WATCHDOG=4800) from `git archive 146a537`; both baselines PASS 122.
+  - panic-pc-mutants.sh (PC): 28/28 (13 new for item 1; `o-tick-ok`, `o-indeterminate-ok`,
+    `o-field-not-empty-ok`, `o-name-no-space`, `o-ap-unchecked` retargeted).
 
 ## Residual
 
