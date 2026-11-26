@@ -2154,6 +2154,13 @@ check '[ $RC = 0 ] && grep -qx boot-flip-lk "$PHONE/events" && grep -qx "closure
 " " ")"
 PANIC_T6=8 perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1	# (fix6) the run's own T6 (row 1a needs t_still at or after T_disp + 6 min)
 check 'grep -q "^RETURNED INCONCLUSIVE (row 1a): unresolved" "$PHONE/score" && grep -q "^NOTE E7 (closure last_kmsg) is not bound to the closure.s boot" "$PHONE/score" && ! grep -q "no trial boot" "$PHONE/score"' "(fix6) a closure across a reset decides nothing: $(head -1 "$PHONE/score")"
+# (fix6, item 3) a reset during the closure's pmsg read (E7 read on the closure's boot): the pmsg is not
+# closure evidence (the boot id after the read is checked too)
+clos_reset 5; touch "$PHONE/flip_at_pmsg"; CBA=$(cat "$PHONE/boot"); rah --status --panic "$TD"
+check '[ $RC = 0 ] && grep -qx boot-flip-pmsg "$PHONE/events" && grep -qx "closure_boot=$CBA" "$TD/panic/closure.txt" && grep -qx "lk_boot=$CBA" "$TD/panic/closure.txt" && grep -qx pmsg_boot=mismatch "$TD/panic/closure.txt" && grep -qx pmsg_xfer=ok "$TD/panic/closure.txt"' "a reset during the closure's pmsg read: E7 bound, the pmsg not (rc $RC): $(grep -E "_boot=|_xfer=" "$TD/panic/closure.txt" | tr "
+" " ")"
+PANIC_T6=8 perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1
+check 'grep -q "^RETURNED INCONCLUSIVE (row 1a): unresolved: .*E2 (pmsg) is not available whole" "$PHONE/score" && grep -q "^NOTE E2 (closure pmsg) is not bound to the closure.s boot" "$PHONE/score"' "(fix6) the closure's pmsg across a reset: no E2, unresolved: $(head -1 "$PHONE/score")"
 rah --status --panic "$PHONE/nonexistent"; check '[ $RC = 3 ] && has "has no run record"' "--status --panic without a run record: refused"
 T=panic-withdrawn; psetup panic-withdrawn; touch "$PHONE/nolaunch_reboot-recovery"; pgo
 check '[ $RC = 4 ] && pf request=request && pf rtj_fail=withdrawn && pf still_boot0=1 && has "RETURNED INCONCLUSIVE (row 1a)"' "a withdrawn request is not a definite refusal (rc $RC): $(grep RETURNED "$PHONE/out")"
