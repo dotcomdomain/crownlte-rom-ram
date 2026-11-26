@@ -29,7 +29,8 @@ PT_STEPS="P0a P0x P0b P8 N1 N2 P1 P4"
 # deliberate, reviewed change of this digest.
 # (fix3, item 3) both mappings established (daily-boot.tar: boot.img -> BOOT from the stock PIT
 # CROWNLTE_EUR_OPEN.pit, sha256 e9777131...f594; the allowlist's comment holds the evidence)
-PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-f35b6a085591622850ad7b023e909a02ffe82d1d9cf1e09d8bc5f6f76909748b}
+# (fix4) daily-boot.tar rebuilt for the Magisk 31.1 daily BOOT (4588811e...c0b4, backups-20261125-boot-magisk31)
+PT_ALLOWLIST_SHA256=${PANIC_ALLOWLIST_SHA256:-8dc52365cb9c80d3a643dbb9e2586ec3415c3308e9e06e9dfd1a00085a5bd5aa}
 # check-panic-pack.sh as reviewed (Sol R10): gekko /mnt/ssd/r13-opus at 6f42e71f7
 PT_CHECKER_COMMIT=6f42e71f7dc6a3c52122fbf2b02c9197181dba9c
 PT_CHECKER_SHA256=7b7c08f030770a830641fb0ac81fb47032a45a56b96519bb94cf88ae3d06a476

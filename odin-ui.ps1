@@ -38,7 +38,8 @@ $Here = $PSScriptRoot
 $AllowFile = Join-Path $Here 'ODIN-ALLOWLIST.txt'
 # (fix1, finding 6) the pinned allowlist; (fix3, item 3) both mappings established (daily-boot.tar:
 # boot.img -> BOOT from the stock PIT CROWNLTE_EUR_OPEN.pit; the evidence is in the allowlist)
-$AllowSha256 = 'f35b6a085591622850ad7b023e909a02ffe82d1d9cf1e09d8bc5f6f76909748b'
+# (fix4) daily-boot.tar rebuilt for the Magisk 31.1 daily BOOT (4588811e...c0b4, backups-20261125-boot-magisk31)
+$AllowSha256 = '8dc52365cb9c80d3a643dbb9e2586ec3415c3308e9e06e9dfd1a00085a5bd5aa'
 # (fix3, item 2) Control IDs (GetDlgCtrlID) of Odin3 v3.14.1 from the Win32 control map read
 # 2026-11-25 with Odin open and no phone attached: AP button 1036, AP field 1042, Start 1028; the
 # entries below with the expected WM_GETTEXT name of each checkbox (Odin's labels start with a
