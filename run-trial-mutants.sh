@@ -378,7 +378,7 @@ mut rt-panic-follow-no-poll $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_seen_back$
 mut rt-panic-follow-back-ignored $R '/^pt_follow_6min() {$/,/^}$/s#^  if \[ -n "\$T_BACK" \]; then$#  if false; then#'
 mut rt-panic-follow-back-c-exit $R 's#^    \[ -n "\$T_BACK" \] || {#    false || {#'
 mut rt-panic-follow-back-b-exit $R 's#^   \[ -n "\$T_BACK" \] || {#   false || {#'
-mut rt-panic-follow-back-d-exit $R 's#^  if \[ -n "\$T_BACK" \]; then pt_follow_back "\$PT_U0"; continue; fi$#  if false; then :; fi#'
+mut rt-panic-follow-back-d-exit $R 's#^  if \[ -n "\$T_BACK" \] \&\& \[ "\$RPASS" = 1 \]; then pt_follow_back "\$PT_U0"; continue; fi$#  if false; then :; fi#'
 mut rt-panic-follow-back-uncertain $R 's#^  UNCERTAIN=\$1; CRIT=return; REQ=1$#  UNCERTAIN=1; CRIT=return; REQ=1#'
 mut rt-panic-follow-back-grace $R 's#^\[ -n "\$T_BACK" \] \&\& { gone=1; DL=\$SECONDS; }$#:#'
 mut rt-panic-follow-refused-unscored $R 's#^  \[ -n "\$T_BACK" \] \&\& { pt_fact "\$PF" back unknown;#  false \&\& { pt_fact "$PF" back unknown;#'
@@ -397,7 +397,7 @@ mut rt6-bootid-plain $R 's#^pt_bootid() { if \[ -n "\$PSTEP" \]; then pt_poll; \
 mut rt6-follow-no-a104 $R '/^pt_follow_6min() {$/,/^}$/s#^    pt_dl_note\t\# (fix7) .*$#    :#'
 mut rt6-exit-row1a-off $R 's#{ if \[ "\$PT_R1RC" = 0 \]; then log "panic: A10.3 row 1a#{ if false; then log "panic: A10.3 row 1a#'
 mut rt6-unread-no-follow $R 's#^  \[ -n "\$PSTEP" \] \&\& pt_follow_6min$#  :#'
-mut rt6-unread-follow-back-ignored $R '/the 4.9 boot id after the return is unreadable/,/^elif/s#^  if \[ -n "\$T_BACK" \]; then pt_follow_back#  if false; then pt_follow_back#'
+mut rt6-unread-follow-back-ignored $R '/the 4.9 boot id after the return is unreadable/,/^elif/s#^  if \[ -n "\$T_BACK" \] \&\& \[ "\$RPASS" = 1 \]; then pt_follow_back#  if false; then pt_follow_back#'
 mut rah6-refuse-files-off $H 's#^    \[ -e "\$PDIR/panic/\$f" \] \&\& { log "status: refused:#    false \&\& { log "status: refused:#'
 mut rah6-refuse-closure-off $H "s#^  if grep -qx 'closure=ok' \"\\\$PF\" 2>/dev/null; then#  if false; then#"
 mut rah6-cbind-any $H 's#^  if \[\[ \$2 =~ \$RTJ_BOOTID_RE \]\] \&\& \[ "\$2" = "\$CB" \] \&\& \[ "\$3" = "\$CB" \]; then#  if true; then#'

@@ -1083,8 +1083,11 @@ if [ "$back" != 1 ] && [ -n "$PSTEP" ]; then pt_row1a; PT_R1RC=$?; [ -z "$T_BACK
   else pt_fact "$PF" back 0; pt_fact "$PF" t_unseen "$(date -u +%s)"; fi; }; log "PHONE DID NOT RETURN (hang?)"; exit 3; }
 # (fix5, item 3) the return checks run once more (panic mode) when the row 1a follow after BOOT0
 # answering again saw the late reboot's return; (fix7, item 2) only once: the follow is entered only
-# while no return is recorded, and a second pass starts only with one recorded
+# while no return is recorded, and a second pass starts only with one recorded (pt_back_exit then
+# ends it before any follow). RPASS keeps that bound on its own as well (never reached otherwise)
+RPASS=0
 while :; do
+RPASS=$((RPASS + 1))
 DL=$((SECONDS + 600))
 [ -n "$PSTEP" ] && DL=$((SECONDS + PT_BOOTC))	# (fix2) 600 s; the host test shortens it (PANIC_BOOTC_SECS)
 while [ "$SECONDS" -lt "$DL" ]; do
@@ -1139,7 +1142,7 @@ if ! [[ $BOOT1 =~ $BOOTID_RE ]]; then
   # (fix6, item 2) panic mode: an answer without a boot id is no BOOT0 answer; the row 1a decision is
   # still pt_row1a's, at T_disp + 6 min (the follow), and a late return seen in the follow is checked
   [ -n "$PSTEP" ] && pt_follow_6min
-  if [ -n "$T_BACK" ]; then pt_follow_back "$PT_U0"; continue; fi
+  if [ -n "$T_BACK" ] && [ "$RPASS" = 1 ]; then pt_follow_back "$PT_U0"; continue; fi
   log "RECOVERY STILL ARMED: a new boot cannot be confirmed, so RECOVERY is not restored from here (run sheet)"
   exit 3
 elif [ "$BOOT0" = "$BOOT1" ]; then
@@ -1148,7 +1151,7 @@ elif [ "$BOOT0" = "$BOOT1" ]; then
   PT_U0=$UNCERTAIN; UNCERTAIN=1
   [ -n "$PSTEP" ] && pt_follow_6min	# (fix1) A10.3 row 1a, as on the other paths that stay on BOOT0
   # (fix5, item 3) the follow saw the late reboot's return: the return checks once more, on that boot
-  if [ -n "$T_BACK" ]; then pt_follow_back "$PT_U0"; continue; fi
+  if [ -n "$T_BACK" ] && [ "$RPASS" = 1 ]; then pt_follow_back "$PT_U0"; continue; fi
   log "RECOVERY STILL ARMED: not restored under a reboot that may still happen; only a new boot ends it: restore-after-hang.sh --reboot-first $NR (run sheet)"
   exit 3
 fi
