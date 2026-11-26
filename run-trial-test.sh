@@ -349,6 +349,18 @@ get-state)
 	# get-state finds no device until T_disp + n; rr_loss: the get-state after the arming read finds none
 	date -u +%s > "$P/gs_time"
 	if [ -e "$P/rr_loss.gs" ]; then rm -f "$P/rr_loss.gs"; echo getstate-lost >> "$P/events"; echo "error: no devices/emulators found" >&2; exit 1; fi
+	# (panic fix7) gs_none_msg: after the reboot, every get-state finds no device until the run has printed
+	# the text in PHONE/gs_none_msg. rr_drop <n>: from the reset_reason read after the reboot on (once), the
+	# transport is lost (shell calls fail too) for n get-states, or, with rr_drop_msg, until the run has
+	# printed the text in PHONE/rr_drop_msg; the get-state after that finds the phone again
+	if [ -e "$P/gs_none_msg" ] && [ -e "$P/rebooted_flag" ] && ! grep -qF -- "$(cat "$P/gs_none_msg")" "$P/out" 2>/dev/null; then echo getstate-none-msg >> "$P/events"; echo "error: no devices/emulators found" >&2; exit 1; fi
+	if [ -e "$P/rr_drop.on" ]; then
+		n=$(( $(rd rr_drop.n 0) + 1 )); echo $n > "$P/rr_drop.n"
+		if { [ -e "$P/rr_drop_msg" ] && ! grep -qF -- "$(cat "$P/rr_drop_msg")" "$P/out" 2>/dev/null; } || { [ ! -e "$P/rr_drop_msg" ] && [ "$n" -le "$(rd rr_drop 0)" ]; }; then
+			echo getstate-rrdrop >> "$P/events"; echo "error: no devices/emulators found" >&2; exit 1
+		fi
+		rm -f "$P/rr_drop.on"; touch "$P/online"; echo rr-drop-end >> "$P/events"
+	fi
 	if [ -e "$P/drop_until" ] && [ -e "$P/drop_done" ] && [ "$(date -u +%s)" -le $(( $(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1) + $(rd drop_until 0) )) ]; then
 		echo getstate-dropped >> "$P/events"; echo "error: no devices/emulators found" >&2; exit 1
 	fi
@@ -380,7 +392,12 @@ shell)
 	inner=; case "$c" in "su -c '"*"'") inner=${c#"su -c '"}; inner=${inner%"'"} ;; esac
 	path=$W_FBIN:$W_TOOLBIN; [ -e "$P/journal_nosync" ] && path=$W_FBIN/nosync:$path
 	case "$c" in
-	"uname -r") rd kernel 4.9.337-lineage ;;
+	# (panic fix7) k1_once <fail|kernel>: the first uname -r after the return record (t_back_seen) fails or
+	# answers that kernel, once
+	"uname -r") if [ -e "$P/k1_once" ] && [ ! -e "$P/k1_once.done" ] && grep -q '^t_back_seen=' "$P/trial/panic/facts.txt" 2>/dev/null; then
+			touch "$P/k1_once.done"; echo "k1-once $(cat "$P/k1_once")" >> "$P/events"; [ "$(cat "$P/k1_once")" = fail ] && exit 1; cat "$P/k1_once"; exit 0
+		fi
+		rd kernel 4.9.337-lineage ;;
 	# (panic fix2) bc_after <n>: sys.boot_completed is 1 only after the run's T_disp + n (panic/facts.txt)
 	"getprop sys.boot_completed") if [ -e "$P/bc_after" ]; then td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1)
 			if [ -n "$td" ] && [ "$(date -u +%s)" -gt $((td + $(rd bc_after 0))) ]; then echo 1; else echo 0; fi; else echo 1; fi ;;
@@ -407,6 +424,16 @@ shell)
 			[ -n "$td" ] && [ -e "$P/drop_after_b0" ] && [ ! -e "$P/drop_done" ] && [ "$now" -gt $((td + $(rd drop_after_b0 0))) ] && touch "$P/drop_pending"
 			if [ -n "$td" ] && [ -e "$P/newboot_after" ] && [ ! -e "$P/newboot_done" ] && [ "$now" -gt $((td + $(rd newboot_after 0))) ]; then
 				touch "$P/newboot_done"; echo 3333aaaa-2222-3333-4444-$(printf "%012d" $RANDOM) > "$P/boot"; echo late-newboot >> "$P/events"
+			fi
+		fi
+		# (panic fix7, item 3) bid_straddle "<a> <d>": the first boot id read after a get-state made in
+		# [T_disp + a, T_disp + d) answers (with the boot id as it is) only after T_disp + d, and from then
+		# on every get-state finds no device
+		if [ -e "$P/bid_straddle" ] && [ ! -e "$P/bid_straddle.done" ]; then
+			td=$(sed -n 's/^t_disp=//p' "$P/trial/panic/facts.txt" 2>/dev/null | tail -1); read -r sa sd < "$P/bid_straddle"; gt=$(rd gs_time 0)
+			if [ -n "$td" ] && [ "$gt" -ge $((td + sa)) ] && [ "$gt" -lt $((td + sd)) ]; then
+				touch "$P/bid_straddle.done"; while [ "$(date -u +%s)" -le $((td + sd)) ]; do sleep 0.2; done
+				touch "$P/drop_forever" "$P/drop_done"; echo "bid-straddle gs=$((gt - td)) reply=$(( $(date -u +%s) - td ))" >> "$P/events"
 			fi
 		fi
 		rd boot "" ;;
@@ -525,6 +552,10 @@ shell)
 		if [ -e "$P/flip_at_pmsg" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/flip_at_pmsg.done" ]; then touch "$P/flip_at_pmsg.done"; echo 6666aaaa-2222-3333-4444-$(printf %012d $RANDOM) > "$P/boot"; echo boot-flip-pmsg >> "$P/events"; fi
 		[ ! -e "$P/pmsg_cat_fail" ] || exit 1 ;;	# (fix2) the content, then a failure
 	*reset_reason*) echo "reason"
+		# (panic fix7) rr_drop: the transport is lost right after this read (see get-state); boot_revert: the
+		# boot id reads as the file's content (BOOT0) from here on (once)
+		if [ -e "$P/rr_drop" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/rr_drop.done" ]; then touch "$P/rr_drop.done" "$P/rr_drop.on"; rm -f "$P/online"; echo rr-drop >> "$P/events"; fi
+		if [ -e "$P/boot_revert" ] && [ -e "$P/rebooted_flag" ] && [ ! -e "$P/boot_revert.done" ]; then touch "$P/boot_revert.done"; cp "$P/boot_revert" "$P/boot"; echo boot-revert >> "$P/events"; fi
 		# (panic fix5, item 4) flip_at_rr: the phone resets after both evidence pulls, before BOOT1 is read (once)
 		if [ -e "$P/flip_at_rr" ] && [ ! -e "$P/flip_at_rr.done" ]; then touch "$P/flip_at_rr.done"; echo 5555aaaa-2222-3333-4444-$(printf %012d $RANDOM) > "$P/boot"; echo boot-flip-rr >> "$P/events"; fi ;;
 	*) echo "UNEXPECTED shell $c" >> "$P/calls.log"; exit 1 ;;
@@ -2161,6 +2192,22 @@ check '[ $RC = 0 ] && grep -qx boot-flip-pmsg "$PHONE/events" && grep -qx "closu
 " " ")"
 PANIC_T6=8 perl "$SRC/panic-score.pl" "$TD" > "$PHONE/score" 2>&1
 check 'grep -q "^RETURNED INCONCLUSIVE (row 1a): unresolved: .*E2 (pmsg) is not available whole" "$PHONE/score" && grep -q "^NOTE E2 (closure pmsg) is not bound to the closure.s boot" "$PHONE/score"' "(fix6) the closure's pmsg across a reset: no E2, unresolved: $(head -1 "$PHONE/score")"
+# (fix7, item 4) two closures of one run: the second starts while none is recorded and waits for the PC
+# owner lock, which the first one holds while it records its closure (here: another holder; the record
+# put back while the second waits); once the second has the lock it refuses, nothing restamped, the
+# phone untouched (the fix6 guard ran before the lock: the second closure then ran and restamped)
+clos_reset 6
+cat > "$PHONE/closure-gate" <<'EOF'
+set -T
+trap 'if [[ $BASH_COMMAND == "rtj_own restore-after-hang" ]]; then : > "$PHONE/acquiring"; fi' DEBUG
+EOF
+rm -f "$PHONE/acquiring"; holdowner 30
+env PHONE="$PHONE" W_FBIN="$W_FBIN" W_TOOLBIN="$W_TOOLBIN" BASH_BIN="$BASH_BIN" MSYS="$MSYS" RAH_POLL=1 RTJ_OWNER_LOCK="$PHONE/pc-owner.lock" RAH_ADB="$W/adb" RAH_TOOLS="$SRC" RAH_CYGPATH="$W/cygpath" RAH_ADB_WAIT=20 RTJ_OPWAIT=20 RTJ_POLL=0.5 \
+	BASH_ENV="$PHONE/closure-gate" timeout 300 bash "$RAH" --status --panic "$TD" > "$PHONE/out" 2>&1 & RP=$!
+waitfor "$PHONE/acquiring" 100; GATED=$([ -e "$PHONE/acquiring" ] && echo yes || echo no)
+cp -p "$TD/panic/old-6/"* "$TD/panic/"; CSUM=$(cat "$TD/panic/closure.txt" "$TD/panic/"*-handoff.* | sha256sum); n0=$(grep -c "" "$PHONE/calls.log")
+kill "$HOLDER" 2>/dev/null; wait "$RP"; RC=$?
+check '[ "$GATED" = yes ] && [ $RC = 3 ] && has "status: refused: .*-handoff.* exists: this run.s closure evidence is recorded already" && [ "$(cat "$TD/panic/closure.txt" "$TD/panic/"*-handoff.* | sha256sum)" = "$CSUM" ] && [ "$(grep -c "" "$PHONE/calls.log")" = "$n0" ]' "(fix7, item 4) a closure that waited for the owner lock while another one recorded: refused under the lock, nothing restamped (gated $GATED, rc $RC): $(grep -E "refused|closure recorded" "$PHONE/out" | head -2 | tr "\n" " ")"
 rah --status --panic "$PHONE/nonexistent"; check '[ $RC = 3 ] && has "has no run record"' "--status --panic without a run record: refused"
 T=panic-withdrawn; psetup panic-withdrawn; touch "$PHONE/nolaunch_reboot-recovery"; pgo
 check '[ $RC = 4 ] && pf request=request && pf rtj_fail=withdrawn && pf still_boot0=1 && has "RETURNED INCONCLUSIVE (row 1a)"' "a withdrawn request is not a definite refusal (rc $RC): $(grep RETURNED "$PHONE/out")"
@@ -2322,5 +2369,40 @@ T=fix6-noid-late-newboot; psetup fix6-noid-late-newboot; echo sameboot > "$PHONE
 check '[ $RC = 0 ] && grep -qx late-newboot "$PHONE/events" && has "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable" && has "during the follow (the reboot came late)" && pf back=1 && [ "$(fv boot1)" = "$(fv follow_back)" ] && [ "$(fv boot1)" != "$BOOT0" ] && ! has "RECOVERY STILL ARMED" && [ "$(rec)" = $RESTORE ] && lastv ok && ! grep -q "^r1a_poll=" "$TD/panic/facts.txt"' "an unreadable boot id, then the late return in the follow: the return checks on the new boot, the normal restore (rc $RC, ${DUR}s): $(grep -E "INDETERMINATE|follow|STILL|RETURNED" "$PHONE/out" | tr "\n" " ")"
 # the decision is recorded once in the paths of fix5 too
 T=fix6-once; for t in fix5-b0-drop fix5-b0-gone fix2-boot0-capture panic-1a panic-sameboot fix6-b0-in-checks; do TD=$W/$t/trial; check 'r1a_once' "$t: row 1a recorded once: $(grep -E "^(r1a_poll|still_boot0|t_still)=" "$TD/panic/facts.txt" | tr "\n" " ")"; done
+
+# ---- (fix7) Sol harness R5: one return record (pt_poll), the restore decided by it --------------------------
+# item 1: the late reboot's return (after the grace) is missed by every poll of the follow (no transport until
+# the follow has decided "not row 1a") and seen by pt_dl_note's poll right after: the return checks and the
+# normal restore (the old code promised the restore, then exited "RECOVERY STILL ARMED" with UNCERTAIN)
+T=fix7-dlnote-back; psetup fix7-dlnote-back; echo 8 > "$PHONE/late_delay"; echo 3 > "$PHONE/return_delay"; echo 30 > "$PHONE/cap_secs"
+echo "panic: not row 1a (the poll at T_disp + 6 min" > "$PHONE/gs_none_msg"; PT6=16 GOSECS=30 pgo
+check 'grep -qx getstate-none-msg "$PHONE/events" && has "TRIAL INDETERMINATE: the reboot request may have been accepted" && pf r1a_poll=none && [ -n "$(lnum "first seen back at")" ] && [ "$(lnum "first seen back at")" -gt "$(lnum "panic: not row 1a (the poll at T_disp + 6 min: none)")" ] && [ -n "$(fv follow_back)" ] && [ "$(fv follow_back)" = "$(fv boot1)" ] && ! has "RECOVERY STILL ARMED" && [ "$(rec)" = $RESTORE ] && [ "$(nrestore)" = 1 ] && lastv ok' "the return seen only by pt_dl_note after the follow: the normal restore (rc $RC, ${DUR}s): $(grep -E "INDETERMINATE|not row 1a|seen back|follow|STILL" "$PHONE/out" | tr "\n" " ")"
+check 'pf back=1 && [ "$(fv t_back)" -gt $(( $(fv t_disp) + 16 )) ] && pf e2_xfer=ok && [ "$(fv e7_boot)" = "$(fv boot1)" ] && has "RETURNED "' "the return checks on the late boot, T_back after the deadline: $(grep -E "^(t_disp|t_back|boot1|e7_boot)=" "$TD/panic/facts.txt" | tr "\n" " ")"
+# item 2: the return recorded, then the transport lost from the reset_reason read on, through the three BOOT1
+# reads and 6 more polls (back only after the old code's second pass, at its exit): the reads retried with
+# their own bound, never the follow, the restore after them
+T=fix7-boot1-usb; psetup fix7-boot1-usb; echo 9 > "$PHONE/rr_drop"; GOENV="PANIC_BOOTC_SECS=60" pgo; GOENV=
+check 'grep -qx rr-drop "$PHONE/events" && grep -qx rr-drop-end "$PHONE/events" && [ "$(grep -cx getstate-rrdrop "$PHONE/events")" = 9 ] && has "reading them again for up to 60s" && ! has "following boot" && ! has "TRIAL INDETERMINATE" && ! has "RECOVERY STILL ARMED" && [ "$(rec)" = $RESTORE ] && [ "$(nrestore)" = 1 ] && lastv ok' "USB lost after the recorded return, back after 9 polls: no follow, RECOVERY restored (rc $RC, ${DUR}s): $(grep -E "again|INDETERMINATE|follow|STILL" "$PHONE/out" | tr "\n" " ")"
+check '[ $RC = 0 ] && pf back=1 && [ "$(fv boot1)" = "$(fv boot_seen)" ] && pf boot_after=ok' "the return checks end on the recorded boot (rc $RC): $(grep -E "^(boot_seen|boot1|back)=" "$TD/panic/facts.txt" | tr "\n" " ")"
+# the transport still lost after that bound: no follow, UNCERTAIN unchanged; it comes back as the run exits:
+# the exit's restore restores RECOVERY (the old code had set UNCERTAIN, which refused it)
+T=fix7-back-exit; psetup fix7-back-exit; echo 1 > "$PHONE/rr_drop"; echo "panic: the return was confirmed on the new boot" > "$PHONE/rr_drop_msg"; GOENV="PANIC_BOOTC_SECS=8" pgo; GOENV=
+check '[ $RC = 1 ] && has "TRIAL INDETERMINATE: the 4.9 boot id after the return is unreadable" && has "RECOVERY is restored on exit" && ! has "following boot" && [ "$(fv back)" = unknown ] && grep -qx rr-drop-end "$PHONE/events" && [ "$(rec)" = $RESTORE ] && lastv ok' "USB still lost after the bound, back at the exit: the exit's restore (rc $RC, ${DUR}s): $(grep -E "again|INDETERMINATE|confirmed|STILL" "$PHONE/out" | tr "\n" " ")"
+# one lost kernel read after the recorded return: read again (the old code: "not on 4.9", UNCERTAIN, armed)
+T=fix7-k1-lost; psetup fix7-k1-lost; echo fail > "$PHONE/k1_once"; GOENV="PANIC_BOOTC_SECS=30" pgo; GOENV=
+check '[ $RC = 0 ] && grep -qx "k1-once fail" "$PHONE/events" && has "reading them again" && ! has "not on 4.9" && ! has "RECOVERY STILL ARMED" && pf back=1 && [ "$(rec)" = $RESTORE ] && lastv ok' "a lost kernel read after the recorded return: read again, RECOVERY restored (rc $RC): $(grep -E "kernel|again|STILL" "$PHONE/out" | tr "\n" " ")"
+# a kernel read that answers another kernel after the recorded return: no return checks, UNCERTAIN unchanged:
+# the exit's restore decides (it checks 4.9 itself)
+T=fix7-k1-other; psetup fix7-k1-other; echo 6.12.93-crownlte > "$PHONE/k1_once"; pgo
+check '[ $RC = 1 ] && grep -qx "k1-once 6.12.93-crownlte" "$PHONE/events" && has "RECOVERY STILL ARMED: back on .6.12.93-crownlte., not on 4.9" && [ "$(rec)" = $RESTORE ] && lastv ok' "another kernel read once after the recorded return: the exit's restore (rc $RC): $(grep -E "kernel|STILL" "$PHONE/out" | tr "\n" " ")"
+# BOOT0 read again after a return recorded on another boot: no follow, the exit's restore asks rt-op.sh,
+# which refuses it while the reboot is requested on that boot
+T=fix7-boot0-again; psetup fix7-boot0-again; echo "$BOOT0" > "$PHONE/boot_revert"; pgo
+check '[ $RC = 3 ] && grep -qx boot-revert "$PHONE/events" && has "TRIAL INDETERMINATE: the 4.9 boot id did not change" && has "RECOVERY is restored on exit" && ! has "following boot" && [ "$(fv back)" = unknown ] && lastv armed' "BOOT0 again after the recorded return: no follow; rt-op.sh decides on exit (rc $RC, ${DUR}s): $(grep -E "INDETERMINATE|confirmed|STILL|journal" "$PHONE/out" | tr "\n" " ")"
+# item 3: the transport answers just before the deadline, the boot id (BOOT0) just after it, then no transport:
+# a BOOT0 answer at the deadline (timed by its boot id reply): row 1a (the old code took the transport's time,
+# so the next poll, with no transport, decided "not row 1a")
+T=fix7-b0-straddle; psetup fix7-b0-straddle; echo noop > "$PHONE/reboot_mode"; echo "8 12" > "$PHONE/bid_straddle"; PT6=12 pgo
+check '[ $RC = 3 ] && grep -q "^bid-straddle gs=\([89]\|1[01]\) reply=1[3-9]$" "$PHONE/events" && pf r1a_poll=boot0 && pf still_boot0=1 && r1a_once && [ "$(fv t_still)" -gt $(( $(fv t_disp) + 12 )) ] && has "A10.3 row 1a: 4.9 answers with boot $BOOT0" && ! has "force-restarts" && has "RETURNED INCONCLUSIVE (row 1a)"' "a BOOT0 reply just after the deadline to a transport reply just before it: row 1a (rc $RC, ${DUR}s): $(grep bid-straddle "$PHONE/events") $(grep -E "A10.3|RETURNED" "$PHONE/out" | tr "\n" " ")"
 
 if [ "$fails" = 0 ]; then echo "run-trial-test: PASS $checks checks"; else echo "run-trial-test: FAIL $fails of $checks"; exit 1; fi
