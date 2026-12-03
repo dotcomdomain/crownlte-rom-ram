@@ -41,16 +41,62 @@ if ADB_ROOT and not ADB:
 # without /efs/bluetooth/bt_addr). <dir>/MANIFEST, one entry per line:
 #   D <path under efs, or .> <owner> <group> <mode> [<label>]
 #   F <path under efs> <owner> <group> <mode> <sha256> <file in dir> [<label>]
+#   K <path of an F entry> <slot>   (sensor hub S2: PID1 writes that read-only
+#        copy once into the kernel's write-once calibration import
+#        /sys/bus/spi/devices/spi20.0/efs_cal/<slot>, then seals it; slots
+#        gyro_cal_data, calibration_data, baro_delta, hw_offset)
 # Every file must match its sha256 here (build time) and again in PID1 (boot).
 # An optional <label> must be what file_contexts gives /mnt/vendor/efs/<path>.
 # File bytes are never printed.
 EFS_RO_DIR = os.environ.get('EFS_RO_DIR', '')
+# MODEM=m0|m1 (kernel Documentation/crownlte/modem-1.md, owner D2-D4): PID1
+# copies the phone's own EFS (whole partition) into RAM, read-only loop,
+# ext4 ro,noload on /mnt/vendor/efs; m1 also RADIO (CP firmware) as the
+# container by-name/RADIO. An EFS_RO_DIR list is then only checked against
+# that copy and feeds the kernel calibration; its file bytes are not packed.
+MODEM = os.environ.get('MODEM', '')
+if MODEM not in ('', 'm0', 'm1'):
+    raise SystemExit('MODEM must be m0 or m1')
+if MODEM and TEE_T2:
+    raise SystemExit('MODEM cannot be combined with TEE_T2')
+if MODEM and DEADLINE != '600':
+    raise SystemExit('MODEM requires DEADLINE=600')
 if EFS_RO_DIR and TEE_T2:
     raise SystemExit('EFS_RO_DIR cannot be combined with TEE_T2 (T2 mounts a real EFS copy there)')
 EFS_AIDS = {'root': 0, 'system': 1000, 'radio': 1001, 'bluetooth': 1002, 'audio': 1005, 'wifi': 1010,
             'nfc': 1027, 'audioserver': 1041}
 EFS_FILE_MAX = 4096  # romram.h RR_EFS_FILE_MAX
-EFS_MAX = 16         # romram.h RR_EFS_MAX
+EFS_MAX = 48         # romram.h RR_EFS_MAX (D and F lines)
+EFS_KCAL_MAX = 4     # romram.h RR_EFS_KCAL_MAX (K lines)
+# K slot -> accepted size (crownlte_shub_s2.c s2_cal[] min/max)
+EFS_KCAL_SLOTS = {'gyro_cal_data': (25, 25), 'calibration_data': (12, 64),
+                  'baro_delta': (1, 10), 'hw_offset': (3, 3)}
+# SHUB_S2=1 (sensor hub stage S2, owner decision 2026-11-14): the vendor lhd
+# binary and lhd.conf are pinned by sha256 at build time and verified again by
+# PID1 at boot (manifest F entries + /crownlte/shub-pins); lhd.conf must stream
+# the patch from /dev/bbd_patch only, with no UrgentPatch and 3 MCU resets.
+SHUB_S2 = os.environ.get('SHUB_S2', '0') == '1'
+# AUDIO_A5=1 (audio stage A5, kernel crownlte-audio-a5): the vendor audio HAL
+# needs nothing new in the container (HAL, mixer_paths.xml and the calliope
+# firmware are on the read-only VENDOR image; /dev/vts_fio_dev stays absent).
+# It requires EFS_RO_DIR to carry the Maxim DSM speaker calibration exactly as
+# the phone has it (D maxim audioserver audio 0770 + F maxim/rdc_cal,
+# rdc_cal_r, temp_cal audioserver audio 0660) and logs the sha256 of the
+# vendor audio files this ramdisk was built against. Nothing is pinned or
+# replaced; nothing in A5 reads the calibration (amps unbound until A6).
+AUDIO_A5 = os.environ.get('AUDIO_A5', '0') == '1'
+AUDIO_A5_EFS = {'maxim': 'D', 'maxim/rdc_cal': 'F', 'maxim/rdc_cal_r': 'F',
+                'maxim/temp_cal': 'F'}
+AUDIO_A5_VENDOR = ['/vendor/etc/mixer_paths.xml', '/vendor/etc/audio_policy_configuration.xml',
+                   '/vendor/lib64/hw/audio.primary.universal9810.so',
+                   '/vendor/lib/hw/audio.primary.universal9810.so',
+                   '/vendor/lib64/libaudioproxy.so', '/vendor/lib/libaudioproxy.so',
+                   '/vendor/firmware/calliope_sram.bin', '/vendor/firmware/calliope_dram.bin',
+                   '/vendor/firmware/calliope_iva.bin']
+SHUB_PINS = {
+    '/vendor/bin/hw/lhd': (318024, 'b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032'),
+    '/vendor/etc/sensor/lhd.conf': (1263, '19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d'),
+}
 
 PARTS = [('SYSTEM', '/', 'SYSTEM.img'), ('VENDOR', '/vendor', 'VENDOR.img'), ('ODM', '/odm', 'ODM.img')]
 BACKUPS = Path('/mnt/ssd/host-builds/kernel-upgrade/backups-20261103/partitions')
@@ -137,6 +183,18 @@ PROP_FILES = ['/system/build.prop', '/system/system_ext/etc/build.prop',
 # v6: init.rc execs that would block boot on a TEE-backed HAL run in the background.
 BACKGROUND_EXECS = {('/system/bin/vdc', 'keymaster', 'earlyBootEnded')}
 DISARM_CMDS = {'mount_all', 'swapon_all', 'umount_all', 'remount_userdata'}
+# int14 (kernel Documentation/crownlte/int13-fix.md section 4): PID1 owns the
+# USB gadget (crownlte_diag bound to 10c00000.dwc3). The vendor usb.rc binds
+# Android's configfs gadget g1 to the UDC: while PID1's gadget is bound that
+# write fails (EBUSY, about once a second from the adb ffs-ready action), and
+# if the UDC is ever re-created (a dwc3 role change or error recovery) g1
+# could win the race and take adb's link. Disarmed: every write to g1/UDC in
+# that file, and the android_usb writes of the adb ffs-ready action (no
+# android_usb on 6.12: EACCES each time). Section headers stay, so no command
+# moves to another trigger; setprop sys.usb.state and the g1 ID writes stay.
+USB_RC = '/vendor/etc/init/init.samsungexynos9810.usb.rc'
+USB_UDC = '/sys/kernel/config/usb_gadget/g1/UDC'
+USB_ADB_ACTION = 'on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb'
 DANGER_BINS = re.compile(r'(install-recovery|flash_recovery|misctrl|e2fsck|fsck|mke2fs|make_f2fs|mkfs|'
                          r'resize2fs|tune2fs|sgdisk|blkdiscard|sload_f2fs|e2fsdroid|uncrypt|^dd$)')
 INIT_USER0 = '    exec u:r:su:s0 root root -- /system/bin/sh /dev/crownlte/init_user0.sh'
@@ -202,11 +260,31 @@ def efs_ro(src_dir):
     name_re = re.compile(r'[A-Za-z0-9._-]+')
     out = ['# crownlte efs-ro list (generated by gen_payload.py from EFS_RO_DIR/MANIFEST)']
     files, dirs, seen = {}, set(), set()
+    fsizes, kslots, klines = {}, set(), []
     for no, l in enumerate((d / 'MANIFEST').read_text().splitlines(), 1):
         t = l.split()
         if not t or t[0].startswith('#'):
             continue
         where = f'EFS_RO MANIFEST:{no}'
+        if t[0] == 'K' and len(t) == 3:
+            path, slot = t[1:3]
+            if slot not in EFS_KCAL_SLOTS:
+                raise SystemExit(f'{where}: unknown kernel cal slot {slot!r} (known: {sorted(EFS_KCAL_SLOTS)})')
+            if path not in fsizes:
+                raise SystemExit(f'{where}: K {path}: needs an earlier F line')
+            lo, hi = EFS_KCAL_SLOTS[slot]
+            if not lo <= fsizes[path] <= hi:
+                raise SystemExit(f'{where}: K {path} -> {slot}: size {fsizes[path]} outside {lo}..{hi}')
+            if slot in kslots:
+                raise SystemExit(f'{where}: duplicate kernel cal slot {slot}')
+            # R8 (Sol R3 S23): one slot per file (the copy check's exemption
+            # for live calibration assumes it; PID1 also checks it)
+            if any(l.split(' ')[1] == path for l in klines):
+                raise SystemExit(f'{where}: K {path}: the file is already fed to a slot')
+            kslots.add(slot)
+            klines.append(f'K {path} {slot}')
+            report.append(f'EFS_RO K {path} -> kernel efs_cal/{slot} ({fsizes[path]} bytes)')
+            continue
         if t[0] == 'D' and len(t) in (5, 6):
             path, own, grp, mode = t[1:5]
             label = t[5] if len(t) == 6 else None
@@ -253,11 +331,15 @@ def efs_ro(src_dir):
             raise SystemExit(f'{where}: {src} sha256 does not match MANIFEST (bytes not printed)')
         pname = f'f{len(files)}'
         files[pname] = data
+        fsizes[path] = len(data)
         out.append(f'F {path} {ids} {len(data)} {want} {pname}')
     if not files:
         raise SystemExit('EFS_RO MANIFEST: no F entries')
     if len(out) - 1 > EFS_MAX:
         raise SystemExit(f'EFS_RO MANIFEST: more than {EFS_MAX} entries')
+    if len(klines) > EFS_KCAL_MAX:
+        raise SystemExit(f'EFS_RO MANIFEST: more than {EFS_KCAL_MAX} K entries')
+    out.extend(klines)
     return '\n'.join(out) + '\n', files
 
 
@@ -326,6 +408,7 @@ def host(cpath):
 def sanitize(cpath, text):
     """Return (new_text or None, decisions). Raises on unhandled danger."""
     out, changed, decisions = [], False, []
+    section = ''
     for no, line in enumerate(text.splitlines(keepends=True), 1):
         s = line.strip()
         if not s or s.startswith('#'):
@@ -336,9 +419,16 @@ def sanitize(cpath, text):
         except ValueError:
             tok = s.split()
         cmd = tok[0] if tok else ''
+        if cmd in ('on', 'service', 'import'):
+            section = s
         why = None
         if cmd in DISARM_CMDS:
             why = 'disarm ' + cmd
+        elif cpath == USB_RC and cmd == 'write' and len(tok) > 1 and tok[1] == USB_UDC:
+            why = 'disarm g1 UDC write (PID1 owns the USB gadget)'
+        elif (cpath == USB_RC and section == USB_ADB_ACTION and cmd == 'write' and len(tok) > 1
+              and tok[1].startswith('/sys/class/android_usb/')):
+            why = 'disarm android_usb write of the adb ffs-ready action (no android_usb on 6.12)'
         elif cmd == 'mount' and any(t.startswith('/dev/block') for t in tok[1:]):
             why = 'disarm block-device mount'
         elif cmd == 'write' and len(tok) > 1 and tok[1].startswith('/dev/block'):
@@ -370,18 +460,75 @@ def sanitize(cpath, text):
             changed = True
         else:
             out.append(line)
+    if cpath == USB_RC and not any('disarm g1 UDC write' in d for d in decisions):
+        raise SystemExit(f'{USB_RC}: no g1 UDC write found to disarm (vendor file changed?)')
     return (''.join(out) if changed else None), decisions
+
+
+def shub_s2_pins():
+    # G6 (sensor hub S2): the exact 4.9 lhd and lhd.conf, checked here and by PID1.
+    out = ['# crownlte sensor hub S2 pins (gen_payload.py SHUB_PINS): <path> <size> <sha256>']
+    for c, (size, want) in sorted(SHUB_PINS.items()):
+        data = host(c).read_bytes()
+        if len(data) != size or sha(data) != want:
+            raise SystemExit(f'SHUB_S2: {c} is {len(data)} bytes sha256 {sha(data)}, pinned {size} {want}')
+        out.append(f'{c} {size} {want}')
+        report.append(f'SHUB_S2 pin {c} {size} {want} ok')
+    conf = host('/vendor/etc/sensor/lhd.conf').read_text()
+    act = [l.strip() for l in conf.splitlines() if l.strip() and not l.strip().startswith('#')]
+    keys = {}
+    for l in act:
+        k, _, v = l.partition('=')
+        keys[k.strip()] = v.strip()   # the last assignment wins, as 4.9 lhd.conf:44 overrides :13
+    want = {'LhePatch': '/dev/bbd_patch', 'LheMaxMcuResetTries': '3',
+            'GpioNPowerPath': '/sys/class/sec/sensorhub/mcu_power',
+            'GpioNStdbyPath': '/sys/class/sec/gps/GPS_PWR_EN/value'}
+    for k, v in want.items():
+        if keys.get(k) != v:
+            raise SystemExit(f'SHUB_S2: lhd.conf {k}={keys.get(k)!r}, expected {v!r}')
+    if any(k.lower().startswith('urgentpatch') for k in keys):
+        raise SystemExit('SHUB_S2: lhd.conf has an UrgentPatch key')
+    report.append('SHUB_S2 lhd.conf: LhePatch=/dev/bbd_patch, LheMaxMcuResetTries=3 (last), no UrgentPatch')
+    return '\n'.join(out) + '\n'
+
+
+def audio_a5_check(efs_list):
+    # efs_list: the generated efs-ro list ("D path uid gid mode" / "F path uid gid mode ...")
+    have = {}
+    for l in efs_list.splitlines():
+        t = l.split()
+        if t and t[0] in ('D', 'F'):
+            have[t[1]] = (t[0], t[2], t[3], t[4])
+    for path, kind in AUDIO_A5_EFS.items():
+        want = (kind, str(EFS_AIDS['audioserver']), str(EFS_AIDS['audio']),
+                '0770' if kind == 'D' else '0660')
+        if have.get(path) != want:
+            raise SystemExit(f'AUDIO_A5: EFS_RO entry {path} is {have.get(path)}, expected {want}')
+    report.append('AUDIO_A5 efs-ro: maxim 0770 + rdc_cal, rdc_cal_r, temp_cal 0660 audioserver:audio (read-only)')
+    for cpath in AUDIO_A5_VENDOR:
+        p = host(cpath)
+        if not p.is_file():
+            raise SystemExit(f'AUDIO_A5: {cpath} missing on the vendor image')
+        data = p.read_bytes()
+        report.append(f'AUDIO_A5 vendor {cpath} {len(data)} {sha(data)}')
 
 
 def main():
     assert not OUT.exists(), OUT
     efs = efs_ro(EFS_RO_DIR) if EFS_RO_DIR else None
+    if AUDIO_A5:
+        if not efs:
+            raise SystemExit('AUDIO_A5=1 needs EFS_RO_DIR with the /efs/maxim entries')
+        audio_a5_check(efs[0])
     pay = OUT / 'crownlte'
     (pay / 'sanitized').mkdir(parents=True)
     lines = ['# crownlte ROM-in-RAM manifest (generated by gen_payload.py)']
     if TEE_T2:
         # Pin the executable and tracing tool in the verified manifest.
         EXTRA_FILES.extend(['/vendor/bin/mcDriverDaemon', '/system/bin/strace'])
+    shub_pins = shub_s2_pins() if SHUB_S2 else None
+    if SHUB_S2:
+        EXTRA_FILES.extend(sorted(SHUB_PINS))
     for name, mp, img in PARTS:
         size = (BACKUPS / img).stat().st_size
         lines.append(f'P {name} {size} {mp}')
@@ -534,6 +681,7 @@ service crownlte_adb /system/bin/sh /dev/crownlte/adb.sh
         (pay / 'efs-ro' / 'list').write_text(efs_list)
         for pname, data in efs_files.items():
             (pay / 'efs-ro' / pname).write_bytes(data)
+    if efs and not MODEM:
         (pay / 'efs-ro.sh').write_bytes((TEMPLATES / 'efs-ro.sh').read_bytes())
         with (pay / 'init.diag.rc').open('a') as f:
             f.write('''
@@ -562,6 +710,55 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     oneshot
     reboot_on_failure reboot,crownlte-efs-ro
 ''')
+    if MODEM:
+        (pay / 'modem').write_text(MODEM + '\n')
+        (pay / 'modem-check.sh').write_bytes((TEMPLATES / 'modem-check.sh').read_bytes())
+        probe_svc = ('''
+service crownlte_modem_probe /dev/crownlte/modem-m0-probe
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+''' if MODEM == 'm0' else '')
+        # M1: the NV watch ends the stage (namespace reboot, then the usual
+        # return to 4.9) on any rild/cbd NV restore or default-NV line
+        nv_svc = ('''
+service crownlte_modem_nv_watch /system/bin/sh /dev/crownlte/modem-check.sh nv m1
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+    reboot_on_failure reboot,crownlte-modem-nv
+''' if MODEM == 'm1' else '')
+        with (pay / 'init.diag.rc').open('a') as f:
+            f.write(f'''
+# MODEM={MODEM}: modem trial (kernel Documentation/crownlte/modem-1.md). PID1
+# mounted the phone's own EFS as a read-only RAM copy on /mnt/vendor/efs
+# {"and exposed the RADIO RAM copy as by-name/RADIO" if MODEM == 'm1' else "(no RADIO: G-CP is closed in M0)"}.
+# modem-check.sh logs metadata only (mount flags, sizes, states).
+on property:sys.boot_completed=1
+    start crownlte_modem_check
+    start crownlte_modem_check_late
+{"    start crownlte_modem_probe" if MODEM == 'm0' else "    start crownlte_modem_nv_watch"}
+
+service crownlte_modem_check /system/bin/sh /dev/crownlte/modem-check.sh boot {MODEM}
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+
+service crownlte_modem_check_late /system/bin/sh -c "sleep 300; /system/bin/sh /dev/crownlte/modem-check.sh late {MODEM}"
+    user root
+    group root system radio log readproc
+    seclabel u:r:su:s0
+    disabled
+    oneshot
+{probe_svc}{nv_svc}''')
+    if shub_pins:
+        (pay / 'shub-pins').write_text(shub_pins)
     extra = (' androidboot.crownlte_showcase=1' if SHOWCASE else '') + (' androidboot.crownlte_adb=1' if ADB else '')
     (pay / 'cmdline-extra').write_text(CMDLINE_EXTRA + extra + '\n')
     (pay / 'deadline_seconds').write_text(DEADLINE + '\n')
@@ -569,6 +766,8 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     (pay / 'empty').write_bytes(b'')
     adb_id = (f'; adb 1 key sha256 {sha((ADB_KEY + chr(10)).encode())} root {int(ADB_ROOT)}' if ADB else '')
     efs_id = (f'; efs-ro {len(efs[1])} files list sha256 {sha(efs[0].encode())}' if efs else '')
+    efs_id += (f'; shub-s2 pins sha256 {sha(shub_pins.encode())}' if shub_pins else '')
+    efs_id += (f'; modem {MODEM} (whole-EFS read-only RAM copy' + (', RADIO RAM copy' if MODEM == 'm1' else '') + '; efs-ro list check only)' if MODEM else '')
     (pay / 'payload-id').write_text(
         f'crownlte-rom-ram payload; manifest sha256 {sha(manifest)}; deadline {DEADLINE}s; '
         f'bypass enabled; showcase {int(SHOWCASE)}; rc replacements {sorted(repls)}; empties {sorted(EMPTY)}'
@@ -578,6 +777,8 @@ service crownlte_efs_ro /system/bin/sh /dev/crownlte/efs-ro.sh
     print(f'manifest entries={n} replacements={len(repls)} empties={len(EMPTY)} sha={sha(manifest)}')
     if efs:
         print(f'efs-ro: {len(efs[1])} files, sha ok (build time); list sha256 {sha(efs[0].encode())}')
+    if shub_pins:
+        print(f'shub-s2: lhd and lhd.conf pinned (sha ok, build time); pins sha256 {sha(shub_pins.encode())}')
 
 
 main()

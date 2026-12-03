@@ -354,9 +354,16 @@ static int rr_verify(struct rr_manifest *m, const char *root, const char *repl_d
  * dst itself), with the listed owner/group/mode, checking size + sha256 of
  * the payload before and of the copy after writing. check=1: re-verify type,
  * owner, group, mode, size and sha256 in dst (src unused). File bytes and
- * hashes are never logged.
+ * hashes are never logged. MODEM builds: check=2 (RR_EFS_CHECK_COPY) checks
+ * the phone's whole-EFS copy, whose root owner and the content of its live
+ * calibration files (K lines) are not compared (see there); it names every
+ * rejected entry with a reason class before it fails.
+ *   K <relpath of an F entry> <slot>   (sensor hub S2, skipped here; see
+ *   rr_efs_kcal(): the verified read-only copy goes once into the kernel's
+ *   write-once calibration import, never back to any file)
  */
-#define RR_EFS_MAX 16
+#define RR_EFS_MAX 48
+#define RR_EFS_KCAL_MAX 4
 #define RR_EFS_FILE_MAX 4096
 
 static int rr_efs_name_ok(const char *p, int allow_slash)
@@ -417,6 +424,92 @@ static int rr_efs_attrs(int fd, int want_dir, unsigned uid, unsigned gid, unsign
         return 0;
 }
 
+#ifdef RR_MODEM
+/*
+ * MODEM builds check the list against the phone's own EFS (the whole-EFS
+ * read-only RAM copy), check = RR_EFS_CHECK_COPY. Its root directory is not
+ * one the list made: the vendor rc sets it at every boot, twice
+ * (init.samsungexynos9810.rc:814-815 "chown radio system" + 0771 at fs,
+ * init.samsung.rc:94-95 "chown system radio /efs" + 0771 at post-fs-data;
+ * /efs is the same mount), so on the phone it is system:radio 0771 while
+ * "D ." describes the tmpfs root of the EFS_RO builds (radio:system 0771;
+ * M0 HW 2026-11-19: list line 2 rejected, EBADMSG). For the copy's root
+ * only the type and the mode are compared; every other entry as before.
+ */
+#define RR_EFS_CHECK_COPY 2
+
+static int rr_efs_root_copy_attrs(int fd, unsigned mode)
+{
+        struct stat st;
+        if (fstat(fd, &st))
+                return -errno;
+        if (!S_ISDIR(st.st_mode) || (st.st_mode & 07777) != mode)
+                return -EBADMSG;
+        return 0;
+}
+
+/*
+ * R6 (M0 HW 2026-11-19 r5: list line 25 rejected): the files the list feeds
+ * to the sensor hub calibration import (its K lines) are live calibration.
+ * On 4.9 the sensor hub driver rewrites FactoryApp/gyro_cal_data in place
+ * at runtime, keeping its size, owner and mode: bytes 0-11 on
+ * MSG2AP_INST_GYRO_CAL (save_gyro_caldata, K49 drivers/sensorhub/brcm/
+ * factory/gyro_lsm6dsl.c:125-133), bytes 12-24 on MSG2AP_INST_MAG_CAL
+ * (save_magnetic_cal_param_to_nvm, magnetic_common.c:939-952; ssp_data.c:
+ * 798-813). baro_delta is rewritten by its factory calibration
+ * (pressure_bmp182.c). So a build-time sha256 of them is stale by design.
+ * In the copy check their type, owner, group, mode and size are compared,
+ * not their content; every other file in full.
+ */
+static char rr_efs_live[RR_EFS_KCAL_MAX][256];
+static int rr_efs_nlive;
+
+static int rr_efs_is_live(const char *rel)
+{
+        for (int i = 0; i < rr_efs_nlive; i++)
+                if (!strcmp(rel, rr_efs_live[i]))
+                        return 1;
+        return 0;
+}
+
+static int rr_efs_size_is(int fd, unsigned long long size)
+{
+        struct stat st;
+        if (fstat(fd, &st))
+                return -errno;
+        return (unsigned long long)st.st_size == size ? 0 : -EBADMSG;
+}
+
+/* Why the copy check rejected an entry: a class, never a value or a byte. */
+static const char *rr_efs_reason(const char *line, const char *dst)
+{
+        char rel[256], path[RR_PATH * 2];
+        unsigned uid, gid, mode;
+        unsigned long long size = 0;
+        struct stat st;
+        int is_dir = line[0] == 'D', is_root;
+        if (is_dir ? sscanf(line, "D %255s %u %u %o", rel, &uid, &gid, &mode) != 4
+                   : sscanf(line, "F %255s %u %u %o %llu", rel, &uid, &gid, &mode, &size) != 5)
+                return "unparsed";
+        is_root = is_dir && !strcmp(rel, ".");
+        if ((size_t)snprintf(path, sizeof(path), is_root ? "%s" : "%s/%s", dst, rel) >= sizeof(path))
+                return "path too long";
+        if (lstat(path, &st))
+                return "missing";
+        if (is_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
+                return "type";
+        if (!is_root && (st.st_uid != uid || st.st_gid != gid))
+                return "owner/group";
+        if ((st.st_mode & 07777) != mode)
+                return "mode";
+        if (!is_dir && (unsigned long long)st.st_size != size)
+                return "size";
+        if (!is_dir && !rr_efs_is_live(rel))
+                return "content (sha256)";
+        return "other";
+}
+#endif
+
 static int rr_efs_entry(char *line, const char *src, const char *dst, int check, unsigned *nfiles, int *root_seen)
 {
         char rel[256], sha[65] = "", name[16] = "", path[RR_PATH * 2], buf[RR_EFS_FILE_MAX];
@@ -454,8 +547,14 @@ static int rr_efs_entry(char *line, const char *src, const char *dst, int check,
                         return -errno;
                 if (!check && (fchown(fd, uid, gid) || fchmod(fd, mode)))
                         error = -errno;
+#ifdef RR_MODEM
+                if (!error)
+                        error = is_root && check == RR_EFS_CHECK_COPY ? rr_efs_root_copy_attrs(fd, mode)
+                                                                      : rr_efs_attrs(fd, 1, uid, gid, mode);
+#else
                 if (!error)
                         error = rr_efs_attrs(fd, 1, uid, gid, mode);
+#endif
                 close(fd);
                 return error;
         }
@@ -497,8 +596,14 @@ static int rr_efs_entry(char *line, const char *src, const char *dst, int check,
         if (fd < 0)
                 return -errno;
         error = rr_efs_attrs(fd, 0, uid, gid, mode);
+#ifdef RR_MODEM
+        if (!error)
+                error = check == RR_EFS_CHECK_COPY && rr_efs_is_live(rel) ? rr_efs_size_is(fd, size)
+                                                                         : rr_efs_match(fd, size, sha);
+#else
         if (!error)
                 error = rr_efs_match(fd, size, sha);
+#endif
         close(fd);
         if (!error)
                 (*nfiles)++;
@@ -512,6 +617,10 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
         size_t used = 0;
         ssize_t n;
         int fd = open(list, O_RDONLY | O_NOFOLLOW | O_CLOEXEC), entries = 0, root_seen = 0, no = 0, error = 0;
+        int kentries = 0;
+#ifdef RR_MODEM
+        int first = 0, rejected = 0;
+#endif
         *nfiles = 0;
         if (fd < 0)
                 return -errno;
@@ -523,6 +632,39 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
         if (used >= sizeof(text) - 1)
                 return -EOVERFLOW;
         text[used] = 0;
+#ifdef RR_MODEM
+        /*
+         * R6: the K lines name the live calibration files (rr_efs_is_live).
+         * R7 (Sol R2 S13): only the two files 4.9 rewrites, each fed to its
+         * own slot; any other K entry keeps full sha256 verification.
+         */
+        rr_efs_nlive = 0;
+        if (check == RR_EFS_CHECK_COPY) {
+                static const char *const live[][2] = {
+                        { "FactoryApp/gyro_cal_data", "gyro_cal_data" },
+                        { "FactoryApp/baro_delta", "baro_delta" },
+                };
+                /*
+                 * R8 (Sol R3 S23): a file is exempt only if it is fed to its
+                 * own slot and every K line naming it targets that slot.
+                 */
+                for (size_t j = 0; j < sizeof(live) / sizeof(live[0]); j++) {
+                        int canonical = 0, other = 0;
+                        for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+                                char rel[256], slot[32];
+                                if (l[0] != 'K' || sscanf(l, "K %255s %31s", rel, slot) != 2 ||
+                                    strcmp(rel, live[j][0]))
+                                        continue;
+                                if (!strcmp(slot, live[j][1]))
+                                        canonical = 1;
+                                else
+                                        other = 1;
+                        }
+                        if (canonical && !other && rr_efs_nlive < RR_EFS_KCAL_MAX)
+                                snprintf(rr_efs_live[rr_efs_nlive++], sizeof(rr_efs_live[0]), "%s", live[j][0]);
+                }
+        }
+#endif
         for (line = text; line && *line; line = next) {
                 next = strchr(line, '\n');
                 if (next)
@@ -530,13 +672,39 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
                 no++;
                 if (!*line || *line == '#')
                         continue;
+                if (*line == 'K') {     /* kernel cal feed, rr_efs_kcal() */
+                        if (++kentries > RR_EFS_KCAL_MAX) {
+                                error = -E2BIG;
+                                break;
+                        }
+                        continue;
+                }
                 if (++entries > RR_EFS_MAX) {
                         error = -E2BIG;
                         break;
                 }
-                if ((error = rr_efs_entry(line, src, dst, check, nfiles, &root_seen)))
+                if ((error = rr_efs_entry(line, src, dst, check, nfiles, &root_seen))) {
+#ifdef RR_MODEM
+                        /* R6: the copy check names every mismatching entry, then fails */
+                        if (check == RR_EFS_CHECK_COPY && (error == -EBADMSG || error == -ENOENT)) {
+                                rr_log("efs-ro: list line %d rejected errno=%d (copy check: %s)", no, -error,
+                                       rr_efs_reason(line, dst));
+                                if (!first)
+                                        first = error;
+                                rejected++;
+                                error = 0;
+                                continue;
+                        }
+#endif
                         break;
+                }
         }
+#ifdef RR_MODEM
+        if (!error && first) {
+                rr_log("efs-ro: copy check: %d list entries rejected, %u files match", rejected, *nfiles);
+                return first;
+        }
+#endif
         if (error) {
                 rr_log("efs-ro: list line %d rejected errno=%d (%s)", no, -error, check ? "check" : "populate");
                 return error;
@@ -557,6 +725,8 @@ static int rr_efs_apply(const char *list, const char *src, const char *dst, int 
 #define RR_ROOT "/rom"
 #define RR_PAYLOAD "/crownlte"
 #define RR_UFS "/sys/bus/platform/devices/11120000.ufs"
+/* crownlte sensor hub S2: the kernel's write-once calibration import */
+#define RR_SHUB_CAL RR_ROOT "/sys/bus/spi/devices/spi20.0/efs_cal"
 #define RR_GUARD RR_UFS "/of_node/crownlte,read-only-diagnostic"
 #define AID_READPROC 3009
 #define AID_SYSTEM 1000
@@ -599,6 +769,191 @@ static int rr_write(const char *path, const char *data, size_t len, mode_t mode)
         n = write(fd, data, len);
         close(fd);
         return n == (ssize_t)len ? 0 : -EIO;
+}
+
+/*
+ * Sensor hub S2 (owner decision 2026-11-14: calibrated from a read-only RAM
+ * copy of /efs). For each "K <rel> <slot>" line of the efs-ro list, after the
+ * read-only recheck: read the verified copy <dst>/<rel> and write it in one
+ * write() to RR_SHUB_CAL/<slot>, then write "1" to RR_SHUB_CAL/seal. The
+ * kernel accepts each slot once and nothing after the seal. Never fatal:
+ * without it the hub runs uncalibrated, as 4.9 does with a missing file.
+ * Only slot names, sizes and errno are logged.
+ */
+static int rr_shub_setup_ok(void);
+
+static void rr_efs_kcal(const char *list, const char *dst)
+{
+        static const char *slots[] = { "gyro_cal_data", "calibration_data", "baro_delta", "hw_offset" };
+        static char text[8192];
+        char *line, *next, buf[RR_EFS_FILE_MAX];
+        unsigned want = 0, fed = 0;
+        int n = rr_text(list, text, sizeof(text)), tries, error;
+        if (n < 0) {
+                rr_log("efs-ro: kernel cal: list read errno=%d", -n);
+                return;
+        }
+        for (line = text; line && *line; line = next) {
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (*line == 'K')
+                        want++;
+        }
+        if (!want)
+                return;
+        if (!rr_shub_setup_ok()) {
+                rr_log("efs-ro: kernel cal: %u files not fed (setup task not authorised), uncalibrated", want);
+                return;
+        }
+        /* the hub driver probes at boot; give a deferred probe a few seconds */
+        for (tries = 0; access(RR_SHUB_CAL "/seal", W_OK) && tries < 50; tries++)
+                usleep(100000);
+        if (access(RR_SHUB_CAL "/seal", W_OK)) {
+                rr_log("efs-ro: kernel cal: %s missing (hub driver absent) errno=%d; %u files not fed, uncalibrated",
+                       RR_SHUB_CAL, errno, want);
+                return;
+        }
+        rr_text(list, text, sizeof(text));
+        for (line = text; line && *line; line = next) {
+                char rel[256], slot[32], from[RR_PATH * 2], to[RR_PATH];
+                int end = -1, ok = 0, fd;
+                ssize_t got, put;
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (*line != 'K')
+                        continue;
+                if (sscanf(line, "K %255s %31s%n", rel, slot, &end) != 2 || line[end] || !rr_efs_name_ok(rel, 1)) {
+                        rr_log("efs-ro: kernel cal: bad K line");
+                        continue;
+                }
+                for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++)
+                        ok |= !strcmp(slot, slots[i]);
+                if (!ok) {
+                        rr_log("efs-ro: kernel cal: unknown slot");
+                        continue;
+                }
+                snprintf(from, sizeof(from), "%s/%s", dst, rel);
+                snprintf(to, sizeof(to), RR_SHUB_CAL "/%s", slot);
+                fd = open(from, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                got = fd < 0 ? -1 : read(fd, buf, sizeof(buf));
+                error = fd < 0 || got <= 0 ? -errno : 0;
+                if (fd >= 0)
+                        close(fd);
+                if (!error) {
+                        fd = open(to, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+                        put = fd < 0 ? -1 : write(fd, buf, (size_t)got);
+                        error = put == got ? 0 : put < 0 ? -errno : -EIO;
+                        if (fd >= 0)
+                                close(fd);
+                }
+                memset(buf, 0, sizeof(buf));
+                if (!error)
+                        fed++;
+                rr_log("efs-ro: kernel cal %s: %zd bytes %s errno=%d", slot, got, error ? "REFUSED" : "ok", -error);
+        }
+        error = rr_write(RR_SHUB_CAL "/seal", "1\n", 2, 0);
+        rr_log("efs-ro: kernel cal fed %u of %u, import sealed (errno=%d)", fed, want, -error);
+}
+
+/*
+ * Sensor hub S2 (Sol R1 #3a): hand the kernel the identity of the lhd that
+ * rr_shub_pins() just hashed: "<major>:<minor> <inode>" of
+ * /vendor/bin/hw/lhd (ext4, MS_RDONLY), written once to the hub driver's
+ * write-once node, which accepts writes from global pid 1 only. The kernel
+ * then opens /dev/ttyBCM and /dev/bbd_* only for a process running exactly
+ * that inode as uid gps. Never fatal here: without it the kernel refuses
+ * lhd (fail closed) and the sensors stay off.
+ */
+#define RR_SHUB_TRUST RR_ROOT "/sys/bus/spi/devices/spi20.0/trusted_lhd"
+#define RR_SHUB_SETUP RR_ROOT "/sys/bus/spi/devices/spi20.0/setup_task"
+/*
+ * Sol R2 #2: this task is pid 1 of its own pid namespace only. The real
+ * init (global pid 1, init.c shub_authorize()) authorises it in the hub
+ * driver right after clone(); the node reads "1" only for the authorised
+ * task. Wait up to 10 s for that before any write the kernel restricts.
+ */
+static int rr_shub_setup_ok(void)
+{
+        static int state;       /* 0 unknown, 1 ok, -1 gave up */
+        char v[8];
+        int tries;
+        if (state)
+                return state > 0;
+        for (tries = 0; tries < 100; tries++) {
+                if (rr_text(RR_SHUB_SETUP, v, sizeof(v)) > 0 && v[0] == '1') {
+                        state = 1;
+                        rr_log("shub setup: this task is authorised by global pid 1");
+                        return 1;
+                }
+                usleep(100000);
+        }
+        state = -1;
+        rr_log("shub setup: not authorised by global pid 1 after 10 s; lhd identity and calibration not handed over (hub stays closed)");
+        return 0;
+}
+
+static void rr_shub_trust(void)
+{
+        struct stat st;
+        char line[64];
+        int tries, n, error;
+        if (access(RR_PAYLOAD "/shub-pins", F_OK))
+                return;
+        if (!rr_shub_setup_ok())
+                return;
+        if (stat(RR_ROOT "/vendor/bin/hw/lhd", &st) || !S_ISREG(st.st_mode)) {
+                rr_log("shub trust: lhd stat errno=%d; kernel will refuse lhd", errno);
+                return;
+        }
+        for (tries = 0; access(RR_SHUB_TRUST, W_OK) && tries < 50; tries++)
+                usleep(100000);
+        n = snprintf(line, sizeof(line), "%u:%u %llu\n", major(st.st_dev), minor(st.st_dev),
+                     (unsigned long long)st.st_ino);
+        error = rr_write(RR_SHUB_TRUST, line, (size_t)n, 0);
+        rr_log("shub trust: pinned lhd dev %u:%u inode %llu handed to the kernel (errno=%d)",
+               major(st.st_dev), minor(st.st_dev), (unsigned long long)st.st_ino, -error);
+}
+
+/*
+ * Sensor hub S2 hard guard G6: /crownlte/shub-pins lists the vendor lhd and
+ * lhd.conf with their pinned size and sha256 (gen_payload.py SHUB_PINS).
+ * Any mismatch stops the ROM stage, so lhd never runs with other bytes.
+ */
+static int rr_shub_pins(void)
+{
+        static char text[1024];
+        char *line, *next;
+        int n = rr_text(RR_PAYLOAD "/shub-pins", text, sizeof(text)), count = 0;
+        if (n == -ENOENT)
+                return 0;
+        if (n < 0)
+                return n;
+        for (line = text; line && *line; line = next) {
+                char path[RR_PATH], sha[65], full[RR_PATH * 2];
+                unsigned long long size;
+                int end = -1, fd, error;
+                next = strchr(line, '\n');
+                if (next)
+                        *next++ = 0;
+                if (!*line || *line == '#')
+                        continue;
+                if (sscanf(line, "%255s %llu %64s%n", path, &size, sha, &end) != 3 || line[end] ||
+                    path[0] != '/' || !rr_efs_hex_ok(sha))
+                        return -EINVAL;
+                snprintf(full, sizeof(full), RR_ROOT "%s", path);
+                fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0)
+                        return -errno;
+                error = rr_efs_match(fd, size, sha);
+                close(fd);
+                rr_log("shub pin %s %llu bytes sha256 %.8s...: %s", path, size, sha, error ? "MISMATCH" : "ok");
+                if (error)
+                        return error;
+                count++;
+        }
+        return count == 2 ? 0 : -EINVAL;
 }
 
 static int rr_copy(const char *src, const char *dst, mode_t mode)
@@ -932,7 +1287,7 @@ out:
 }
 
 
-#ifdef RR_TEE_T2
+#if defined(RR_TEE_T2) || defined(RR_MODEM_PROBE)
 /* Binary-safe copy for T2 payload files larger than rr_copy's 256 KiB text buffer.
  * Streams through rr_copy_fd, then re-hashes source and destination in full. */
 #define RR_T2_COPY_MAX (4ULL << 20)
@@ -1028,6 +1383,247 @@ done:
         return error;
 }
 #endif
+
+
+/* ----------------------------------------------------------------- MODEM */
+/*
+ * MODEM=m0|m1 builds (kernel Documentation/crownlte/modem-1.md, owner
+ * decisions D2-D4, 2026-11-17). Both stages:
+ *  - EFS: the whole partition (unique GPT PARTNAME "EFS", BLKROSET=1 as
+ *    every sd* node) is read once into a private 0700 tmpfs of this PID1
+ *    (outside the container root, never exposed), hashed, attached to a
+ *    READ-ONLY loop device, re-hashed through the loop and mounted ext4
+ *    ro,noload,nosuid,nodev,noexec on /mnt/vendor/efs. The vendor "on fs"
+ *    bind gives /efs the same mount. Every write fails EROFS (D3 M0-M1).
+ *    It holds nv_data.bin and factory.prop (D4); only its size and sha256
+ *    are logged, no byte leaves RAM.
+ *  - with an EFS_RO_DIR list: the listed files are only CHECKED against the
+ *    whole copy (sha256) and the kernel calibration feeds read from it; the
+ *    file bytes are not in the ramdisk and efs-ro.sh does not run.
+ *  - the NV guard (romram-nvcheck.h): rild's own check of nv_data.bin on
+ *    the copy, a RIL compatibility check only (an all-zero file passes it).
+ *    M1: a failure ends the ROM stage before RADIO exists. M0: logged only.
+ *  - M1 only, the NV reference barrier (romram-nvref.h, Sol R2 S6): the
+ *    copy's nv_data.bin must equal (size and sha256 of the whole file) the
+ *    reference modem-m1-run.sh took on the running 4.9 phone and put in the
+ *    last 4 KiB of the flashed RECOVERY image; otherwise the stage ends
+ *    before RADIO exists, so no CP is powered. The CP can therefore only get
+ *    the NV the 4.9 modem was running with.
+ * M1 only (RR_MODEM_RADIO):
+ *  - RADIO (CP firmware, D2): the same read-only RAM copy, exposed as the
+ *    container block node by-name/RADIO (0440 root:radio) on a read-only
+ *    loop device, the path cbd opens (-P platform/11120000.ufs/by-name/RADIO).
+ * Any failure ends the ROM stage (no Lineage, no cbd): the real EFS and
+ * RADIO are never mounted, exposed or written (UFS SCSI write guard too).
+ */
+#ifdef RR_MODEM
+#if defined(RR_TEE_T2)
+#error "MODEM builds cannot be combined with TEE_T2"
+#endif
+#include <linux/loop.h>
+#include "romram-nvcheck.h"
+
+#define RR_MODEM_DIR "/crownlte-modem"
+#define RR_MODEM_EFS_MAX (64ULL << 20)
+#define RR_MODEM_RADIO_MAX (128ULL << 20)
+#define RR_AID_RADIO 1001
+
+/*
+ * One partition into RAM, read-only: returns the loop device number.
+ * read 1: the real partition (BLKROGET 1) streamed into the image;
+ * read 2: the image hashed; read 3: the read-only loop hashed, must match.
+ */
+static int rr_modem_ram_copy(int nblk, const char *partname, unsigned long long max,
+			     const char *img, char hash[65], unsigned long long *bytes)
+{
+	const struct rr_blk *x = NULL;
+	char node[64], lnode[64], lhash[65];
+	unsigned long long n2 = 0, n3 = 0;
+	int in = -1, out = -1, ctl = -1, loop = -1, ro = 0, num = -1, error;
+	struct stat st;
+
+	for (int i = 0; i < nblk; i++)
+		if (rr_blocks[i].partition && !strcmp(rr_blocks[i].partname, partname)) {
+			if (x)
+				return -EEXIST;
+			x = &rr_blocks[i];
+		}
+	if (!x)
+		return -ENOENT;
+	snprintf(node, sizeof(node), "/dev/%s", x->name);
+	in = open(node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (in < 0)
+		return -errno;
+	if (fstat(in, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != makedev(x->major, x->minor) ||
+	    ioctl(in, BLKROGET, &ro) || ro != 1 || ioctl(in, BLKGETSIZE64, bytes)) {
+		error = -EXDEV;
+		goto done;
+	}
+	if (!*bytes || *bytes > max || *bytes % 512) {
+		error = -EFBIG;
+		goto done;
+	}
+	out = open(img, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (out < 0) { error = -errno; goto done; }
+	if ((error = rr_copy_fd(in, out, *bytes))) goto done;
+	close(in); in = -1;
+	if ((error = rr_sha_at0(out, hash, &n2))) goto done;
+	if (n2 != *bytes) { error = -EIO; goto done; }
+	close(out);
+	out = open(img, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (out < 0) { error = -errno; goto done; }
+	ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+	if (ctl < 0) { error = -errno; goto done; }
+	num = ioctl(ctl, LOOP_CTL_GET_FREE);
+	if (num < 0) { error = -errno; goto done; }
+	snprintf(lnode, sizeof(lnode), "/dev/loop%d", num);
+	for (int w = 0; w < 100 && access(lnode, F_OK); w++)
+		usleep(10000);
+	loop = open(lnode, O_RDONLY | O_CLOEXEC);
+	if (loop < 0) { error = -errno; goto done; }
+	{
+		struct loop_config cfg;
+
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.fd = out;
+		cfg.info.lo_flags = LO_FLAGS_READ_ONLY;
+		snprintf((char *)cfg.info.lo_file_name, sizeof(cfg.info.lo_file_name),
+			 "crownlte-%s-ram-copy", partname);
+		if (ioctl(loop, LOOP_CONFIGURE, &cfg)) { error = -errno; goto done; }
+	}
+	if (ioctl(loop, BLKROGET, &ro) || ro != 1) { error = -EROFS; goto done; }
+	if ((error = rr_sha_at0(loop, lhash, &n3))) goto done;
+	if (n3 != *bytes || strcmp(hash, lhash)) { error = -EBADMSG; goto done; }
+	error = num;
+done:
+	if (in >= 0) close(in);
+	if (out >= 0) close(out);
+	if (loop >= 0) close(loop);
+	if (ctl >= 0) close(ctl);
+	return error;
+}
+
+#ifdef RR_MODEM_RADIO
+#include "romram-nvref.h"
+/*
+ * The NV reference barrier (romram-nvref.h, Sol R2 S6): the record in the
+ * last 4 KiB of this trial's own RECOVERY partition (unique GPT PARTNAME,
+ * BLKROGET 1, opened O_RDONLY), put there by modem-m1-run.sh from the
+ * running 4.9 phone, against the EFS RAM copy's nv_data.bin (whole file).
+ * Returns an RR_NVREF_* verdict; RR_NVREF_OK only on an exact match.
+ */
+static int rr_modem_nvref(int nblk)
+{
+	const struct rr_blk *x = NULL;
+	unsigned long long bytes = 0;
+	char node[64];
+	struct stat st;
+	int in, nvfd, ro = 0, v;
+
+	for (int i = 0; i < nblk; i++)
+		if (rr_blocks[i].partition && !strcmp(rr_blocks[i].partname, "RECOVERY")) {
+			if (x)
+				return RR_NVREF_READ;
+			x = &rr_blocks[i];
+		}
+	if (!x)
+		return RR_NVREF_READ;
+	snprintf(node, sizeof(node), "/dev/%s", x->name);
+	in = open(node, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (in < 0)
+		return RR_NVREF_READ;
+	if (fstat(in, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != makedev(x->major, x->minor) ||
+	    ioctl(in, BLKROGET, &ro) || ro != 1 || ioctl(in, BLKGETSIZE64, &bytes)) {
+		close(in);
+		return RR_NVREF_READ;
+	}
+	nvfd = open(RR_EFS_DST "/nv_data.bin", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (nvfd < 0) {
+		close(in);
+		return RR_NVREF_READ;
+	}
+	v = rr_nvref_verify(in, bytes, nvfd);
+	close(nvfd);
+	close(in);
+	return v;
+}
+#endif
+
+static int rr_modem_setup(int nblk)
+{
+	char hash[65], lnode[64];
+	unsigned long long bytes = 0;
+	int num, error, nv;
+
+	if ((error = rr_mkdirs(RR_MODEM_DIR, 0700)))
+		return error;
+	if ((error = rr_mount("tmpfs", RR_MODEM_DIR, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+			      "mode=0700,size=200m")))
+		return error;
+
+	num = rr_modem_ram_copy(nblk, "EFS", RR_MODEM_EFS_MAX, RR_MODEM_DIR "/efs.img", hash, &bytes);
+	if (num < 0) {
+		rr_log("modem: EFS RAM copy failed errno=%d", -num);
+		return num;
+	}
+	snprintf(lnode, sizeof(lnode), "/dev/loop%d", num);
+	if ((error = rr_mkdirs(RR_EFS_DST, 0771)))
+		return error;
+	if ((error = rr_mount(lnode, RR_EFS_DST, "ext4",
+			      MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "noload")))
+		return error;
+	if ((error = rr_ro_mounted(RR_EFS_DST)))
+		return error;
+	rr_log("modem: EFS RAM copy on read-only loop%d, ext4 ro,noload at /mnt/vendor/efs: bytes=%llu sha256=%s (contents stay in RAM)",
+	       num, bytes, hash);
+
+	/* the NV guard: verdict and reason class only, no length, sum or byte */
+	nv = rr_nv_check_path(RR_EFS_DST "/nv_data.bin");
+#ifdef RR_MODEM_RADIO
+	if (nv) {
+		rr_log("modem: NV guard FAIL: nv_data.bin fails rild's NV check (%s): RADIO withheld, M1 stops here (no CP boot)",
+		       rr_nv_reason(nv));
+		return -EBADMSG;
+	}
+	rr_log("modem: NV guard ok: nv_data.bin passes rild's NV check (RIL compatibility)");
+	/* the barrier: exactly the nv_data.bin the 4.9 modem was running with */
+	nv = rr_modem_nvref(nblk);
+	if (nv) {
+		rr_log("modem: NV reference FAIL (%s): RADIO withheld, M1 stops here (no CP boot)",
+		       rr_nvref_reason(nv));
+		return -EBADMSG;
+	}
+	rr_log("modem: NV reference ok: nv_data.bin equals the 4.9 reference (size and sha256); RADIO may be exposed");
+#else
+	rr_log("modem: NV guard (M0, log only): nv_data.bin %s rild's NV check (%s)",
+	       nv ? "FAILS" : "passes", rr_nv_reason(nv));
+#endif
+
+#ifdef RR_MODEM_RADIO
+	num = rr_modem_ram_copy(nblk, "RADIO", RR_MODEM_RADIO_MAX, RR_MODEM_DIR "/radio.img", hash, &bytes);
+	if (num < 0) {
+		rr_log("modem: RADIO RAM copy failed errno=%d", -num);
+		return num;
+	}
+	{
+		char dst[RR_PATH];
+
+		if ((error = rr_mkdirs(RR_FRP_BYNAME, 0755)))
+			return error;
+		snprintf(dst, sizeof(dst), "%s/RADIO", RR_FRP_BYNAME);
+		if (mknod(dst, S_IFBLK | 0440, makedev(7, num)))
+			return -errno;
+		if (chown(dst, 0, RR_AID_RADIO) || chmod(dst, 0440))
+			return -errno;
+	}
+	rr_log("modem: RADIO RAM copy on read-only loop%d, container by-name/RADIO (0440 root:radio): bytes=%llu sha256=%s",
+	       num, bytes, hash);
+#else
+	rr_log("modem: M0 build: RADIO not provided (cbd cannot load CP firmware)");
+#endif
+	return 0;
+}
+#endif /* RR_MODEM */
 
 static int romram_child(void *unused)
 {
@@ -1185,6 +1781,7 @@ static int romram_child(void *unused)
         /* 4. rc verification + sanitized overlays (bind, read-only). */
         RR_DO("verify-manifest", rr_verify(&rr_m, RR_ROOT, RR_PAYLOAD "/sanitized"));
         rr_log("manifest verified: %u files hashed, every walked rc entry known", rr_m.files_hashed);
+        RR_DO("shub-pins", rr_shub_pins());
         for (int i = 0; i < rr_m.n; i++) {
                 struct rr_entry *e = &rr_m.e[i];
                 char src[RR_PATH];
@@ -1247,6 +1844,12 @@ static int romram_child(void *unused)
         RR_DO("payload-rc", rr_copy(RR_PAYLOAD "/init.diag.rc", RR_ROOT "/dev/crownlte/init.diag.rc", 0644));
         RR_DO("payload-probe", rr_copy(RR_PAYLOAD "/probe.sh", RR_ROOT "/dev/crownlte/probe.sh", 0755));
         RR_DO("payload-user0", rr_copy(RR_PAYLOAD "/init_user0.sh", RR_ROOT "/dev/crownlte/init_user0.sh", 0755));
+#ifdef RR_MODEM
+        RR_DO("payload-modem-check", rr_copy(RR_PAYLOAD "/modem-check.sh", RR_ROOT "/dev/crownlte/modem-check.sh", 0755));
+#endif
+#ifdef RR_MODEM_PROBE
+        RR_DO("payload-modem-probe", rr_t2_copy_bin(RR_PAYLOAD "/modem-m0-probe", RR_ROOT "/dev/crownlte/modem-m0-probe", 0755));
+#endif
         if (!access(RR_PAYLOAD "/bypass_enabled", F_OK))
                 RR_DO("payload-bypass", rr_write(RR_ROOT "/dev/crownlte/bypass_enabled", "1\n", 2, 0644));
 #ifdef RR_ADB
@@ -1278,6 +1881,7 @@ static int romram_child(void *unused)
 
         /* 5c. sysfs + selinuxfs; hide storage control and suspend entry points. */
         RR_DO("sysfs", rr_mount("sysfs", RR_ROOT "/sys", "sysfs", 0, NULL));
+        rr_shub_trust();
         RR_DO("selinuxfs", rr_mount("selinuxfs", RR_ROOT "/sys/fs/selinux", "selinuxfs", 0, NULL));
         stage = "realpath-ufs";
         if (!realpath(RR_UFS, real)) { error = -errno; goto out; }
@@ -1320,6 +1924,26 @@ static int romram_child(void *unused)
          * EFS_RO "on fs" action in init.diag.rc runs first: exec_start of
          * efs-ro.sh (rw -> restorecon -> ro, then ro is required; any
          * failure is a namespace reboot via reboot_on_failure). */
+#ifdef RR_MODEM
+        /* 5e-modem: whole-EFS read-only RAM copy (and RADIO for M1), above. */
+        RR_DO("modem-efs-radio", rr_modem_setup(nblk));
+        if (!access(RR_EFS_LIST, F_OK)) {
+                unsigned efs_n = 0;
+                /* the build-time list is only checked: the whole copy is the
+                 * phone's own EFS and stays authoritative (non-fatal) */
+                error = rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, RR_EFS_CHECK_COPY, &efs_n);
+                if (error) {
+                        rr_log("modem: efs-ro list check against the whole-EFS copy: errno=%d after %u files (copy kept, list not used, no calibration import)", -error, efs_n);
+                } else {
+                        rr_log("modem: efs-ro list: %u files match the whole-EFS copy (sha ok; %d live calibration files by type, owner, mode and size)",
+                               efs_n, rr_efs_nlive);
+                        /* R6 (Sol R1 S4): only a passing check, which verified the
+                         * K files' own entries, feeds the calibration import */
+                        rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
+                }
+                error = 0;
+        }
+#else
         if (!access(RR_EFS_LIST, F_OK)) {
                 unsigned efs_n = 0;
 #ifdef RR_TEE_T2
@@ -1327,7 +1951,7 @@ static int romram_child(void *unused)
 #endif
                 RR_DO("efs-ro-mkdir", mkdir(RR_EFS_DST, 0700) ? -errno : 0);
                 RR_DO("efs-ro-tmpfs", rr_mount("tmpfs", RR_EFS_DST, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
-                                               "mode=0700,size=64k,nr_inodes=64"));
+                                               "mode=0700,size=256k,nr_inodes=96"));
                 RR_DO("efs-ro-populate", rr_efs_apply(RR_EFS_LIST, RR_PAYLOAD "/efs-ro", RR_EFS_DST, 0, &efs_n));
                 RR_DO("efs-ro-remount-ro", rr_mount(NULL, RR_EFS_DST, NULL,
                                                     MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL));
@@ -1335,7 +1959,9 @@ static int romram_child(void *unused)
                 RR_DO("efs-ro-recheck", rr_efs_apply(RR_EFS_LIST, NULL, RR_EFS_DST, 1, &efs_n));
                 RR_DO("efs-ro-script", rr_copy(RR_PAYLOAD "/efs-ro.sh", RR_ROOT "/dev/crownlte/efs-ro.sh", 0755));
                 rr_log("efs-ro: %u files, sha ok", efs_n);
+                rr_efs_kcal(RR_EFS_LIST, RR_EFS_DST);
         }
+#endif /* RR_MODEM */
 
 #ifdef RR_TEE_T2
         RR_DO("tee-t2-efs-alias", rr_mkdirs(RR_ROOT "/mnt/vendor/efs", 0755));
